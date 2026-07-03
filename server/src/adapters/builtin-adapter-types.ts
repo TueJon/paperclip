@@ -15,6 +15,7 @@ export const BUILTIN_ADAPTER_TYPES = new Set([
   "opencode_local",
   "pi_local",
   "free-mesh",
+  "jules",
   "process",
   "http",
 ]);
