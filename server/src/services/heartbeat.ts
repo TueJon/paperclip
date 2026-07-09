@@ -2069,6 +2069,10 @@ const MASTER_RUNTIME_ADAPTERS = {
   codex: "codex_local",
 } as const;
 const MASTER_RUNTIME_LIMIT_DEFAULT_MS = 6 * 60 * 60 * 1000;
+// Every limited wake fails the run and would repost the identical "both master
+// runtimes limited" notice on the assigned issue; suppress reposts while a
+// recent copy is still on the thread so limit-exhaustion days don't spam it.
+const MASTER_RUNTIME_ALL_LIMITED_COMMENT_COOLDOWN_MS = 6 * 60 * 60 * 1000;
 const MASTER_RUNTIME_FAILOVER_RETRY_MAX_ATTEMPTS = 1;
 const MASTER_RUNTIME_HARD_LIMIT_RE =
   /(?:usage\s+limit|usage\s+cap|weekly\s+limit|5[-\s]?hour\s+limit|out\s+of\s+extra\s+usage|hit\s+your\s+usage\s+limit|try\s+again\s+at)/i;
@@ -11197,9 +11201,27 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
         await releaseIssueExecutionAndPromote(failedRun);
       }
       if (issueId && issueContext && issueContext.assigneeAgentId === agent.id) {
-        await issuesSvc.addComment(issueId, message, { agentId: agent.id, runId: run.id }).catch((err) => {
-          logger.warn({ err, issueId, runId: run.id }, "failed to post master runtime blocked comment");
-        });
+        const recentLimitedNotice = await db
+          .select({ id: issueComments.id })
+          .from(issueComments)
+          .where(and(
+            eq(issueComments.issueId, issueId),
+            eq(issueComments.companyId, agent.companyId),
+            eq(issueComments.body, message),
+            isNull(issueComments.deletedAt),
+            gte(issueComments.createdAt, new Date(Date.now() - MASTER_RUNTIME_ALL_LIMITED_COMMENT_COOLDOWN_MS)),
+          ))
+          .limit(1)
+          .then((rows) => rows[0] ?? null)
+          .catch((err) => {
+            logger.warn({ err, issueId, runId: run.id }, "failed to check for recent master runtime blocked comment");
+            return null;
+          });
+        if (!recentLimitedNotice) {
+          await issuesSvc.addComment(issueId, message, { agentId: agent.id, runId: run.id }).catch((err) => {
+            logger.warn({ err, issueId, runId: run.id }, "failed to post master runtime blocked comment");
+          });
+        }
         await issuesSvc.update(issueId, {
           status: "blocked",
           actorAgentId: agent.id,
