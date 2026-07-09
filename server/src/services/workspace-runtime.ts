@@ -29,7 +29,8 @@ import {
   writeLocalServiceRegistryRecord,
 } from "./local-service-supervisor.js";
 import type { WorkspaceOperationRecorder } from "./workspace-operations.js";
-import { readExecutionWorkspaceConfig } from "./execution-workspaces.js";
+import { executionWorkspaceService, readExecutionWorkspaceConfig } from "./execution-workspaces.js";
+import { logActivity } from "./activity-log.js";
 import { readProjectWorkspaceRuntimeConfig } from "./project-workspace-runtime-config.js";
 
 export function resolveShell(): string {
@@ -70,6 +71,7 @@ export interface RealizedExecutionWorkspace extends ExecutionWorkspaceInput {
   warnings: string[];
   created: boolean;
   baseRefSha?: string | null;
+  pendingForwardBranchReconcile?: PendingForwardBranchReconcile | null;
 }
 
 export class WorkspaceRuntimeValidationFailure extends Error {
@@ -659,6 +661,20 @@ type GitWorktreeCleanliness = SharedGitWorktreeBranchIncoherenceEvidence["cleanl
 
 type GitWorktreeBranchIncoherenceEvidence = SharedGitWorktreeBranchIncoherenceEvidence;
 
+type GitWorktreeBranchCoherenceResult = {
+  branchName: string | null;
+  reconciledForward: boolean;
+  pendingForwardBranchReconcile?: PendingForwardBranchReconcile | null;
+  warnings: string[];
+};
+
+export type PendingForwardBranchReconcile = {
+  recordedBranchName: string;
+  adoptedBranchName: string;
+  prePersistenceFingerprint: string;
+  reason: string;
+};
+
 function formatBranchForMessage(branch: string | null | undefined) {
   return branch && branch.length > 0 ? branch : "<detached>";
 }
@@ -776,9 +792,30 @@ async function inspectGitWorktreeBranchIncoherence(input: {
     sameHead,
     ancestryVerdict,
   });
-  const eligible = cleanliness === "clean" && expectedBranchExists && sameHead && registeredBranchMatchesHead;
+  const canCheckoutRecordedBranch =
+    cleanliness === "clean" && expectedBranchExists && sameHead && registeredBranchMatchesHead;
+  const canAdoptForwardActualBranch =
+    cleanliness === "clean" &&
+    expectedBranchExists &&
+    actualBranchExists === true &&
+    ancestryVerdict === "ancestor" &&
+    !sameHead &&
+    registeredBranchMatchesHead;
+  const canAttachRecordedBranchToDetachedHead =
+    cleanliness === "clean" &&
+    expectedBranchExists &&
+    input.actualBranchName === null &&
+    ancestryVerdict === "ancestor" &&
+    !sameHead &&
+    registeredBranchMatchesHead;
+  const eligible =
+    canCheckoutRecordedBranch || canAdoptForwardActualBranch || canAttachRecordedBranchToDetachedHead;
   const safeRepairReason = eligible
-    ? "clean worktree and expected branch points at the current HEAD"
+    ? canCheckoutRecordedBranch
+      ? "clean worktree and expected branch points at the current HEAD"
+      : canAdoptForwardActualBranch
+        ? "clean worktree and checked-out branch is forward of the recorded branch"
+        : "clean detached worktree HEAD is forward of the recorded branch"
     : cleanliness !== "clean"
       ? "worktree is not clean"
       : !registered
@@ -845,22 +882,184 @@ function branchIncoherenceValidationFailure(evidence: GitWorktreeBranchIncoheren
   );
 }
 
+async function recordForwardBranchReconcileOperation(input: {
+  recorder?: WorkspaceOperationRecorder | null;
+  phase?: "worktree_prepare" | "workspace_finalize";
+  cwd: string;
+  repoRoot: string;
+  worktreePath: string;
+  expectedBranchName: string;
+  actualBranchName: string;
+  executionWorkspaceId: string | null;
+  sourceIssueId: string | null;
+  fingerprint: string;
+  expectedHeadSha: string | null;
+  actualHeadSha: string | null;
+  ancestryVerdict: GitWorktreeBranchAncestryVerdict;
+  mode: "record_updated" | "adopt_for_realize";
+  auditCommentId?: string | null;
+  recoveryActionId?: string | null;
+}) {
+  if (!input.recorder) return;
+
+  await input.recorder.recordOperation({
+    phase: input.phase ?? "worktree_prepare",
+    cwd: input.cwd,
+    metadata: {
+      repoRoot: input.repoRoot,
+      worktreePath: input.worktreePath,
+      expectedBranchName: input.expectedBranchName,
+      actualBranchName: input.actualBranchName,
+      branchIncoherenceReconcileForward: true,
+      reconcileMode: input.mode,
+      fingerprint: input.fingerprint,
+      sourceIssueId: input.sourceIssueId,
+      executionWorkspaceId: input.executionWorkspaceId,
+      expectedHeadSha: input.expectedHeadSha,
+      actualHeadSha: input.actualHeadSha,
+      ancestryVerdict: input.ancestryVerdict,
+      auditCommentId: input.auditCommentId ?? null,
+      recoveryActionId: input.recoveryActionId ?? null,
+    },
+    run: async () => ({
+      status: "succeeded",
+      system:
+        input.mode === "record_updated"
+          ? `Reconciled execution workspace branch record from ${input.expectedBranchName} to ${input.actualBranchName}; worktree left unchanged.\n`
+          : `Adopted live git worktree branch ${input.actualBranchName} for this execution workspace realization; worktree left unchanged.\n`,
+    }),
+  });
+}
+
+async function logForwardBranchReconcileActivity(input: {
+  db: Db;
+  companyId: string;
+  executionWorkspaceId: string;
+  sourceIssueId: string | null;
+  runId: string | null;
+  mode: "forward";
+  reason: string | null;
+  fromBranch: string;
+  toBranch: string;
+  fromSha: string | null;
+  toSha: string | null;
+  ancestryVerdict: GitWorktreeBranchAncestryVerdict;
+  fingerprint: string;
+  auditCommentId: string | null;
+  recoveryActionId: string | null;
+}) {
+  await logActivity(input.db, {
+    companyId: input.companyId,
+    actorType: "system",
+    actorId: "workspace_runtime",
+    runId: input.runId,
+    action: "execution_workspace.branch_reconciled",
+    entityType: "execution_workspace",
+    entityId: input.executionWorkspaceId,
+    details: {
+      mode: input.mode,
+      reason: input.reason,
+      fromBranch: input.fromBranch,
+      toBranch: input.toBranch,
+      fromSha: input.fromSha,
+      toSha: input.toSha,
+      ancestryVerdict: input.ancestryVerdict,
+      fingerprint: input.fingerprint,
+      sourceIssueId: input.sourceIssueId,
+      auditCommentId: input.auditCommentId,
+      recoveryActionId: input.recoveryActionId,
+      actor: {
+        type: "system",
+        id: "workspace_runtime",
+        source: "workspace_runtime",
+      },
+    },
+  });
+}
+
+export async function reconcilePendingForwardBranchAfterPersistence(input: {
+  db: Db;
+  executionWorkspaceId: string;
+  pending: PendingForwardBranchReconcile;
+  heartbeatRunId?: string | null;
+  reconcileOperationPhase?: "worktree_prepare" | "workspace_finalize";
+  recorder?: WorkspaceOperationRecorder | null;
+}) {
+  const result = await executionWorkspaceService(input.db).reconcileExecutionWorkspaceBranch(
+    input.executionWorkspaceId,
+    {
+      mode: "forward",
+      reason: input.pending.reason,
+      alternateRecoveryFingerprints: [input.pending.prePersistenceFingerprint],
+      actor: {
+        actorType: "system",
+        actorId: "workspace_runtime",
+        agentId: null,
+        runId: input.heartbeatRunId ?? null,
+      },
+    },
+  );
+  await logForwardBranchReconcileActivity({
+    db: input.db,
+    companyId: result.workspace.companyId,
+    executionWorkspaceId: result.workspace.id,
+    sourceIssueId: result.workspace.sourceIssueId,
+    runId: input.heartbeatRunId ?? null,
+    mode: "forward",
+    reason: input.pending.reason,
+    fromBranch: result.inspection.fromBranch,
+    toBranch: result.inspection.toBranch,
+    fromSha: result.inspection.fromSha,
+    toSha: result.inspection.toSha,
+    ancestryVerdict: result.inspection.ancestryVerdict,
+    fingerprint: result.inspection.fingerprint,
+    auditCommentId: result.auditCommentId,
+    recoveryActionId: result.recoveryAction?.id ?? null,
+  });
+  await recordForwardBranchReconcileOperation({
+    recorder: input.recorder,
+    phase: input.reconcileOperationPhase,
+    cwd: result.inspection.worktreePath,
+    repoRoot: result.inspection.repoRoot,
+    worktreePath: result.inspection.worktreePath,
+    expectedBranchName: result.inspection.fromBranch,
+    actualBranchName: result.inspection.toBranch,
+    executionWorkspaceId: result.workspace.id,
+    sourceIssueId: result.workspace.sourceIssueId,
+    fingerprint: result.inspection.fingerprint,
+    expectedHeadSha: result.inspection.fromSha,
+    actualHeadSha: result.inspection.toSha,
+    ancestryVerdict: result.inspection.ancestryVerdict,
+    mode: "adopt_for_realize",
+    auditCommentId: result.auditCommentId,
+    recoveryActionId: result.recoveryAction?.id ?? null,
+  });
+  return result;
+}
+
 export async function ensureGitWorktreeBranchCoherent(input: {
+  db?: Db | null;
   repoRoot: string;
   worktreePath: string;
   expectedBranchName: string | null;
   sourceIssue: ExecutionWorkspaceIssueRef | null;
   executionWorkspaceId?: string | null;
   actualBranchName?: string | null;
+  heartbeatRunId?: string | null;
+  enableWorkspaceBranchReconcileForward?: boolean;
+  persistForwardReconcile?: boolean;
+  reconcileOperationPhase?: "worktree_prepare" | "workspace_finalize";
   recorder?: WorkspaceOperationRecorder | null;
-}) {
+}): Promise<GitWorktreeBranchCoherenceResult> {
   const expectedBranchName = input.expectedBranchName?.trim();
-  if (!expectedBranchName) return;
+  if (!expectedBranchName) return { branchName: null, reconciledForward: false, warnings: [] };
 
   const currentBranch = input.actualBranchName !== undefined
     ? input.actualBranchName
     : await runGit(["symbolic-ref", "--quiet", "--short", "HEAD"], input.worktreePath).catch(() => null);
-  if (currentBranch === expectedBranchName) return;
+  if (currentBranch === expectedBranchName) {
+    return { branchName: expectedBranchName, reconciledForward: false, warnings: [] };
+  }
 
   const evidence = await inspectGitWorktreeBranchIncoherence({
     repoRoot: input.repoRoot,
@@ -871,11 +1070,165 @@ export async function ensureGitWorktreeBranchCoherent(input: {
     executionWorkspaceId: input.executionWorkspaceId ?? null,
   });
 
+  if (
+    input.enableWorkspaceBranchReconcileForward === true &&
+    evidence.provenance.ancestryVerdict === "ancestor" &&
+    currentBranch
+  ) {
+    const reason = "Automatic forward reconciliation: recorded branch is an ancestor of the checked-out branch.";
+    if (input.executionWorkspaceId && input.persistForwardReconcile !== false) {
+      if (!input.db) {
+        evidence.safeRepair.reason = "forward reconciliation requires database access to update the execution workspace record";
+        throw branchIncoherenceValidationFailure(evidence);
+      }
+      try {
+        const result = await executionWorkspaceService(input.db).reconcileExecutionWorkspaceBranch(
+          input.executionWorkspaceId,
+          {
+            mode: "forward",
+            reason,
+            actor: {
+              actorType: "system",
+              actorId: "workspace_runtime",
+              agentId: null,
+              runId: input.heartbeatRunId ?? null,
+            },
+          },
+        );
+        await logForwardBranchReconcileActivity({
+          db: input.db,
+          companyId: result.workspace.companyId,
+          executionWorkspaceId: result.workspace.id,
+          sourceIssueId: result.workspace.sourceIssueId ?? evidence.sourceIssueId ?? null,
+          runId: input.heartbeatRunId ?? null,
+          mode: "forward",
+          reason,
+          fromBranch: result.inspection.fromBranch,
+          toBranch: result.inspection.toBranch,
+          fromSha: result.inspection.fromSha,
+          toSha: result.inspection.toSha,
+          ancestryVerdict: result.inspection.ancestryVerdict,
+          fingerprint: result.inspection.fingerprint,
+          auditCommentId: result.auditCommentId,
+          recoveryActionId: result.recoveryAction?.id ?? null,
+        });
+        await recordForwardBranchReconcileOperation({
+          recorder: input.recorder,
+          phase: input.reconcileOperationPhase,
+          cwd: input.worktreePath,
+          repoRoot: result.inspection.repoRoot,
+          worktreePath: result.inspection.worktreePath,
+          expectedBranchName: result.inspection.fromBranch,
+          actualBranchName: result.inspection.toBranch,
+          executionWorkspaceId: result.workspace.id,
+          sourceIssueId: result.workspace.sourceIssueId ?? evidence.sourceIssueId ?? null,
+          fingerprint: result.inspection.fingerprint,
+          expectedHeadSha: result.inspection.fromSha,
+          actualHeadSha: result.inspection.toSha,
+          ancestryVerdict: result.inspection.ancestryVerdict,
+          mode: "record_updated",
+          auditCommentId: result.auditCommentId,
+          recoveryActionId: result.recoveryAction?.id ?? null,
+        });
+        return { branchName: result.inspection.toBranch, reconciledForward: true, warnings: [] };
+      } catch (error) {
+        evidence.safeRepair.reason =
+          `forward reconciliation failed: ${error instanceof Error ? error.message : String(error)}`;
+        throw branchIncoherenceValidationFailure(evidence);
+      }
+    }
+
+    if (!input.db) {
+      evidence.safeRepair.reason = "forward reconciliation adoption requires database access to audit after workspace realization";
+      throw branchIncoherenceValidationFailure(evidence);
+    }
+    return {
+      branchName: currentBranch,
+      reconciledForward: true,
+      warnings: [],
+      pendingForwardBranchReconcile: {
+        recordedBranchName: expectedBranchName,
+        adoptedBranchName: currentBranch,
+        prePersistenceFingerprint: evidence.fingerprint,
+        reason,
+      },
+    };
+  }
+
   if (!evidence.safeRepair.eligible) {
     throw branchIncoherenceValidationFailure(evidence);
   }
 
   evidence.safeRepair.attempted = true;
+  const warningPrefix =
+    `Execution workspace branch metadata was self-healed from "${expectedBranchName}" to "${formatBranchForMessage(currentBranch)}" at ${input.worktreePath}.`;
+  if (
+    currentBranch &&
+    evidence.provenance.actualBranchExists === true &&
+    evidence.provenance.ancestryVerdict === "ancestor" &&
+    !evidence.provenance.sameHead
+  ) {
+    evidence.safeRepair.succeeded = true;
+    evidence.safeRepair.reason = "clean worktree adopted the checked-out branch because it is forward of the recorded branch";
+    return {
+      branchName: currentBranch,
+      reconciledForward: false,
+      warnings: [
+        `${warningPrefix} The checked-out branch contains the recorded branch plus newer commits, so Paperclip adopted it for subsequent runs.`,
+      ],
+    };
+  }
+
+  if (
+    currentBranch === null &&
+    evidence.provenance.ancestryVerdict === "ancestor" &&
+    !evidence.provenance.sameHead &&
+    evidence.provenance.actualHeadSha
+  ) {
+    try {
+      await recordGitOperation(input.recorder, {
+        phase: "worktree_prepare",
+        args: ["checkout", "-B", expectedBranchName, evidence.provenance.actualHeadSha],
+        cwd: input.worktreePath,
+        metadata: {
+          repoRoot: input.repoRoot,
+          worktreePath: input.worktreePath,
+          expectedBranchName,
+          actualBranchName: currentBranch,
+          branchIncoherenceRepair: true,
+          detachedHeadRepair: true,
+          fingerprint: evidence.fingerprint,
+          sourceIssueId: evidence.sourceIssueId,
+          executionWorkspaceId: evidence.executionWorkspaceId,
+        },
+        successMessage: `Reattached detached git worktree HEAD at ${input.worktreePath} to ${expectedBranchName}\n`,
+        failureLabel: `git checkout -B ${expectedBranchName} ${formatShortSha(evidence.provenance.actualHeadSha)}`,
+      });
+    } catch (error) {
+      evidence.safeRepair.succeeded = false;
+      evidence.safeRepair.reason = `safe detached HEAD reattachment failed: ${error instanceof Error ? error.message : String(error)}`;
+      throw branchIncoherenceValidationFailure(evidence);
+    }
+
+    const repairedBranch = await runGit(["symbolic-ref", "--quiet", "--short", "HEAD"], input.worktreePath)
+      .catch(() => null);
+    if (repairedBranch !== expectedBranchName) {
+      evidence.safeRepair.succeeded = false;
+      evidence.safeRepair.reason = `reattach completed but HEAD is ${formatBranchForMessage(repairedBranch)}`;
+      throw branchIncoherenceValidationFailure(evidence);
+    }
+
+    evidence.safeRepair.succeeded = true;
+    evidence.safeRepair.reason = "clean detached worktree HEAD was reattached to the recorded branch";
+    return {
+      branchName: expectedBranchName,
+      reconciledForward: false,
+      warnings: [
+        `${warningPrefix} The detached HEAD contained the recorded branch plus newer commits, so Paperclip moved the recorded branch to that HEAD.`,
+      ],
+    };
+  }
+
   try {
     await recordGitOperation(input.recorder, {
       phase: "worktree_prepare",
@@ -910,6 +1263,13 @@ export async function ensureGitWorktreeBranchCoherent(input: {
 
   evidence.safeRepair.succeeded = true;
   evidence.safeRepair.reason = "clean worktree checked out the recorded branch";
+  return {
+    branchName: expectedBranchName,
+    reconciledForward: false,
+    warnings: [
+      `Execution workspace branch metadata was self-healed by checking out recorded branch "${expectedBranchName}" at ${input.worktreePath}.`,
+    ],
+  };
 }
 
 // Resolve the authoritative base ref for a fresh worktree. A configured local
@@ -1603,10 +1963,13 @@ async function resolveGitRepoRootForWorkspaceCleanup(
 }
 
 export async function realizeExecutionWorkspace(input: {
+  db?: Db | null;
   base: ExecutionWorkspaceInput;
   config: Record<string, unknown>;
   issue: ExecutionWorkspaceIssueRef | null;
   agent: ExecutionWorkspaceAgentRef;
+  heartbeatRunId?: string | null;
+  enableWorkspaceBranchReconcileForward?: boolean;
   recorder?: WorkspaceOperationRecorder | null;
 }): Promise<RealizedExecutionWorkspace> {
   const rawStrategy = parseObject(input.config.workspaceStrategy);
@@ -1632,12 +1995,13 @@ export async function realizeExecutionWorkspace(input: {
     projectId: input.base.projectId,
     repoRef: input.base.repoRef,
   });
-  const branchName = sanitizeBranchName(renderedBranch);
+  let branchName = sanitizeBranchName(renderedBranch);
   const configuredParentDir = asString(rawStrategy.worktreeParentDir, "");
   const worktreeParentDir = configuredParentDir
     ? resolveConfiguredPath(configuredParentDir, repoRoot)
     : path.join(repoRoot, ".paperclip", "worktrees");
   const worktreePath = path.join(worktreeParentDir, branchName);
+  let pendingForwardBranchReconcile: PendingForwardBranchReconcile | null = null;
   const configuredBaseRef = typeof rawStrategy.baseRef === "string" && rawStrategy.baseRef.length > 0
     ? rawStrategy.baseRef
     : input.base.repoRef ?? null;
@@ -1654,12 +2018,12 @@ export async function realizeExecutionWorkspace(input: {
 
   await fs.mkdir(worktreeParentDir, { recursive: true });
 
-  async function reuseExistingWorktree(reusablePath: string) {
+  async function reuseExistingWorktree(reusablePath: string, effectiveBranchName = branchName, extraWarnings: string[] = []) {
     const refresh = currentBaseRefSha
       ? await refreshUnstartedWorktreeToBase({
           repoRoot,
           worktreePath: reusablePath,
-          branchName,
+          branchName: effectiveBranchName,
           baseRef,
           currentBaseRefSha,
           recorder: input.recorder ?? null,
@@ -1680,7 +2044,7 @@ export async function realizeExecutionWorkspace(input: {
         metadata: {
           repoRoot,
           worktreePath: reusablePath,
-          branchName,
+          branchName: effectiveBranchName,
           baseRef,
           currentBaseRefSha: baseDrift.currentBaseRefSha,
           branchBaseRefSha: baseDrift.branchBaseRefSha,
@@ -1699,7 +2063,7 @@ export async function realizeExecutionWorkspace(input: {
       base: input.base,
       repoRoot,
       worktreePath: reusablePath,
-      branchName,
+      branchName: effectiveBranchName,
       issue: input.issue,
       agent: input.agent,
       created: false,
@@ -1710,11 +2074,12 @@ export async function realizeExecutionWorkspace(input: {
       repoRef: baseRef,
       strategy: "git_worktree" as const,
       cwd: reusablePath,
-      branchName,
+      branchName: effectiveBranchName,
       worktreePath: reusablePath,
-      warnings: [...baseRefreshWarnings, ...baseDrift.warnings],
+      warnings: [...extraWarnings, ...baseRefreshWarnings, ...baseDrift.warnings],
       created: false,
       baseRefSha: refresh.baseRefSha ?? baseDrift.branchBaseRefSha ?? baseDrift.currentBaseRefSha,
+      pendingForwardBranchReconcile,
     };
   }
 
@@ -1725,40 +2090,56 @@ export async function realizeExecutionWorkspace(input: {
       expectedBranchName: branchName,
     }).catch(() => null);
     if (validation && !validation.valid && validation.reasonCode === "branch_mismatch") {
-      await ensureGitWorktreeBranchCoherent({
+      const coherence = await ensureGitWorktreeBranchCoherent({
+        db: input.db ?? null,
         repoRoot,
         worktreePath: reusablePath,
         expectedBranchName: branchName,
         actualBranchName: validation.actualBranchName ?? null,
         sourceIssue: input.issue,
         executionWorkspaceId: null,
+        heartbeatRunId: input.heartbeatRunId ?? null,
+        enableWorkspaceBranchReconcileForward: input.enableWorkspaceBranchReconcileForward === true,
+        reconcileOperationPhase: "worktree_prepare",
         recorder: input.recorder ?? null,
       });
-      return await validateLinkedGitWorktree({
+      const effectiveBranchName = coherence.branchName ?? branchName;
+      if (coherence.reconciledForward) {
+        branchName = effectiveBranchName;
+        pendingForwardBranchReconcile = coherence.pendingForwardBranchReconcile ?? null;
+      }
+      const nextValidation = await validateLinkedGitWorktree({
         repoRoot,
         worktreePath: reusablePath,
-        expectedBranchName: branchName,
+        expectedBranchName: effectiveBranchName,
       }).catch(() => null);
+      return {
+        validation: nextValidation,
+        branchName: effectiveBranchName,
+        warnings: coherence.warnings,
+      };
     }
-    return validation;
+    return { validation, branchName, warnings: [] };
   }
 
   const existingWorktree = await directoryExists(worktreePath);
   if (existingWorktree) {
-    const validation = await validateReusableWorktree(worktreePath);
-    if (validation?.valid) {
-      return await reuseExistingWorktree(worktreePath);
+    const reusable = await validateReusableWorktree(worktreePath);
+    if (reusable.validation?.valid) {
+      return await reuseExistingWorktree(worktreePath, reusable.branchName, reusable.warnings);
     }
+    const validation = reusable.validation;
     const reason = validation && !validation.valid ? ` (${validation.reason})` : "";
     throw new Error(`Configured worktree path "${worktreePath}" already exists and is not a reusable git worktree${reason}.`);
   }
 
   const registeredBranchWorktree = await findRegisteredGitWorktreeByBranch(repoRoot, branchName);
   if (registeredBranchWorktree) {
-    const validation = await validateReusableWorktree(registeredBranchWorktree);
-    if (validation?.valid) {
-      return await reuseExistingWorktree(registeredBranchWorktree);
+    const reusable = await validateReusableWorktree(registeredBranchWorktree);
+    if (reusable.validation?.valid) {
+      return await reuseExistingWorktree(registeredBranchWorktree, reusable.branchName, reusable.warnings);
     }
+    const validation = reusable.validation;
     const reason = validation && !validation.valid ? ` (${validation.reason})` : "";
     throw new Error(`Registered worktree for branch "${branchName}" at "${registeredBranchWorktree}" is not reusable${reason}.`);
   }
@@ -1837,6 +2218,7 @@ export async function realizeExecutionWorkspace(input: {
 }
 
 export async function ensurePersistedExecutionWorkspaceAvailable(input: {
+  db?: Db | null;
   base: ExecutionWorkspaceInput;
   workspace: {
     id?: string | null;
@@ -1856,6 +2238,8 @@ export async function ensurePersistedExecutionWorkspaceAvailable(input: {
   };
   issue: ExecutionWorkspaceIssueRef | null;
   agent: ExecutionWorkspaceAgentRef;
+  heartbeatRunId?: string | null;
+  enableWorkspaceBranchReconcileForward?: boolean;
   recorder?: WorkspaceOperationRecorder | null;
 }): Promise<RealizedExecutionWorkspace | null> {
   const cwd = asString(input.workspace.cwd ?? input.workspace.providerRef, "").trim();
@@ -1890,15 +2274,28 @@ export async function ensurePersistedExecutionWorkspaceAvailable(input: {
   if (await directoryExists(cwd)) {
     const reuseBaseRef = input.workspace.baseRef ?? input.base.repoRef ?? null;
     const reuseWorktreePath = realized.worktreePath ?? cwd;
+    const repairWarnings: string[] = [];
     if (await isGitCheckout(reuseWorktreePath)) {
-      await ensureGitWorktreeBranchCoherent({
+      const coherence = await ensureGitWorktreeBranchCoherent({
+        db: input.db ?? null,
         repoRoot,
         worktreePath: reuseWorktreePath,
         expectedBranchName: realized.branchName,
         sourceIssue: input.issue,
         executionWorkspaceId: input.workspace.id ?? null,
+        heartbeatRunId: input.heartbeatRunId ?? null,
+        enableWorkspaceBranchReconcileForward: input.enableWorkspaceBranchReconcileForward === true,
+        persistForwardReconcile: false,
+        reconcileOperationPhase: "worktree_prepare",
         recorder: input.recorder ?? null,
       });
+      if (coherence.branchName) {
+        realized.branchName = coherence.branchName;
+      }
+      if (coherence.reconciledForward) {
+        realized.pendingForwardBranchReconcile = coherence.pendingForwardBranchReconcile ?? null;
+      }
+      repairWarnings.push(...coherence.warnings);
     }
     const validation = await validateLinkedGitWorktree({
       repoRoot,
@@ -1940,7 +2337,7 @@ export async function ensurePersistedExecutionWorkspaceAvailable(input: {
       recordedBaseRefSha,
       skipRefresh: true,
     });
-    realized.warnings = [...baseRefreshWarnings, ...baseDrift.warnings];
+    realized.warnings = [...repairWarnings, ...baseRefreshWarnings, ...baseDrift.warnings];
     realized.baseRefSha = refresh.baseRefSha ?? recordedBaseRefSha ?? baseDrift.branchBaseRefSha ?? baseDrift.currentBaseRefSha;
     if (provisionCommand) {
       await provisionExecutionWorktree({
@@ -2470,18 +2867,27 @@ export function resolveWorkspaceRuntimeReadinessTimeoutSec(service: Record<strin
 
 async function waitForReadiness(input: {
   service: Record<string, unknown>;
+  serviceName?: string | null;
+  command?: string | null;
   url: string | null;
 }) {
   const readiness = parseObject(input.service.readiness);
   const readinessType = asString(readiness.type, "");
   if (readinessType !== "http" || !input.url) return;
+  const readinessUrl = resolveRuntimeServiceHealthUrl(input.url, {
+    serviceName: input.serviceName,
+    command: input.command,
+  });
+  if (!readinessUrl) {
+    throw new Error(`Readiness check failed: could not resolve health URL for ${input.url}`);
+  }
   const timeoutSec = resolveWorkspaceRuntimeReadinessTimeoutSec(input.service);
   const intervalMs = Math.max(100, asNumber(readiness.intervalMs, 500));
   const deadline = Date.now() + timeoutSec * 1000;
   let lastError = "service did not become ready";
   while (Date.now() < deadline) {
     try {
-      const response = await fetch(input.url);
+      const response = await fetch(readinessUrl);
       if (response.ok) return;
       lastError = `received HTTP ${response.status}`;
     } catch (err) {
@@ -2489,7 +2895,7 @@ async function waitForReadiness(input: {
     }
     await delay(intervalMs);
   }
-  throw new Error(`Readiness check failed for ${input.url}: ${lastError}`);
+  throw new Error(`Readiness check failed for ${readinessUrl}: ${lastError}`);
 }
 
 function isPaperclipDevRuntimeService(input: { serviceName?: string | null; command?: string | null }) {
@@ -2527,7 +2933,7 @@ async function isRuntimeServiceUrlHealthy(
 ) {
   if (!url) return true;
   const healthUrl = resolveRuntimeServiceHealthUrl(url, input);
-  if (!healthUrl) return true;
+  if (!healthUrl) return false;
   try {
     const response = await fetch(healthUrl, { signal: AbortSignal.timeout(2_000) });
     return response.ok;
@@ -2897,7 +3303,7 @@ async function startLocalRuntimeService(input: {
 
   try {
     await Promise.race([
-      waitForReadiness({ service: input.service, url }),
+      waitForReadiness({ service: input.service, serviceName, command, url }),
       spawnErrorPromise,
     ]);
   } catch (err) {
@@ -3849,6 +4255,9 @@ export function buildWorkspaceReadyComment(input: {
   lines.push(`- CWD: \`${input.workspace.cwd}\``);
   if (input.workspace.worktreePath && input.workspace.worktreePath !== input.workspace.cwd) {
     lines.push(`- Worktree: \`${input.workspace.worktreePath}\``);
+  }
+  for (const warning of input.workspace.warnings) {
+    lines.push(`- Warning: ${warning}`);
   }
   for (const service of input.runtimeServices) {
     const detail = service.url ? `${service.serviceName}: ${service.url}` : `${service.serviceName}: running`;
