@@ -285,6 +285,144 @@ if (!embeddedPostgresSupport.supported) {
   );
 }
 
+describeEmbeddedPostgres("issueService.addComment run id resolution (TWX-1304)", () => {
+  let db!: ReturnType<typeof createDb>;
+  let svc!: ReturnType<typeof issueService>;
+  let tempDb: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
+  let companyId!: string;
+  let agentId!: string;
+  let issueId!: string;
+
+  beforeAll(async () => {
+    tempDb = await startEmbeddedPostgresTestDatabase("paperclip-issue-comment-run-id-");
+    db = createDb(tempDb.connectionString);
+    svc = issueService(db);
+  }, 20_000);
+
+  afterEach(async () => {
+    await db.delete(issueComments);
+    await db.delete(issues);
+    await db.delete(heartbeatRuns);
+    await db.delete(agents);
+    await db.delete(instanceSettings);
+    await db.delete(companies);
+  });
+
+  afterAll(async () => {
+    await tempDb?.cleanup();
+  });
+
+  async function seedIssue() {
+    companyId = randomUUID();
+    agentId = randomUUID();
+    issueId = randomUUID();
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Paperclip",
+      issuePrefix: `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+      requireBoardApprovalForNewAgents: false,
+    });
+    await db.insert(agents).values({
+      id: agentId,
+      companyId,
+      name: "Backend",
+      role: "engineer",
+      status: "running",
+      adapterType: "codex_local",
+      adapterConfig: {},
+      runtimeConfig: {},
+      permissions: {},
+    });
+    await db.insert(issues).values({
+      id: issueId,
+      companyId,
+      title: "Comment target",
+      status: "in_progress",
+      priority: "medium",
+      assigneeAgentId: agentId,
+    });
+  }
+
+  async function addAgentComment(runId: string | null) {
+    return svc.addComment(issueId, "Progress update", { agentId, runId });
+  }
+
+  it("nulls a non-uuid synthetic run id instead of throwing", async () => {
+    await seedIssue();
+
+    await expect(addAgentComment("codex-heartbeat")).resolves.toMatchObject({
+      createdByRunId: null,
+    });
+
+    const rows = await db.select().from(issueComments).where(eq(issueComments.issueId, issueId));
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.createdByRunId).toBeNull();
+  });
+
+  it("nulls a valid uuid with no heartbeat_runs row instead of a FK violation", async () => {
+    await seedIssue();
+
+    await expect(addAgentComment(randomUUID())).resolves.toMatchObject({
+      createdByRunId: null,
+    });
+
+    const rows = await db.select().from(issueComments).where(eq(issueComments.issueId, issueId));
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.createdByRunId).toBeNull();
+  });
+
+  it("keeps a persisted same-agent run id", async () => {
+    await seedIssue();
+    const runId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: runId,
+      companyId,
+      agentId,
+      invocationSource: "assignment",
+      status: "running",
+    });
+
+    await expect(addAgentComment(runId)).resolves.toMatchObject({
+      createdByRunId: runId,
+    });
+
+    const rows = await db.select().from(issueComments).where(eq(issueComments.issueId, issueId));
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.createdByRunId).toBe(runId);
+  });
+
+  it("nulls a run id owned by another agent in the same company", async () => {
+    await seedIssue();
+    const otherAgentId = randomUUID();
+    const runId = randomUUID();
+    await db.insert(agents).values({
+      id: otherAgentId,
+      companyId,
+      name: "Other agent",
+      role: "engineer",
+      status: "running",
+      adapterType: "codex_local",
+      adapterConfig: {},
+      runtimeConfig: {},
+      permissions: {},
+    });
+    await db.insert(heartbeatRuns).values({
+      id: runId,
+      companyId,
+      agentId: otherAgentId,
+      invocationSource: "assignment",
+      status: "running",
+    });
+
+    await expect(addAgentComment(runId)).resolves.toMatchObject({
+      createdByRunId: null,
+    });
+
+    const rows = await db.select().from(issueComments).where(eq(issueComments.issueId, issueId));
+    expect(rows[0]?.createdByRunId).toBeNull();
+  });
+});
+
 describeEmbeddedPostgres("issueService.list participantAgentId", () => {
   let db!: ReturnType<typeof createDb>;
   let svc!: ReturnType<typeof issueService>;
