@@ -8669,7 +8669,14 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
               eq(heartbeatRuns.scheduledRetryReason, retryReason),
               inArray(heartbeatRuns.status, [...MAX_TURN_CONTINUATION_LIVE_RUN_STATUSES]),
               issueScopedRetryDedupe && issueId
-                ? sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}`
+                ? and(
+                    // Scope to the same agent so a stale retry left over from a
+                    // previous assignee cannot satisfy the dedupe for the new
+                    // assignee's run — it would be cancelled as issue_reassigned
+                    // at promotion, leaving no live cooldown retry at all.
+                    eq(heartbeatRuns.agentId, run.agentId),
+                    sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}`,
+                  )
                 : and(
                     eq(heartbeatRuns.retryOfRunId, run.id),
                     ...(issueScopedRetryDedupe
@@ -11150,8 +11157,10 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
             experimentalSettings.masterRuntimeFailover,
           ),
         });
-        await releaseIssueExecutionAndPromote(failedRun);
       }
+      // Park before releasing: a `blocked` issue is not eligible for the
+      // release path's immediate-recovery queueing, so exhaustion cannot spawn
+      // a fresh recovery run for an issue we just decided needs a human.
       if (
         retryOutcome?.outcome === "retry_exhausted" &&
         issueId &&
@@ -11164,6 +11173,9 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
           runId: run.id,
           message: `${message} Automatic cooldown retries are exhausted; parking the issue as blocked.`,
         });
+      }
+      if (failedRun) {
+        await releaseIssueExecutionAndPromote(failedRun);
       }
       await finalizeAgentStatus(agent.id, "failed");
       return;
