@@ -105,6 +105,16 @@ describe("isClaudeTransientUpstreamError", () => {
         errorMessage: "5-hour limit reached.",
       }),
     ).toBe(true);
+    // Session-limit wording is provider quota (not transient) since the
+    // upstream quota/transient split — quota-aware retries own this path.
+    expect(
+      isClaudeProviderQuotaError({
+        parsed: {
+          is_error: true,
+          result: "You've hit your session limit · resets 3:30pm (Europe/Vienna)",
+        },
+      }),
+    ).toBe(true);
     expect(
       isClaudeTransientUpstreamError({
         parsed: {
@@ -112,7 +122,7 @@ describe("isClaudeTransientUpstreamError", () => {
           result: "You've hit your session limit · resets 3:30pm (Europe/Vienna)",
         },
       }),
-    ).toBe(true);
+    ).toBe(false);
   });
 
   it("does not classify login/auth failures as transient", () => {

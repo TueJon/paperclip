@@ -218,20 +218,29 @@ describe("claude_local ACP lane", () => {
     expect(nodeVersionMeetsClaudeAcpMinimum()).toBe(true);
   });
 
-  it("defaults to ACP when prerequisites pass and falls back to CLI only for auto resolution", async () => {
+  it("defaults to CLI for implicit configs (fork policy) and honors explicit engine choices", async () => {
+    // Fork policy (TWX-1312): ACP stays opt-in — implicit configs run the CLI
+    // lane so the fork's quota detection and master-runtime failover keep
+    // parsing CLI output. Upstream defaults implicit configs to ACP instead.
     const root = await makeTempRoot("paperclip-claude-acp-default-");
     const commandPath = path.join(root, "bin", "claude-agent-acp");
     await fs.mkdir(path.dirname(commandPath), { recursive: true });
     await fs.writeFile(commandPath, "#!/usr/bin/env sh\n", "utf8");
     setNodeVersion("v22.12.0");
 
-    expect(resolveClaudeExecutionEngine({})).toEqual({ engine: "acp", explicit: false });
+    expect(resolveClaudeExecutionEngine({})).toEqual({ engine: "cli", explicit: false });
     await expect(
       resolveClaudeExecutionEngineForRun({
         config: { agentCommand: commandPath },
         executionTarget: null,
       }),
-    ).resolves.toEqual({ engine: "acp", explicit: false });
+    ).resolves.toEqual({ engine: "cli", explicit: false });
+    await expect(
+      resolveClaudeExecutionEngineForRun({
+        config: { engine: "acp", agentCommand: commandPath },
+        executionTarget: null,
+      }),
+    ).resolves.toEqual({ engine: "acp", explicit: true });
     await expect(
       resolveClaudeExecutionEngineForRun({
         config: { engine: "cli", agentCommand: commandPath },
@@ -239,17 +248,9 @@ describe("claude_local ACP lane", () => {
       }),
     ).resolves.toEqual({ engine: "cli", explicit: true });
 
+    // Explicit ACP is honored even when prerequisites fail — it fails loudly at
+    // execution instead of silently falling back.
     setNodeVersion("v22.11.0");
-    await expect(
-      resolveClaudeExecutionEngineForRun({
-        config: { agentCommand: commandPath },
-        executionTarget: null,
-      }),
-    ).resolves.toMatchObject({
-      engine: "cli",
-      explicit: false,
-      fallbackReason: expect.stringContaining("Node"),
-    });
     await expect(
       resolveClaudeExecutionEngineForRun({
         config: { engine: "acp", agentCommand: "/missing/claude-agent-acp" },

@@ -220,20 +220,29 @@ describe("gemini_local ACP lane", () => {
     expect(nodeVersionMeetsGeminiAcpMinimum()).toBe(true);
   });
 
-  it("defaults to ACP when prerequisites pass and falls back to CLI only for auto resolution", async () => {
+  it("defaults to CLI for implicit configs (fork policy) and honors explicit engine choices", async () => {
+    // Fork policy (TWX-1312): ACP stays opt-in — implicit configs run the CLI
+    // lane so the fork's quota detection and master-runtime failover keep
+    // parsing CLI output. Upstream defaults implicit configs to ACP instead.
     const root = await makeTempRoot("paperclip-gemini-acp-default-");
     const commandPath = path.join(root, "bin", "gemini");
     await fs.mkdir(path.dirname(commandPath), { recursive: true });
     await fs.writeFile(commandPath, "#!/usr/bin/env sh\n", "utf8");
     setNodeVersion("v20.0.0");
 
-    expect(resolveGeminiExecutionEngine({})).toEqual({ engine: "acp", explicit: false });
+    expect(resolveGeminiExecutionEngine({})).toEqual({ engine: "cli", explicit: false });
     await expect(
       resolveGeminiExecutionEngineForRun({
         config: { command: commandPath },
         executionTarget: null,
       }),
-    ).resolves.toEqual({ engine: "acp", explicit: false });
+    ).resolves.toEqual({ engine: "cli", explicit: false });
+    await expect(
+      resolveGeminiExecutionEngineForRun({
+        config: { engine: "acp", command: commandPath },
+        executionTarget: null,
+      }),
+    ).resolves.toEqual({ engine: "acp", explicit: true });
     await expect(
       resolveGeminiExecutionEngineForRun({
         config: { engine: "cli", command: commandPath },
@@ -245,17 +254,9 @@ describe("gemini_local ACP lane", () => {
       explicit: true,
     });
 
+    // Explicit ACP is honored even when prerequisites fail — it fails loudly at
+    // execution instead of silently falling back.
     setNodeVersion("v19.9.0");
-    await expect(
-      resolveGeminiExecutionEngineForRun({
-        config: { command: commandPath },
-        executionTarget: null,
-      }),
-    ).resolves.toMatchObject({
-      engine: "cli",
-      explicit: false,
-      fallbackReason: expect.stringContaining("Node"),
-    });
     await expect(
       resolveGeminiExecutionEngineForRun({
         config: { engine: "acp", command: "/missing/gemini" },
@@ -264,7 +265,7 @@ describe("gemini_local ACP lane", () => {
     ).resolves.toEqual({ engine: "acp", explicit: true });
   });
 
-  it("falls back to the CLI lane for remote auto runs", async () => {
+  it("keeps the CLI lane for implicit remote runs", async () => {
     await expect(
       resolveGeminiExecutionEngineForRun({
         config: {},
@@ -284,10 +285,9 @@ describe("gemini_local ACP lane", () => {
           },
         },
       }),
-    ).resolves.toMatchObject({
+    ).resolves.toEqual({
       engine: "cli",
       explicit: false,
-      fallbackReason: expect.stringContaining("remote environment"),
     });
   });
 

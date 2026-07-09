@@ -50,7 +50,10 @@ function normalizeEngine(value: unknown): GeminiEngineSelection {
   const raw = typeof value === "string" ? value.trim().toLowerCase() : "";
   if (raw === "acp") return { engine: "acp", explicit: true };
   if (raw === "cli") return { engine: "cli", explicit: true };
-  return { engine: "acp", explicit: false };
+  // Fork policy (TWX-1312): ACP stays opt-in. Upstream defaults implicit configs
+  // to ACP, but this fork's quota/limit detection and master-runtime failover
+  // parse the CLI lane's output, so implicit configs keep the CLI engine.
+  return { engine: "cli", explicit: false };
 }
 
 export function resolveGeminiExecutionEngine(config: Record<string, unknown>): GeminiEngineSelection {
