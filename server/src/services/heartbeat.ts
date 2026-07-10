@@ -3646,6 +3646,29 @@ export async function buildEffectiveRunSessionConfigMetadata(input: {
   };
 }
 
+export function buildTaskSessionWorkspaceConfigFingerprintValue(input: {
+  requestedMode: unknown;
+  effectiveMode: unknown;
+  projectPolicy: unknown;
+  issueSettings: unknown;
+  reusableExecutionWorkspaceConfig: unknown;
+  existingExecutionWorkspace: unknown;
+}) {
+  // Issue/project `updatedAt` values describe broad task metadata churn, not
+  // workspace configuration. Including them here invalidates the saved task
+  // session after ordinary comments, status changes, or checkout bookkeeping.
+  // The concrete workspace policy/settings/config values below already carry
+  // every input that can affect execution and therefore session compatibility.
+  return {
+    requestedMode: input.requestedMode,
+    effectiveMode: input.effectiveMode,
+    projectPolicy: input.projectPolicy,
+    issueSettings: input.issueSettings,
+    reusableExecutionWorkspaceConfig: input.reusableExecutionWorkspaceConfig,
+    existingExecutionWorkspace: input.existingExecutionWorkspace,
+  };
+}
+
 function buildWorkspaceConfigCategoryValues(input: {
   mode: unknown;
   projectId: unknown;
@@ -11754,15 +11777,9 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
       agentRuntimeConfig: agent.runtimeConfig,
       modelProfile: modelProfileMetadata,
       issueOverrides: issueAssigneeOverrides,
-      workspaceConfig: {
+      workspaceConfig: buildTaskSessionWorkspaceConfigFingerprintValue({
         requestedMode: requestedExecutionWorkspaceMode,
         effectiveMode: effectiveExecutionWorkspaceMode,
-        issueConfigRevisionAt: issueContext?.updatedAt instanceof Date
-          ? issueContext.updatedAt.toISOString()
-          : issueContext?.updatedAt ?? null,
-        projectConfigRevisionAt: projectContext?.updatedAt instanceof Date
-          ? projectContext.updatedAt.toISOString()
-          : projectContext?.updatedAt ?? null,
         projectPolicy: projectExecutionWorkspacePolicy,
         issueSettings: issueExecutionWorkspaceSettings,
         reusableExecutionWorkspaceConfig: requestedReusableExecutionWorkspaceConfig,
@@ -11776,9 +11793,9 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
               baseRef: reusableExistingExecutionWorkspace.baseRef,
               branchName: reusableExistingExecutionWorkspace.branchName,
               config: reusableExistingExecutionWorkspace.config,
-            }
+          }
           : null,
-      },
+      }),
       environment: {
         selectionSource: environmentResolution.source,
         selectedEnvironmentId,

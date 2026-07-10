@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  buildTaskSessionWorkspaceConfigFingerprintValue,
   coerceMasterRuntimeFallbackConfig,
   resolveTaskSessionConfigFreshness,
 } from "../services/heartbeat.ts";
@@ -84,6 +85,43 @@ describe("TWX session fingerprint freshness reads raw persisted params", () => {
     expect(decision.reset).toBe(true);
     expect(decision.reasons).toEqual([wakeReason]);
     expect(decision.storedFingerprint).toBe("v1:sha256:stable-fingerprint");
+  });
+});
+
+describe("TWX session fingerprint ignores task metadata churn", () => {
+  const stableWorkspaceConfig = {
+    requestedMode: "isolated_workspace",
+    effectiveMode: "isolated_workspace",
+    projectPolicy: { workspaceStrategy: { type: "git_worktree" } },
+    issueSettings: { branchName: "fix/TWX-1368" },
+    reusableExecutionWorkspaceConfig: null,
+    existingExecutionWorkspace: null,
+  };
+
+  it("does not fingerprint broad issue/project update timestamps", () => {
+    const beforeComment = {
+      ...stableWorkspaceConfig,
+      issueConfigRevisionAt: "2026-07-10T14:40:00.000Z",
+      projectConfigRevisionAt: "2026-07-10T13:00:00.000Z",
+    };
+    const afterComment = {
+      ...stableWorkspaceConfig,
+      issueConfigRevisionAt: "2026-07-10T14:47:00.000Z",
+      projectConfigRevisionAt: "2026-07-10T14:45:00.000Z",
+    };
+
+    expect(buildTaskSessionWorkspaceConfigFingerprintValue(beforeComment)).toEqual(
+      buildTaskSessionWorkspaceConfigFingerprintValue(afterComment),
+    );
+  });
+
+  it("still fingerprints concrete workspace settings", () => {
+    expect(buildTaskSessionWorkspaceConfigFingerprintValue(stableWorkspaceConfig)).not.toEqual(
+      buildTaskSessionWorkspaceConfigFingerprintValue({
+        ...stableWorkspaceConfig,
+        issueSettings: { branchName: "fix/TWX-1368-v2" },
+      }),
+    );
   });
 });
 
