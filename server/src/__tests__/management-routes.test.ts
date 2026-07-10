@@ -7,7 +7,9 @@ import {
   activityLog,
   agents,
   approvals,
+  authUsers,
   companies,
+  companyMemberships,
   createDb,
   crossCompanyAgentGrants,
   heartbeatRuns,
@@ -20,6 +22,8 @@ import {
   routines,
 } from "@paperclipai/db";
 import { LOW_TRUST_REVIEW_PRESET } from "@paperclipai/shared";
+import { createLocalAgentJwt } from "../agent-auth-jwt.js";
+import { actorMiddleware } from "../middleware/auth.js";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
@@ -48,6 +52,18 @@ async function createApp(db: Db, actor: Express.Request["actor"]) {
   });
   app.use("/api", managementRoutes(db));
   app.use("/api", approvalRoutes(db));
+  app.use((err: any, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+    res.status(err.status ?? 500).json({ error: err.message ?? "Internal server error" });
+  });
+  return app;
+}
+
+async function createRunJwtApp(db: Db) {
+  const { managementRoutes } = await import("../routes/management.js");
+  const app = express();
+  app.use(express.json());
+  app.use(actorMiddleware(db, { deploymentMode: "authenticated" }));
+  app.use("/api", managementRoutes(db));
   app.use((err: any, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
     res.status(err.status ?? 500).json({ error: err.message ?? "Internal server error" });
   });
@@ -132,11 +148,13 @@ describeEmbeddedPostgres("management routes", () => {
   let tempDb: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
   const previousAllowedSourceCompanyIds =
     process.env[CROSS_COMPANY_AGENT_SOURCE_COMPANY_IDS_ENV_VAR];
+  const previousAgentJwtSecret = process.env.PAPERCLIP_AGENT_JWT_SECRET;
 
   beforeAll(async () => {
     tempDb = await startEmbeddedPostgresTestDatabase("paperclip-management-routes-");
     db = createDb(tempDb.connectionString);
     process.env[CROSS_COMPANY_AGENT_SOURCE_COMPANY_IDS_ENV_VAR] = TEST_SOURCE_COMPANY_ID;
+    process.env.PAPERCLIP_AGENT_JWT_SECRET = "management-route-test-secret";
   }, 20_000);
 
   afterEach(async () => {
@@ -151,7 +169,9 @@ describeEmbeddedPostgres("management routes", () => {
     await db.delete(issues);
     await db.delete(projects);
     await db.delete(crossCompanyAgentGrants);
+    await db.delete(companyMemberships);
     await db.delete(agents);
+    await db.delete(authUsers);
     await db.delete(companies);
   });
 
@@ -162,6 +182,8 @@ describeEmbeddedPostgres("management routes", () => {
       process.env[CROSS_COMPANY_AGENT_SOURCE_COMPANY_IDS_ENV_VAR] =
         previousAllowedSourceCompanyIds;
     }
+    if (previousAgentJwtSecret === undefined) delete process.env.PAPERCLIP_AGENT_JWT_SECRET;
+    else process.env.PAPERCLIP_AGENT_JWT_SECRET = previousAgentJwtSecret;
     await tempDb?.cleanup();
   });
 
@@ -855,6 +877,74 @@ describeEmbeddedPostgres("management routes", () => {
       [sourceCompany.id, targetCompany.id].sort(),
     );
     expect(auditRows.every((row) => row.runId === sourceRun.id)).toBe(true);
+  }, 30_000);
+
+  it("lets an actual run JWT exercise a delegate grant for its active responsible user", async () => {
+    const sourceCompany = await seedCompany(db, TEST_SOURCE_COMPANY_ID, "JwtDelegSource");
+    const targetCompany = await seedCompany(db, undefined, "JwtDelegTarget");
+    const sourceAgent = await seedAgent(db, sourceCompany.id, "JwtDelegSource");
+    const targetCeo = await seedAgent(db, targetCompany.id, "JwtDelegTargetCeo", "idle", "ceo");
+    const responsibleUserId = randomUUID();
+    await db.insert(authUsers).values({
+      id: responsibleUserId,
+      name: "Responsible operator",
+      email: `operator-${randomUUID()}@example.com`,
+      emailVerified: true,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    });
+    await db.insert(companyMemberships).values({
+      companyId: targetCompany.id,
+      principalType: "user",
+      principalId: responsibleUserId,
+      membershipRole: "operator",
+      status: "active",
+    });
+    const sourceRun = await db
+      .insert(heartbeatRuns)
+      .values({
+        companyId: sourceCompany.id,
+        agentId: sourceAgent.id,
+        responsibleUserId,
+        status: "running",
+        invocationSource: "assignment",
+        livenessState: "completed",
+        startedAt: minutesAgo(10),
+      })
+      .returning()
+      .then((rows) => rows[0]!);
+    const grant = await db
+      .insert(crossCompanyAgentGrants)
+      .values({
+        sourceCompanyId: sourceCompany.id,
+        principalType: "agent",
+        principalId: sourceAgent.id,
+        targetCompanyId: targetCompany.id,
+        capability: "delegate",
+        status: "active",
+        maxUses: 3,
+      })
+      .returning()
+      .then((rows) => rows[0]!);
+    const token = createLocalAgentJwt(
+      sourceAgent.id,
+      sourceCompany.id,
+      "codex_local",
+      sourceRun.id,
+      responsibleUserId,
+    );
+
+    const res = await request(await createRunJwtApp(db))
+      .post(`/api/management/companies/${targetCompany.id}/delegated-issues`)
+      .set("Authorization", `Bearer ${token}`)
+      .set("X-Paperclip-Run-Id", sourceRun.id)
+      .send({ title: "Run-scoped delegated issue" });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(201);
+    expect(res.body).toMatchObject({
+      issue: { companyId: targetCompany.id, assigneeAgentId: targetCeo.id },
+      access: { mode: "cross_company_grant", grantId: grant.id, grantUsedCount: 1, grantMaxUses: 3 },
+    });
   }, 30_000);
 
   it("increments grant usage on cross-company delegation and reports remaining quota", async () => {
