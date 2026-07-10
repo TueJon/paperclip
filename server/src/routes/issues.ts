@@ -2937,13 +2937,12 @@ export function issueRoutes(
     return decision !== true && decision.reason === "allow_revoked_checkout_run_grace";
   }
 
-  // Resolves whether the requesting agent run previously held this issue's
-  // checkout before a mid-run reassignment revoked it (TWX-1313).
+  // Atomically consumes the requesting run's one-shot post-reassignment grace.
   async function findRevokedCheckoutRunGrace(req: Request, issue: { id: string }) {
     if (req.actor.type !== "agent" || !req.actor.agentId) return null;
     const runId = req.actor.runId?.trim();
     if (!runId) return null;
-    if (!(await svc.hasCheckoutRevocationGrace(issue.id, req.actor.agentId, runId))) return null;
+    if (!(await svc.consumeCheckoutRevocationGrace(issue.id, req.actor.agentId, runId))) return null;
     return { agentId: req.actor.agentId, runId };
   }
 

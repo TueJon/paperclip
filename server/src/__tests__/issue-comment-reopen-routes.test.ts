@@ -13,7 +13,7 @@ const mockIssueService = vi.hoisted(() => ({
   listWakeableBlockedDependents: vi.fn(),
   getWakeableParentAfterChildCompletion: vi.fn(),
   // TWX-1313: denial paths consult the checkout-revocation grace before responding.
-  hasCheckoutRevocationGrace: vi.fn(async () => false),
+  consumeCheckoutRevocationGrace: vi.fn(async () => false),
   listComments: vi.fn(async () => []),
 }));
 

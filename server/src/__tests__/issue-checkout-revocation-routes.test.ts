@@ -12,7 +12,7 @@ const mockIssueService = vi.hoisted(() => ({
   findMentionedAgents: vi.fn(),
   listWakeableBlockedDependents: vi.fn(),
   getWakeableParentAfterChildCompletion: vi.fn(),
-  hasCheckoutRevocationGrace: vi.fn(),
+  consumeCheckoutRevocationGrace: vi.fn(),
   listComments: vi.fn(),
 }));
 
@@ -217,8 +217,8 @@ function makeIssue(status: "todo" | "done" | "blocked" | "cancelled" | "in_progr
 describe.sequential("issue checkout revocation grace routes (TWX-1313)", () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    mockIssueService.hasCheckoutRevocationGrace.mockReset();
-    mockIssueService.hasCheckoutRevocationGrace.mockResolvedValue(false);
+    mockIssueService.consumeCheckoutRevocationGrace.mockReset();
+    mockIssueService.consumeCheckoutRevocationGrace.mockResolvedValue(false);
     mockIssueService.listComments.mockReset();
     mockIssueService.listComments.mockResolvedValue([]);
     mockIssueService.getById.mockReset();
@@ -402,7 +402,7 @@ describe.sequential("issue checkout revocation grace routes (TWX-1313)", () => {
   it("lets the revoked run post its comment despite the boundary denial", async () => {
     mockIssueService.getById.mockResolvedValue(makeIssue("in_progress"));
     denyBoundaryAccess();
-    mockIssueService.hasCheckoutRevocationGrace.mockResolvedValue(true);
+    mockIssueService.consumeCheckoutRevocationGrace.mockResolvedValue(true);
     mockPreservedComment("comment-1");
 
     const res = await request(await installActor(createApp(), revokedRunActor()))
@@ -410,7 +410,7 @@ describe.sequential("issue checkout revocation grace routes (TWX-1313)", () => {
       .send({ body: "final work report" });
 
     expect(res.status, JSON.stringify(res.body)).toBe(201);
-    expect(mockIssueService.hasCheckoutRevocationGrace).toHaveBeenCalledWith(
+    expect(mockIssueService.consumeCheckoutRevocationGrace).toHaveBeenCalledWith(
       ISSUE_ID,
       REVOKED_AGENT_ID,
       REVOKED_RUN_ID,
@@ -426,7 +426,7 @@ describe.sequential("issue checkout revocation grace routes (TWX-1313)", () => {
   it("treats the grace as comment-only on closed issues (no reopen side effects)", async () => {
     mockIssueService.getById.mockResolvedValue(makeIssue("done"));
     denyBoundaryAccess();
-    mockIssueService.hasCheckoutRevocationGrace.mockResolvedValue(true);
+    mockIssueService.consumeCheckoutRevocationGrace.mockResolvedValue(true);
     mockPreservedComment("comment-1");
 
     const res = await request(await installActor(createApp(), revokedRunActor()))
@@ -442,7 +442,7 @@ describe.sequential("issue checkout revocation grace routes (TWX-1313)", () => {
   it("still denies comments from runs without a recorded revocation", async () => {
     mockIssueService.getById.mockResolvedValue(makeIssue("in_progress"));
     denyBoundaryAccess();
-    mockIssueService.hasCheckoutRevocationGrace.mockResolvedValue(false);
+    mockIssueService.consumeCheckoutRevocationGrace.mockResolvedValue(false);
 
     const res = await request(await installActor(createApp(), revokedRunActor()))
       .post(`/api/issues/${ISSUE_ID}/comments`)
@@ -456,7 +456,7 @@ describe.sequential("issue checkout revocation grace routes (TWX-1313)", () => {
   it("preserves a boundary-denied PATCH from the revoked run as a visible comment", async () => {
     mockIssueService.getById.mockResolvedValue(makeIssue("in_progress"));
     denyBoundaryAccess();
-    mockIssueService.hasCheckoutRevocationGrace.mockResolvedValue(true);
+    mockIssueService.consumeCheckoutRevocationGrace.mockResolvedValue(true);
     mockPreservedComment("comment-99");
 
     const res = await request(await installActor(createApp(), revokedRunActor()))
@@ -494,7 +494,7 @@ describe.sequential("issue checkout revocation grace routes (TWX-1313)", () => {
     // Boundary access allowed (beforeEach default), but the issue is assigned
     // to and checked out by the new agent.
     mockIssueService.getById.mockResolvedValue(makeIssue("in_progress"));
-    mockIssueService.hasCheckoutRevocationGrace.mockResolvedValue(true);
+    mockIssueService.consumeCheckoutRevocationGrace.mockResolvedValue(true);
     mockPreservedComment("comment-99");
 
     const res = await request(await installActor(createApp(), revokedRunActor()))
@@ -511,7 +511,7 @@ describe.sequential("issue checkout revocation grace routes (TWX-1313)", () => {
 
   it("keeps the plain denial for PATCHes from runs without a recorded revocation", async () => {
     mockIssueService.getById.mockResolvedValue(makeIssue("in_progress"));
-    mockIssueService.hasCheckoutRevocationGrace.mockResolvedValue(false);
+    mockIssueService.consumeCheckoutRevocationGrace.mockResolvedValue(false);
 
     const res = await request(await installActor(createApp(), revokedRunActor()))
       .patch(`/api/issues/${ISSUE_ID}`)
@@ -524,7 +524,7 @@ describe.sequential("issue checkout revocation grace routes (TWX-1313)", () => {
 
   it("dedupes repeated captures of the same rejected work report", async () => {
     mockIssueService.getById.mockResolvedValue(makeIssue("in_progress"));
-    mockIssueService.hasCheckoutRevocationGrace.mockResolvedValue(true);
+    mockIssueService.consumeCheckoutRevocationGrace.mockResolvedValue(true);
     mockIssueService.listComments.mockResolvedValue([
       { id: "comment-77", createdByRunId: REVOKED_RUN_ID, body: "final work report" },
     ]);

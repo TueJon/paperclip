@@ -7546,21 +7546,19 @@ export function issueService(db: Db) {
       });
     },
 
-    // True when `runId` (owned by `agentId`) held this issue's checkout or
-    // execution lock at the moment a reassignment revoked it (TWX-1313). Grants
-    // the originating run a narrow post-reassignment write grace so its final
-    // work report is not silently discarded.
-    hasCheckoutRevocationGrace: async (issueId: string, agentId: string, runId: string) => {
+    // Atomically consumes the one-shot grace recorded when `runId` (owned by
+    // `agentId`) lost this issue's checkout or execution lock to reassignment
+    // (TWX-1313). Concurrent or later attempts cannot reuse the same grace.
+    consumeCheckoutRevocationGrace: async (issueId: string, agentId: string, runId: string) => {
       if (!isUuidLike(issueId) || !isUuidLike(agentId) || !isUuidLike(runId)) return false;
       const [row] = await db
-        .select({ id: issueCheckoutRevocations.id })
-        .from(issueCheckoutRevocations)
+        .delete(issueCheckoutRevocations)
         .where(and(
           eq(issueCheckoutRevocations.issueId, issueId),
           eq(issueCheckoutRevocations.agentId, agentId),
           eq(issueCheckoutRevocations.runId, runId),
         ))
-        .limit(1);
+        .returning({ id: issueCheckoutRevocations.id });
       return Boolean(row);
     },
 

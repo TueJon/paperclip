@@ -6,8 +6,9 @@ import { heartbeatRuns } from "./heartbeat_runs.js";
 
 // Records that `runId` (owned by `agentId`) held the checkout/execution lock on
 // `issueId` when a reassignment revoked it mid-run. The originating run keeps a
-// narrow write grace on the issue (comment + captured-update trace) so its work
-// report is not silently lost to a 403 (TWX-1313).
+// one-shot write grace on the issue (comment + captured-update trace) so its
+// final work report is not silently lost to a 403 (TWX-1313). The service
+// consumes the row atomically when authorizing that final write.
 export const issueCheckoutRevocations = pgTable(
   "issue_checkout_revocations",
   {

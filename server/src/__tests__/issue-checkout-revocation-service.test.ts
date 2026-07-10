@@ -128,18 +128,22 @@ describeEmbeddedPostgres("issueService checkout revocation grace (TWX-1313)", ()
       expect(row.revokedByUserId).toBe("board-user");
     }
 
-    await expect(
-      svc.hasCheckoutRevocationGrace(seed.issueId, seed.ownerAgentId, seed.checkoutRunId),
-    ).resolves.toBe(true);
-    await expect(
-      svc.hasCheckoutRevocationGrace(seed.issueId, seed.ownerAgentId, seed.executionRunId),
-    ).resolves.toBe(true);
     // The grace is scoped to the revoked agent+run pair.
     await expect(
-      svc.hasCheckoutRevocationGrace(seed.issueId, seed.peerAgentId, seed.checkoutRunId),
+      svc.consumeCheckoutRevocationGrace(seed.issueId, seed.peerAgentId, seed.checkoutRunId),
     ).resolves.toBe(false);
     await expect(
-      svc.hasCheckoutRevocationGrace(seed.issueId, seed.ownerAgentId, randomUUID()),
+      svc.consumeCheckoutRevocationGrace(seed.issueId, seed.ownerAgentId, randomUUID()),
+    ).resolves.toBe(false);
+    await expect(
+      svc.consumeCheckoutRevocationGrace(seed.issueId, seed.ownerAgentId, seed.checkoutRunId),
+    ).resolves.toBe(true);
+    await expect(
+      svc.consumeCheckoutRevocationGrace(seed.issueId, seed.ownerAgentId, seed.executionRunId),
+    ).resolves.toBe(true);
+    // Each revoked run gets exactly one preserved final-write attempt.
+    await expect(
+      svc.consumeCheckoutRevocationGrace(seed.issueId, seed.ownerAgentId, seed.checkoutRunId),
     ).resolves.toBe(false);
   });
 
@@ -154,7 +158,7 @@ describeEmbeddedPostgres("issueService checkout revocation grace (TWX-1313)", ()
       .where(eq(issueCheckoutRevocations.issueId, seed.issueId));
     expect(revocations).toHaveLength(0);
     await expect(
-      svc.hasCheckoutRevocationGrace(seed.issueId, seed.ownerAgentId, seed.checkoutRunId),
+      svc.consumeCheckoutRevocationGrace(seed.issueId, seed.ownerAgentId, seed.checkoutRunId),
     ).resolves.toBe(false);
   });
 
@@ -180,7 +184,7 @@ describeEmbeddedPostgres("issueService checkout revocation grace (TWX-1313)", ()
   it("rejects non-uuid grace lookups without touching the database", async () => {
     const seed = await seedCheckedOutIssue();
     await expect(
-      svc.hasCheckoutRevocationGrace(seed.issueId, seed.ownerAgentId, "not-a-run-id"),
+      svc.consumeCheckoutRevocationGrace(seed.issueId, seed.ownerAgentId, "not-a-run-id"),
     ).resolves.toBe(false);
   });
 });
