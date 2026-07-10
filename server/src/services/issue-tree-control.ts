@@ -729,6 +729,7 @@ export function issueTreeControlService(db: Db) {
         const createdByRunId = await resolveOwnedRunId(tx, {
           runId: input.actor.runId,
           companyId,
+          actorType: input.actor.actorType,
           agentId: input.actor.agentId,
         });
         const [createdHold] = await tx
@@ -812,6 +813,7 @@ export function issueTreeControlService(db: Db) {
       const createdByRunId = await resolveOwnedRunId(tx, {
         runId: input.actor.runId,
         companyId,
+        actorType: input.actor.actorType,
         agentId: input.actor.agentId,
       });
       const [createdHold] = await tx
@@ -971,6 +973,7 @@ export function issueTreeControlService(db: Db) {
       const releasedByRunId = await resolveOwnedRunId(tx, {
         runId: input.actor.runId,
         companyId,
+        actorType: input.actor.actorType,
         agentId: input.actor.agentId,
       });
       const restored: TreeStatusUpdateResult["updatedIssues"] = [];
@@ -1145,6 +1148,7 @@ export function issueTreeControlService(db: Db) {
     const releasedByRunId = await resolveOwnedRunId(db, {
       runId: input.actor.runId,
       companyId,
+      actorType: input.actor.actorType,
       agentId: input.actor.agentId,
     });
     const [updated] = await db

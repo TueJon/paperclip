@@ -5499,6 +5499,7 @@ export function issueRoutes(
     const createdByRunId = await resolveOwnedRunId(db, {
       runId: actor.runId,
       companyId: issue.companyId,
+      actorType: actor.actorType,
       agentId: actor.agentId,
     });
     const sourceTrust = await sourceTrustForActorWrite(issue, actor);
@@ -6028,6 +6029,7 @@ export function issueRoutes(
       const createdByRunId = await resolveOwnedRunId(tx, {
         runId: actor.runId,
         companyId: issue.companyId,
+        actorType: actor.actorType,
         agentId: actor.agentId,
       });
       const markPromoted = { sourceTrust: promotionTrust, updatedAt: promotedAt };
@@ -7469,6 +7471,7 @@ export function issueRoutes(
           const createdByRunId = await resolveOwnedRunId(tx, {
             runId: actor.runId,
             companyId: updated.companyId,
+            actorType: actor.actorType,
             agentId: actor.agentId ?? null,
           });
 
@@ -9342,6 +9345,7 @@ export function issueRoutes(
             const createdByRunId = await resolveOwnedRunId(tx, {
               runId: actor.runId,
               companyId: updated.companyId,
+              actorType: actor.actorType,
               agentId: actor.agentId ?? null,
             });
             await tx.insert(issueExecutionDecisions).values({

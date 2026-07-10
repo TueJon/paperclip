@@ -344,13 +344,14 @@ function ownerActor() {
   };
 }
 
-function boardActor() {
+function boardActor(overrides: Record<string, unknown> = {}) {
   return {
     type: "board",
     userId: "board-user",
     companyIds: [companyId],
     source: "local_implicit",
     isInstanceAdmin: false,
+    ...overrides,
   };
 }
 
@@ -1001,6 +1002,26 @@ describe("agent issue mutation checkout ownership", () => {
       issueId,
       companyId,
       expect.objectContaining({ createdByRunId: ownerRunId }),
+    );
+  });
+
+  it("does not persist a board session run id for document upserts", async () => {
+    const app = await createApp(boardActor({ runId: "66666666-6666-4666-8666-666666666666" }));
+
+    await request(app)
+      .put(`/api/issues/${issueId}/documents/plan`)
+      .send({ format: "markdown", body: "# updated" })
+      .expect(200);
+
+    expect(mockDocumentService.upsertIssueDocument).toHaveBeenCalledWith(
+      expect.objectContaining({
+        issueId,
+        key: "plan",
+        createdByAgentId: null,
+        createdByUserId: "board-user",
+        createdByRunId: null,
+        lockedDocumentStrategy: "conflict",
+      }),
     );
   });
 

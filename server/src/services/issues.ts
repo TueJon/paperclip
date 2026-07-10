@@ -7556,6 +7556,7 @@ export function issueService(db: Db) {
       const createdByRunId = await resolveOwnedRunId(dbOrTx, {
         runId: actor.runId,
         companyId: issue.companyId,
+        actorType: actor.agentId ? "agent" : actor.userId ? "user" : "system",
         agentId: actor.agentId ?? null,
       });
       const [comment] = await dbOrTx

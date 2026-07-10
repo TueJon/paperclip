@@ -8,6 +8,7 @@ type DbReader = Pick<Db, "select">;
 export type ResolveOwnedRunIdInput = {
   runId: string | null | undefined;
   companyId: string;
+  actorType: "user" | "agent" | "system";
   agentId?: string | null;
 };
 
@@ -24,6 +25,7 @@ export async function resolveOwnedRunId(
   input: ResolveOwnedRunIdInput,
 ): Promise<string | null> {
   if (!input.runId || !isUuidLike(input.runId)) return null;
+  if (input.actorType !== "agent") return null;
 
   const run = await dbOrTx
     .select({

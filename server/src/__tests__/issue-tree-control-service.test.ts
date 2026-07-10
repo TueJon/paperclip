@@ -264,6 +264,44 @@ describeEmbeddedPostgres("issueTreeControlService", () => {
     expect(released.members).toHaveLength(1);
   });
 
+  it("does not persist run attribution for non-agent actors on hold mutations", async () => {
+    const companyId = randomUUID();
+    const rootIssueId = randomUUID();
+    const sessionRunId = randomUUID();
+
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Paperclip",
+      issuePrefix: `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+      requireBoardApprovalForNewAgents: false,
+    });
+    await db.insert(issues).values({
+      id: rootIssueId,
+      companyId,
+      title: "Root",
+      status: "todo",
+      priority: "medium",
+    });
+
+    const svc = issueTreeControlService(db);
+    const created = await svc.createHold(companyId, rootIssueId, {
+      mode: "pause",
+      reason: "operator requested pause",
+      actor: {
+        actorType: "user",
+        actorId: "board-user",
+        userId: "board-user",
+        runId: sessionRunId,
+      },
+    });
+
+    const holds = await db
+      .select({ createdByRunId: issueTreeHolds.createdByRunId })
+      .from(issueTreeHolds)
+      .where(eq(issueTreeHolds.id, created.hold.id));
+    expect(holds[0]?.createdByRunId).toBeNull();
+  });
+
   it("cancels non-terminal issue statuses and restores from the cancel snapshot", async () => {
     const companyId = randomUUID();
     const rootIssueId = randomUUID();

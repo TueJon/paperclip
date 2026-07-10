@@ -1516,6 +1516,7 @@ export function executionWorkspaceService(db: Db) {
         const createdByRunId = await resolveOwnedRunId(tx, {
           runId: input.actor.runId,
           companyId: lockedWorkspace.companyId,
+          actorType: input.actor.actorType,
           agentId: input.actor.agentId,
         });
         const [auditComment] = await tx
