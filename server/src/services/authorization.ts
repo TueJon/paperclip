@@ -505,7 +505,7 @@ function activeResponsibleUserCanAuthorizeIssueAction(
     membership &&
     membership.status === "active" &&
     membership.membershipRole !== "viewer" &&
-    (action === "issue:comment" || action === "issue:mutate")
+    (action === "issue:comment" || action === "issue:mutate" || action === "issue:delegate")
   );
 }
 
