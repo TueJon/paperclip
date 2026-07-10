@@ -3649,8 +3649,14 @@ export async function buildEffectiveRunSessionConfigMetadata(input: {
 export function buildTaskSessionWorkspaceConfigFingerprintValue(input: {
   requestedMode: unknown;
   effectiveMode: unknown;
+  projectId: unknown;
+  projectWorkspaceId: unknown;
+  executionWorkspaceId: unknown;
   projectPolicy: unknown;
+  issueWorkMode: unknown;
+  issueExecutionPolicy: unknown;
   issueSettings: unknown;
+  trustPreset: unknown;
   reusableExecutionWorkspaceConfig: unknown;
   existingExecutionWorkspace: unknown;
 }) {
@@ -3662,8 +3668,14 @@ export function buildTaskSessionWorkspaceConfigFingerprintValue(input: {
   return {
     requestedMode: input.requestedMode,
     effectiveMode: input.effectiveMode,
+    projectId: input.projectId,
+    projectWorkspaceId: input.projectWorkspaceId,
+    executionWorkspaceId: input.executionWorkspaceId,
     projectPolicy: input.projectPolicy,
+    issueWorkMode: input.issueWorkMode,
+    issueExecutionPolicy: input.issueExecutionPolicy,
     issueSettings: input.issueSettings,
+    trustPreset: input.trustPreset,
     reusableExecutionWorkspaceConfig: input.reusableExecutionWorkspaceConfig,
     existingExecutionWorkspace: input.existingExecutionWorkspace,
   };
@@ -11780,8 +11792,14 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
       workspaceConfig: buildTaskSessionWorkspaceConfigFingerprintValue({
         requestedMode: requestedExecutionWorkspaceMode,
         effectiveMode: effectiveExecutionWorkspaceMode,
+        projectId: issueContext?.projectId ?? projectContext?.id ?? null,
+        projectWorkspaceId: issueContext?.projectWorkspaceId ?? null,
+        executionWorkspaceId: issueContext?.executionWorkspaceId ?? null,
         projectPolicy: projectExecutionWorkspacePolicy,
+        issueWorkMode: issueContext?.workMode ?? null,
+        issueExecutionPolicy: issueContext?.executionPolicy ?? null,
         issueSettings: issueExecutionWorkspaceSettings,
+        trustPreset,
         reusableExecutionWorkspaceConfig: requestedReusableExecutionWorkspaceConfig,
         existingExecutionWorkspace: reusableExistingExecutionWorkspace
           ? {
