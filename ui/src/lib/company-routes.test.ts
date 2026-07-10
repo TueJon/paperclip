@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import {
   applyCompanyPrefix,
@@ -5,6 +6,22 @@ import {
   isBoardPathWithoutPrefix,
   toCompanyRelativePath,
 } from "./company-routes";
+
+function literalBoardRouteRoots(): string[] {
+  const appSource = readFileSync(new URL("../App.tsx", import.meta.url), "utf8");
+  const start = appSource.indexOf("function boardRoutes()");
+  const end = appSource.indexOf("function InboxRootRedirect()", start);
+
+  if (start < 0 || end < 0) {
+    throw new Error("Could not locate boardRoutes() in App.tsx");
+  }
+
+  const roots = [...appSource.slice(start, end).matchAll(/<Route\b[^>]*\bpath="([^"]+)"/g)]
+    .map(([, path]) => path!.split("/")[0]!)
+    .filter((root) => root !== "*" && !root.startsWith(":"));
+
+  return [...new Set(roots)].sort();
+}
 
 describe("company routes", () => {
   it("treats execution workspace paths as board routes that need a company prefix", () => {
@@ -36,32 +53,41 @@ describe("company routes", () => {
     expect(toCompanyRelativePath("/PAP/search?q=foo")).toBe("/search?q=foo");
   });
 
-  // Regression for PAP-10257: Team Catalog navigation (auto-select + row/file
-  // clicks) produces company-relative `/teams-catalog/<key>` paths. Without
-  // `teams-catalog` in the board-route allowlist, `extractCompanyPrefixFromPath`
-  // misread the first segment as a company prefix and `useNavigate` skipped the
-  // rewrite, dropping the `/PAP/` prefix and crashing into "Company not found".
-  it("re-prefixes team catalog routes so navigate preserves the company prefix", () => {
-    expect(isBoardPathWithoutPrefix("/teams")).toBe(false);
-    expect(isBoardPathWithoutPrefix("/teams-catalog")).toBe(true);
-    expect(isBoardPathWithoutPrefix("/teams-catalog/core-exec-team")).toBe(true);
-    expect(extractCompanyPrefixFromPath("/teams-catalog/core-exec-team")).toBeNull();
+  // Regression for TWX-1319: the new Work sidebar links (Favourites, Research)
+  // — and the older pipelines/review-queue/learnings routes — were missing from
+  // the board-route allowlist, so `extractCompanyPrefixFromPath` misread the
+  // first segment as a company prefix, NavLink skipped the rewrite, and the
+  // router resolved e.g. `/favourites` as company "FAVOURITES" → error page.
+  it("re-prefixes favourites/research and other board roots missing from the allowlist", () => {
+    for (const root of ["favourites", "research", "pipelines", "review-queue", "learnings"]) {
+      expect(isBoardPathWithoutPrefix(`/${root}`)).toBe(true);
+      expect(extractCompanyPrefixFromPath(`/${root}`)).toBeNull();
+      expect(applyCompanyPrefix(`/${root}`, "TWX")).toBe(`/TWX/${root}`);
+      expect(toCompanyRelativePath(`/TWX/${root}`)).toBe(`/${root}`);
+    }
+    // Already-prefixed paths stay untouched (idempotent — no double prefix).
+    expect(applyCompanyPrefix("/TWX/favourites", "TWX")).toBe("/TWX/favourites");
+  });
 
-    // Auto-select effect: `/teams-catalog/<first-key>` must gain the `/PAP/` prefix.
-    expect(applyCompanyPrefix("/teams-catalog/core-exec-team", "PAP")).toBe(
-      "/PAP/teams-catalog/core-exec-team",
+  it("keeps every literal company route root in the board-route allowlist", () => {
+    for (const root of literalBoardRouteRoots()) {
+      expect(isBoardPathWithoutPrefix(`/${root}`), root).toBe(true);
+    }
+  });
+
+  it("does not reserve the stale teams-catalog root without an App route", () => {
+    expect(literalBoardRouteRoots()).not.toContain("teams-catalog");
+    expect(isBoardPathWithoutPrefix("/teams-catalog")).toBe(false);
+  });
+
+  it("re-prefixes plugin pages and preserves nested plugin paths", () => {
+    expect(isBoardPathWithoutPrefix("/plugins/example-plugin")).toBe(true);
+    expect(extractCompanyPrefixFromPath("/plugins/example-plugin")).toBeNull();
+    expect(applyCompanyPrefix("/plugins/example-plugin", "TWX")).toBe(
+      "/TWX/plugins/example-plugin",
     );
-    // File-tree click: nested `/files/<encoded>` path is preserved under the prefix.
-    expect(applyCompanyPrefix("/teams-catalog/core-exec-team/files/TEAM.md", "PAP")).toBe(
-      "/PAP/teams-catalog/core-exec-team/files/TEAM.md",
-    );
-    // Already-prefixed paths are left untouched (idempotent — no double prefix).
-    expect(applyCompanyPrefix("/PAP/teams-catalog/core-exec-team", "PAP")).toBe(
-      "/PAP/teams-catalog/core-exec-team",
-    );
-    // Round-trips back to a company-relative path.
-    expect(toCompanyRelativePath("/PAP/teams-catalog/core-exec-team")).toBe(
-      "/teams-catalog/core-exec-team",
+    expect(toCompanyRelativePath("/TWX/plugins/example-plugin")).toBe(
+      "/plugins/example-plugin",
     );
   });
 

@@ -1,9 +1,10 @@
 const BOARD_ROUTE_ROOTS = new Set([
   "dashboard",
+  "onboarding",
   "companies",
   "company",
   "skills",
-  "teams-catalog",
+  "plugins",
   "org",
   "agents",
   "projects",
@@ -29,6 +30,8 @@ const BOARD_ROUTE_ROOTS = new Set([
   "search",
   "settings",
   "timeline",
+  "tests",
+  "instance",
 ]);
 
 const GLOBAL_ROUTE_ROOTS = new Set(["auth", "invite", "board-claim", "cli-auth", "docs", "instance"]);
