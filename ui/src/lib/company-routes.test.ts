@@ -65,6 +65,22 @@ describe("company routes", () => {
     );
   });
 
+  // Regression for TWX-1319: the new Work sidebar links (Favourites, Research)
+  // — and the older pipelines/review-queue/learnings routes — were missing from
+  // the board-route allowlist, so `extractCompanyPrefixFromPath` misread the
+  // first segment as a company prefix, NavLink skipped the rewrite, and the
+  // router resolved e.g. `/favourites` as company "FAVOURITES" → error page.
+  it("re-prefixes favourites/research and other board roots missing from the allowlist", () => {
+    for (const root of ["favourites", "research", "pipelines", "review-queue", "learnings"]) {
+      expect(isBoardPathWithoutPrefix(`/${root}`)).toBe(true);
+      expect(extractCompanyPrefixFromPath(`/${root}`)).toBeNull();
+      expect(applyCompanyPrefix(`/${root}`, "TWX")).toBe(`/TWX/${root}`);
+      expect(toCompanyRelativePath(`/TWX/${root}`)).toBe(`/${root}`);
+    }
+    // Already-prefixed paths stay untouched (idempotent — no double prefix).
+    expect(applyCompanyPrefix("/TWX/favourites", "TWX")).toBe("/TWX/favourites");
+  });
+
   it("treats /artifacts as a board route that needs a company prefix", () => {
     expect(isBoardPathWithoutPrefix("/artifacts")).toBe(true);
     expect(extractCompanyPrefixFromPath("/artifacts")).toBeNull();
