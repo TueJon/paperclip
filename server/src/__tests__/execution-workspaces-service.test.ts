@@ -492,7 +492,7 @@ describeEmbeddedPostgres("executionWorkspaceService.getCloseReadiness", () => {
     ]);
   });
 
-  it("reconciles a forward branch record, comments on the source issue, and resolves matching workspace recovery", async () => {
+  it("reconciles a forward branch record despite a stale workspace-runtime run id", async () => {
     const repoRoot = await createTempRepo();
     tempDirs.add(repoRoot);
     const worktreePath = path.join(path.dirname(repoRoot), `paperclip-reconcile-${randomUUID()}`);
@@ -575,10 +575,10 @@ describeEmbeddedPostgres("executionWorkspaceService.getCloseReadiness", () => {
       mode: "forward",
       reason: null,
       actor: {
-        actorType: "user",
-        actorId: "local-board",
+        actorType: "system",
+        actorId: "workspace_runtime",
         agentId: null,
-        runId: null,
+        runId: randomUUID(),
       },
     });
 
@@ -604,8 +604,9 @@ describeEmbeddedPostgres("executionWorkspaceService.getCloseReadiness", () => {
     expect(comment).toMatchObject({
       companyId,
       issueId,
-      authorType: "user",
-      authorUserId: "local-board",
+      authorType: "system",
+      authorUserId: null,
+      createdByRunId: null,
     });
     expect(comment?.body).toContain("Execution workspace branch reconciled.");
     expect(comment?.body).toContain("- Mode: `forward`");

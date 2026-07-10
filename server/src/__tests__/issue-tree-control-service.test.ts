@@ -264,6 +264,44 @@ describeEmbeddedPostgres("issueTreeControlService", () => {
     expect(released.members).toHaveLength(1);
   });
 
+  it("does not persist run attribution for non-agent actors on hold mutations", async () => {
+    const companyId = randomUUID();
+    const rootIssueId = randomUUID();
+    const sessionRunId = randomUUID();
+
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Paperclip",
+      issuePrefix: `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+      requireBoardApprovalForNewAgents: false,
+    });
+    await db.insert(issues).values({
+      id: rootIssueId,
+      companyId,
+      title: "Root",
+      status: "todo",
+      priority: "medium",
+    });
+
+    const svc = issueTreeControlService(db);
+    const created = await svc.createHold(companyId, rootIssueId, {
+      mode: "pause",
+      reason: "operator requested pause",
+      actor: {
+        actorType: "user",
+        actorId: "board-user",
+        userId: "board-user",
+        runId: sessionRunId,
+      },
+    });
+
+    const holds = await db
+      .select({ createdByRunId: issueTreeHolds.createdByRunId })
+      .from(issueTreeHolds)
+      .where(eq(issueTreeHolds.id, created.hold.id));
+    expect(holds[0]?.createdByRunId).toBeNull();
+  });
+
   it("cancels non-terminal issue statuses and restores from the cancel snapshot", async () => {
     const companyId = randomUUID();
     const rootIssueId = randomUUID();
@@ -687,5 +725,82 @@ describeEmbeddedPostgres("issueTreeControlService", () => {
       resumedPauseHoldIds: [subtreePause.hold.id],
       resumeMode: "subtree",
     });
+  });
+
+  it("drops stale run attribution across tree-hold create, release, and restore writes", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const rootIssueId = randomUUID();
+    const staleRunId = randomUUID();
+
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Paperclip",
+      issuePrefix: `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+      requireBoardApprovalForNewAgents: false,
+    });
+    await db.insert(agents).values({
+      id: agentId,
+      companyId,
+      name: "TreeOperator",
+      role: "engineer",
+      status: "active",
+      adapterType: "codex_local",
+      adapterConfig: {},
+      runtimeConfig: {},
+      permissions: {},
+    });
+    await db.insert(issues).values({
+      id: rootIssueId,
+      companyId,
+      title: "Root",
+      status: "todo",
+      priority: "medium",
+      assigneeAgentId: agentId,
+    });
+
+    const actor = {
+      actorType: "agent" as const,
+      actorId: agentId,
+      agentId,
+      runId: staleRunId,
+    };
+    const treeSvc = issueTreeControlService(db);
+
+    const pause = await treeSvc.createHold(companyId, rootIssueId, {
+      mode: "pause",
+      reason: "stale create attribution",
+      actor,
+    });
+    expect(pause.hold.createdByRunId).toBeNull();
+
+    const releasedPause = await treeSvc.releaseHold(companyId, rootIssueId, pause.hold.id, {
+      reason: "stale release attribution",
+      actor,
+    });
+    expect(releasedPause.releasedByRunId).toBeNull();
+
+    const cancel = await treeSvc.createHold(companyId, rootIssueId, {
+      mode: "cancel",
+      reason: "cancel before restore",
+      actor,
+    });
+    await treeSvc.cancelIssueStatusesForHold(companyId, rootIssueId, cancel.hold.id);
+    const restore = await treeSvc.createHold(companyId, rootIssueId, {
+      mode: "restore",
+      reason: "restore with stale attribution",
+      actor,
+    });
+    const restored = await treeSvc.restoreIssueStatusesForHold(companyId, rootIssueId, restore.hold.id, {
+      reason: "restore with stale attribution",
+      actor,
+    });
+
+    expect(restored.restoreHold?.releasedByRunId).toBeNull();
+    const [releasedCancel] = await db
+      .select({ releasedByRunId: issueTreeHolds.releasedByRunId })
+      .from(issueTreeHolds)
+      .where(eq(issueTreeHolds.id, cancel.hold.id));
+    expect(releasedCancel?.releasedByRunId).toBeNull();
   });
 });

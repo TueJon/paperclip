@@ -282,6 +282,7 @@ function createRunContextDb(
     if (keys.includes("entityId")) return [];
     if (keys.includes("contextSnapshot")) return runRows;
     if (keys.includes("agentCompanyId")) return runRows;
+    if (keys.includes("agentId")) return runRows;
     return [{ id: runAgentId, companyId: runAgentCompanyId, permissions: {}, role: "engineer", reportsTo: null }];
   };
   const buildQuery = (selection: Record<string, unknown>) => {
@@ -345,13 +346,14 @@ function ownerActor() {
   };
 }
 
-function boardActor() {
+function boardActor(overrides: Record<string, unknown> = {}) {
   return {
     type: "board",
     userId: "board-user",
     companyIds: [companyId],
     source: "local_implicit",
     isInstanceAdmin: false,
+    ...overrides,
   };
 }
 
@@ -968,6 +970,27 @@ describe("agent issue mutation checkout ownership", () => {
     );
   });
 
+  it("drops stale authenticated run attribution when updating an issue document", async () => {
+    const staleRunId = "66666666-6666-4666-8666-666666666666";
+    const app = await createApp(
+      { ...ownerActor(), runId: staleRunId },
+      createRunContextDb({}, [], staleRunId),
+    );
+
+    await request(app)
+      .put(`/api/issues/${issueId}/documents/plan`)
+      .send({ format: "markdown", body: "# updated without stale provenance" })
+      .expect(200);
+
+    expect(mockDocumentService.upsertIssueDocument).toHaveBeenCalledWith(
+      expect.objectContaining({
+        issueId,
+        createdByAgentId: ownerAgentId,
+        createdByRunId: null,
+      }),
+    );
+  });
+
   it("stores the authenticated agent run id when creating work products", async () => {
     const app = await createApp(ownerActor());
 
@@ -981,6 +1004,26 @@ describe("agent issue mutation checkout ownership", () => {
       issueId,
       companyId,
       expect.objectContaining({ createdByRunId: ownerRunId }),
+    );
+  });
+
+  it("does not persist a board session run id for document upserts", async () => {
+    const app = await createApp(boardActor({ runId: "66666666-6666-4666-8666-666666666666" }));
+
+    await request(app)
+      .put(`/api/issues/${issueId}/documents/plan`)
+      .send({ format: "markdown", body: "# updated" })
+      .expect(200);
+
+    expect(mockDocumentService.upsertIssueDocument).toHaveBeenCalledWith(
+      expect.objectContaining({
+        issueId,
+        key: "plan",
+        createdByAgentId: null,
+        createdByUserId: "board-user",
+        createdByRunId: null,
+        lockedDocumentStrategy: "conflict",
+      }),
     );
   });
 

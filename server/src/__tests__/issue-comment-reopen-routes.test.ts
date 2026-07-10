@@ -40,8 +40,12 @@ const mockAgentService = vi.hoisted(() => ({
 const mockLogActivity = vi.hoisted(() => vi.fn(async () => undefined));
 const mockTxInsertValues = vi.hoisted(() => vi.fn(async () => undefined));
 const mockTxInsert = vi.hoisted(() => vi.fn(() => ({ values: mockTxInsertValues })));
+const mockTxSelectWhere = vi.hoisted(() => vi.fn(async () => []));
+const mockTxSelectFrom = vi.hoisted(() => vi.fn(() => ({ where: mockTxSelectWhere })));
+const mockTxSelect = vi.hoisted(() => vi.fn(() => ({ from: mockTxSelectFrom })));
 const mockTx = vi.hoisted(() => ({
   insert: mockTxInsert,
+  select: mockTxSelect,
 }));
 const mockDbSelectOrderBy = vi.hoisted(() => vi.fn(async () => []));
 const mockDbSelectWhere = vi.hoisted(() => vi.fn(() => ({
@@ -1754,28 +1758,29 @@ describe.sequential("issue comment reopen routes", () => {
     expect(mockHeartbeatService.cancelRun).not.toHaveBeenCalled();
   });
 
-  it("writes decision ids into executionState and inserts the decision inside the transaction", async () => {
+  it("persists a PATCH decision with a stale agent run id resolved to null", async () => {
+    const approverAgentId = "33333333-3333-4333-8333-333333333333";
     const policy = await normalizePolicy({
       stages: [
         {
           id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
           type: "approval",
-          participants: [{ type: "user", userId: "local-board" }],
+          participants: [{ type: "agent", agentId: approverAgentId }],
         },
       ],
     })!;
     const issue = {
       ...makeIssue("todo"),
       status: "in_review",
-      assigneeAgentId: null,
-      assigneeUserId: "local-board",
+      assigneeAgentId: approverAgentId,
+      assigneeUserId: null,
       executionPolicy: policy,
       executionState: {
         status: "pending",
         currentStageId: policy.stages[0].id,
         currentStageIndex: 0,
         currentStageType: "approval",
-        currentParticipant: { type: "user", userId: "local-board" },
+        currentParticipant: { type: "agent", agentId: approverAgentId },
         returnAssignee: { type: "agent", agentId: "22222222-2222-4222-8222-222222222222" },
         completedStageIds: [],
         lastDecisionId: null,
@@ -1793,7 +1798,15 @@ describe.sequential("issue comment reopen routes", () => {
       _tx: tx,
     }));
 
-    const res = await request(await installActor(createApp()))
+    const res = await request(
+      await installActor(createApp(), {
+        type: "agent",
+        agentId: approverAgentId,
+        companyId: "company-1",
+        source: "agent_key",
+        runId: "44444444-4444-4444-8444-444444444444",
+      }),
+    )
       .patch("/api/issues/11111111-1111-4111-8111-111111111111")
       .send({ status: "done", comment: "Approved for ship" });
 
@@ -1818,6 +1831,7 @@ describe.sequential("issue comment reopen routes", () => {
         issueId: "11111111-1111-4111-8111-111111111111",
         outcome: "approved",
         body: "Approved for ship",
+        createdByRunId: null,
       }),
     );
   });
@@ -1878,7 +1892,7 @@ describe.sequential("issue comment reopen routes", () => {
         agentId: reviewerAgentId,
         companyId: "company-1",
         source: "agent_key",
-        runId: "run-review-1",
+        runId: "44444444-4444-4444-8444-444444444444",
       }),
     )
       .post("/api/issues/11111111-1111-4111-8111-111111111111/comments")
@@ -1904,6 +1918,13 @@ describe.sequential("issue comment reopen routes", () => {
         }),
       }),
       mockTx,
+    );
+    expect(mockTxInsertValues).toHaveBeenCalledWith(
+      expect.objectContaining({
+        issueId: issue.id,
+        outcome: "approved",
+        createdByRunId: null,
+      }),
     );
   });
 
