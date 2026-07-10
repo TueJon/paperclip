@@ -313,6 +313,134 @@ describeEmbeddedPostgres("heartbeat master runtime failover execution", () => {
     expect(adapterExecute).not.toHaveBeenCalled();
   }, 15_000);
 
+  it.each([
+    {
+      name: "preserves the attempt for a capped cooldown segment",
+      firstCooldownHours: 7,
+      secondCooldownHours: 8,
+      expectedStatus: "in_progress" as const,
+      expectedRetryAttempt: 6,
+    },
+    {
+      name: "exhausts an uncapped same-reason cooldown recheck",
+      firstCooldownHours: 1,
+      secondCooldownHours: 2,
+      expectedStatus: "blocked" as const,
+      expectedRetryAttempt: null,
+    },
+  ])("$name", async ({
+    firstCooldownHours,
+    secondCooldownHours,
+    expectedStatus,
+    expectedRetryAttempt,
+  }) => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const issueId = randomUUID();
+    const runId = randomUUID();
+    const now = new Date();
+
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Paperclip",
+      issuePrefix: `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+      requireBoardApprovalForNewAgents: false,
+      defaultResponsibleUserId: "responsible-user",
+    });
+    await db.insert(agents).values({
+      id: agentId,
+      companyId,
+      name: "ClaudeCoder",
+      role: "engineer",
+      status: "idle",
+      adapterType: "claude_local",
+      adapterConfig: {},
+      runtimeConfig: {},
+      permissions: {},
+    });
+    await db.insert(heartbeatRuns).values({
+      id: runId,
+      companyId,
+      agentId,
+      invocationSource: "automation",
+      triggerDetail: "system",
+      status: "queued",
+      responsibleUserId: "responsible-user",
+      scheduledRetryAttempt: 6,
+      scheduledRetryReason: MASTER_RUNTIME_ALL_LIMITED_RETRY_REASON,
+      contextSnapshot: { issueId, wakeReason: MASTER_RUNTIME_ALL_LIMITED_RETRY_REASON },
+      updatedAt: now,
+      createdAt: now,
+    });
+    await db.insert(issues).values({
+      id: issueId,
+      companyId,
+      title: "Recheck both master runtimes",
+      status: "in_progress",
+      priority: "medium",
+      responsibleUserId: "responsible-user",
+      assigneeAgentId: agentId,
+      executionRunId: runId,
+      executionAgentNameKey: "claudecoder",
+      executionLockedAt: now,
+    });
+    await instanceSettingsService(db).updateExperimental({
+      masterRuntimeFailover: {
+        ...DEFAULT_MASTER_RUNTIME_FAILOVER,
+        claudeLimitedUntil: new Date(
+          now.getTime() + firstCooldownHours * 60 * 60 * 1_000,
+        ).toISOString(),
+        codexLimitedUntil: new Date(
+          now.getTime() + secondCooldownHours * 60 * 60 * 1_000,
+        ).toISOString(),
+      },
+    });
+
+    const heartbeat = heartbeatService(db);
+    await heartbeat.resumeQueuedRuns();
+    await vi.waitFor(async () => {
+      expect(await heartbeat.getRun(runId)).toMatchObject({
+        status: "failed",
+        errorCode: "master_runtime_all_limited",
+      });
+      const issue = await db
+        .select({ status: issues.status, executionRunId: issues.executionRunId })
+        .from(issues)
+        .where(eq(issues.id, issueId))
+        .then((rows) => rows[0] ?? null);
+      expect(issue?.status).toBe(expectedStatus);
+      if (expectedRetryAttempt === null) {
+        expect(issue?.executionRunId).toBeNull();
+      } else {
+        expect(issue?.executionRunId).not.toBe(runId);
+      }
+    }, { timeout: 5_000 });
+
+    const retry = await db
+      .select({
+        id: heartbeatRuns.id,
+        status: heartbeatRuns.status,
+        attempt: heartbeatRuns.scheduledRetryAttempt,
+      })
+      .from(heartbeatRuns)
+      .where(eq(heartbeatRuns.retryOfRunId, runId))
+      .then((rows) => rows[0] ?? null);
+    if (expectedRetryAttempt === null) {
+      expect(retry).toBeNull();
+    } else {
+      expect(retry).toMatchObject({
+        status: "scheduled_retry",
+        attempt: expectedRetryAttempt,
+      });
+    }
+    const comments = await db
+      .select({ body: issueComments.body })
+      .from(issueComments)
+      .where(eq(issueComments.issueId, issueId));
+    expect(comments).toHaveLength(expectedStatus === "blocked" ? 1 : 0);
+    expect(adapterExecute).not.toHaveBeenCalled();
+  }, 20_000);
+
   it("parks an exhausted post-execution cooldown before generic recovery can queue", async () => {
     const companyId = randomUUID();
     const agentId = randomUUID();

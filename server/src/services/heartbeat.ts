@@ -11380,11 +11380,9 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
           maxAttempts: MASTER_RUNTIME_ALL_LIMITED_RETRY_MAX_ATTEMPTS,
           delayMs: retryPlan.delayMs,
           // A capped sleep is only a periodic re-check, not another failed
-          // recovery attempt. Likewise, a promoted cooldown retry that wakes
-          // while the recorded expiry is still pending keeps its budget slot.
-          preserveRetryAttempt:
-            retryPlan.waitCapped ||
-            failedRun.scheduledRetryReason === MASTER_RUNTIME_ALL_LIMITED_RETRY_REASON,
+          // recovery attempt. Once the remaining wait is uncapped, each
+          // same-reason recheck must spend budget so exhaustion stays reachable.
+          preserveRetryAttempt: retryPlan.waitCapped,
         });
       }
       // Park before releasing: a `blocked` issue is not eligible for the
