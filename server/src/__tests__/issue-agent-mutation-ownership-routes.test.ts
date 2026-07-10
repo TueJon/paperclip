@@ -280,6 +280,7 @@ function createRunContextDb(
     if (keys.includes("entityId")) return [];
     if (keys.includes("contextSnapshot")) return runRows;
     if (keys.includes("agentCompanyId")) return runRows;
+    if (keys.includes("agentId")) return runRows;
     return [{ id: runAgentId, companyId: runAgentCompanyId, permissions: {}, role: "engineer", reportsTo: null }];
   };
   const buildQuery = (selection: Record<string, unknown>) => {
@@ -962,6 +963,27 @@ describe("agent issue mutation checkout ownership", () => {
         createdByAgentId: ownerAgentId,
         createdByRunId: ownerRunId,
         lockedDocumentStrategy: "create_new_document",
+      }),
+    );
+  });
+
+  it("drops stale authenticated run attribution when updating an issue document", async () => {
+    const staleRunId = "66666666-6666-4666-8666-666666666666";
+    const app = await createApp(
+      { ...ownerActor(), runId: staleRunId },
+      createRunContextDb({}, [], staleRunId),
+    );
+
+    await request(app)
+      .put(`/api/issues/${issueId}/documents/plan`)
+      .send({ format: "markdown", body: "# updated without stale provenance" })
+      .expect(200);
+
+    expect(mockDocumentService.upsertIssueDocument).toHaveBeenCalledWith(
+      expect.objectContaining({
+        issueId,
+        createdByAgentId: ownerAgentId,
+        createdByRunId: null,
       }),
     );
   });

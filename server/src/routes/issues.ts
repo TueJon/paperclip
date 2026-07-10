@@ -5496,6 +5496,11 @@ export function issueRoutes(
     }
 
     const actor = getActorInfo(req);
+    const createdByRunId = await resolveOwnedRunId(db, {
+      runId: actor.runId,
+      companyId: issue.companyId,
+      agentId: actor.agentId,
+    });
     const sourceTrust = await sourceTrustForActorWrite(issue, actor);
     const referenceSummaryBefore = await issueReferencesSvc.listIssueReferenceSummary(issue.id);
     const result = await documentsSvc.upsertIssueDocument({
@@ -5508,7 +5513,7 @@ export function issueRoutes(
       baseRevisionId: req.body.baseRevisionId ?? null,
       createdByAgentId: actor.agentId ?? null,
       createdByUserId: actor.actorType === "user" ? actor.actorId : null,
-      createdByRunId: actor.runId ?? null,
+      createdByRunId,
       sourceTrust,
       lockedDocumentStrategy: req.actor.type === "agent" ? "create_new_document" : "conflict",
     });
@@ -6020,6 +6025,11 @@ export function issueRoutes(
       promotedAt,
     });
     const product = await db.transaction(async (tx) => {
+      const createdByRunId = await resolveOwnedRunId(tx, {
+        runId: actor.runId,
+        companyId: issue.companyId,
+        agentId: actor.agentId,
+      });
       const markPromoted = { sourceTrust: promotionTrust, updatedAt: promotedAt };
       const updatedSource = await (async () => {
         if (req.body.sourceArtifactKind === "issue") {
@@ -6087,7 +6097,7 @@ export function issueRoutes(
             },
           },
           sourceTrust: promotionTrust,
-          createdByRunId: actor.runId ?? null,
+          createdByRunId,
         })
         .returning()
         .then((rows) => rows[0] ?? null);

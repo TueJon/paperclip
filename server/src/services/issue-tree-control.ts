@@ -22,6 +22,7 @@ import {
   type IssueTreePreviewWarning,
 } from "@paperclipai/shared";
 import { conflict, notFound, unprocessable } from "../errors.js";
+import { resolveOwnedRunId } from "./persisted-run-id.js";
 
 type IssueRow = typeof issues.$inferSelect;
 type HoldRow = typeof issueTreeHolds.$inferSelect;
@@ -725,6 +726,11 @@ export function issueTreeControlService(db: Db) {
       const releaseReason = input.reason ?? "Subtree resume applied.";
 
       const { hold: resumeHold } = await db.transaction(async (tx) => {
+        const createdByRunId = await resolveOwnedRunId(tx, {
+          runId: input.actor.runId,
+          companyId,
+          agentId: input.actor.agentId,
+        });
         const [createdHold] = await tx
           .insert(issueTreeHolds)
           .values({
@@ -737,7 +743,7 @@ export function issueTreeControlService(db: Db) {
             createdByActorType: input.actor.actorType,
             createdByAgentId: input.actor.agentId ?? null,
             createdByUserId: input.actor.userId ?? (input.actor.actorType === "user" ? input.actor.actorId : null),
-            createdByRunId: input.actor.runId ?? null,
+            createdByRunId,
           })
           .returning();
 
@@ -803,6 +809,11 @@ export function issueTreeControlService(db: Db) {
     }
 
     const { hold, members } = await db.transaction(async (tx) => {
+      const createdByRunId = await resolveOwnedRunId(tx, {
+        runId: input.actor.runId,
+        companyId,
+        agentId: input.actor.agentId,
+      });
       const [createdHold] = await tx
         .insert(issueTreeHolds)
         .values({
@@ -815,7 +826,7 @@ export function issueTreeControlService(db: Db) {
           createdByActorType: input.actor.actorType,
           createdByAgentId: input.actor.agentId ?? null,
           createdByUserId: input.actor.userId ?? (input.actor.actorType === "user" ? input.actor.actorId : null),
-          createdByRunId: input.actor.runId ?? null,
+          createdByRunId,
         })
         .returning();
 
@@ -957,6 +968,11 @@ export function issueTreeControlService(db: Db) {
     const now = new Date();
     const releasedCancelHoldIds = activeCancelHolds.map((hold) => hold.id);
     const updatedIssues = await db.transaction(async (tx) => {
+      const releasedByRunId = await resolveOwnedRunId(tx, {
+        runId: input.actor.runId,
+        companyId,
+        agentId: input.actor.agentId,
+      });
       const restored: TreeStatusUpdateResult["updatedIssues"] = [];
       for (const [status, issueIdsForStatus] of issueIdsByStatus) {
         if (issueIdsForStatus.length === 0) continue;
@@ -1000,7 +1016,7 @@ export function issueTreeControlService(db: Db) {
             releasedByActorType: input.actor.actorType,
             releasedByAgentId: input.actor.agentId ?? null,
             releasedByUserId: input.actor.userId ?? (input.actor.actorType === "user" ? input.actor.actorId : null),
-            releasedByRunId: input.actor.runId ?? null,
+            releasedByRunId,
             releaseReason: input.reason ?? "Restored by subtree restore operation",
             releaseMetadata: {
               restoreHoldId,
@@ -1019,7 +1035,7 @@ export function issueTreeControlService(db: Db) {
           releasedByActorType: input.actor.actorType,
           releasedByAgentId: input.actor.agentId ?? null,
           releasedByUserId: input.actor.userId ?? (input.actor.actorType === "user" ? input.actor.actorId : null),
-          releasedByRunId: input.actor.runId ?? null,
+          releasedByRunId,
           releaseReason: input.reason ?? "Restore operation applied",
           releaseMetadata: {
             restoredIssueIds: restored.map((issue) => issue.id),
@@ -1126,6 +1142,11 @@ export function issueTreeControlService(db: Db) {
       throw conflict("Issue tree hold is already released");
     }
 
+    const releasedByRunId = await resolveOwnedRunId(db, {
+      runId: input.actor.runId,
+      companyId,
+      agentId: input.actor.agentId,
+    });
     const [updated] = await db
       .update(issueTreeHolds)
       .set({
@@ -1134,7 +1155,7 @@ export function issueTreeControlService(db: Db) {
         releasedByActorType: input.actor.actorType,
         releasedByAgentId: input.actor.agentId ?? null,
         releasedByUserId: input.actor.userId ?? (input.actor.actorType === "user" ? input.actor.actorId : null),
-        releasedByRunId: input.actor.runId ?? null,
+        releasedByRunId,
         releaseReason: input.reason ?? null,
         releasePolicy: input.releasePolicy
           ? (normalizeReleasePolicy(input.releasePolicy) as unknown as Record<string, unknown>)
