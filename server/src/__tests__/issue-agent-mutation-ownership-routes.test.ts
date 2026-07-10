@@ -30,6 +30,8 @@ const mockIssueService = vi.hoisted(() => ({
   removeAttachment: vi.fn(),
   update: vi.fn(),
   findMentionedAgents: vi.fn(),
+  // TWX-1313: denial paths consult the checkout-revocation grace before responding.
+  hasCheckoutRevocationGrace: vi.fn(async () => false),
 }));
 
 const mockAccessService = vi.hoisted(() => ({
