@@ -1,4 +1,4 @@
-const BOARD_ROUTE_ROOTS = new Set([
+export const BOARD_ROUTE_ROOTS: ReadonlySet<string> = new Set([
   "dashboard",
   "onboarding",
   "companies",
@@ -30,11 +30,17 @@ const BOARD_ROUTE_ROOTS = new Set([
   "search",
   "settings",
   "timeline",
-  "tests",
-  "instance",
 ]);
 
-const GLOBAL_ROUTE_ROOTS = new Set(["auth", "invite", "board-claim", "cli-auth", "docs", "instance"]);
+export const GLOBAL_ROUTE_ROOTS: ReadonlySet<string> = new Set([
+  "auth",
+  "invite",
+  "board-claim",
+  "cli-auth",
+  "docs",
+  "instance",
+  "tests",
+]);
 
 export function normalizeCompanyPrefix(prefix: string): string {
   return prefix.trim().toUpperCase();

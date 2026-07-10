@@ -1,23 +1,62 @@
 import { readFileSync } from "node:fs";
+import ts from "typescript";
 import { describe, expect, it } from "vitest";
 import {
   applyCompanyPrefix,
+  BOARD_ROUTE_ROOTS,
   extractCompanyPrefixFromPath,
+  GLOBAL_ROUTE_ROOTS,
   isBoardPathWithoutPrefix,
+  isGlobalPath,
   toCompanyRelativePath,
 } from "./company-routes";
 
-function literalBoardRouteRoots(): string[] {
+function literalRoutePaths(functionName: string): string[] {
   const appSource = readFileSync(new URL("../App.tsx", import.meta.url), "utf8");
-  const start = appSource.indexOf("function boardRoutes()");
-  const end = appSource.indexOf("function InboxRootRedirect()", start);
+  const sourceFile = ts.createSourceFile(
+    "App.tsx",
+    appSource,
+    ts.ScriptTarget.Latest,
+    true,
+    ts.ScriptKind.TSX,
+  );
+  let target: ts.FunctionDeclaration | undefined;
 
-  if (start < 0 || end < 0) {
-    throw new Error("Could not locate boardRoutes() in App.tsx");
+  for (const node of sourceFile.statements) {
+    if (
+      ts.isFunctionDeclaration(node) &&
+      node.name?.text === functionName
+    ) {
+      target = node;
+      break;
+    }
   }
 
-  const roots = [...appSource.slice(start, end).matchAll(/<Route\b[^>]*\bpath="([^"]+)"/g)]
-    .map(([, path]) => path!.split("/")[0]!)
+  if (!target?.body) {
+    throw new Error(`Could not locate ${functionName}() in App.tsx`);
+  }
+
+  const paths: string[] = [];
+  const visit = (node: ts.Node) => {
+    if (
+      ts.isJsxAttribute(node) &&
+      ts.isIdentifier(node.name) &&
+      node.name.text === "path" &&
+      node.initializer &&
+      ts.isStringLiteral(node.initializer)
+    ) {
+      paths.push(node.initializer.text);
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(target.body);
+
+  return paths;
+}
+
+function literalBoardRouteRoots(): string[] {
+  const roots = literalRoutePaths("boardRoutes")
+    .map((path) => path.split("/")[0]!)
     .filter((root) => root !== "*" && !root.startsWith(":"));
 
   return [...new Set(roots)].sort();
@@ -69,26 +108,45 @@ describe("company routes", () => {
     expect(applyCompanyPrefix("/TWX/favourites", "TWX")).toBe("/TWX/favourites");
   });
 
-  it("keeps every literal company route root in the board-route allowlist", () => {
-    for (const root of literalBoardRouteRoots()) {
-      expect(isBoardPathWithoutPrefix(`/${root}`), root).toBe(true);
+  it("keeps the board-route allowlist exactly aligned with literal company routes", () => {
+    const literalRoots = literalBoardRouteRoots();
+    expect(literalRoots).toContain("dashboard");
+    expect(literalRoots.length).toBeGreaterThan(20);
+
+    const expectedBoardRoots = literalRoots.filter((root) => !GLOBAL_ROUTE_ROOTS.has(root));
+    expect([...BOARD_ROUTE_ROOTS].sort()).toEqual(expectedBoardRoots);
+
+    for (const root of expectedBoardRoots) {
+      expect(applyCompanyPrefix(`/${root}`, "TWX"), root).toBe(`/TWX/${root}`);
+    }
+
+    for (const root of literalRoots.filter((root) => GLOBAL_ROUTE_ROOTS.has(root))) {
+      expect(isGlobalPath(`/${root}`), root).toBe(true);
     }
   });
 
-  it("does not reserve the stale teams-catalog root without an App route", () => {
-    expect(literalBoardRouteRoots()).not.toContain("teams-catalog");
-    expect(isBoardPathWithoutPrefix("/teams-catalog")).toBe(false);
+  it("keeps global instance and test paths out of company-relative rewriting", () => {
+    expect(toCompanyRelativePath("/TWX/instance/settings/adapters")).toBe(
+      "/TWX/instance/settings/adapters",
+    );
+    expect(toCompanyRelativePath("/TWX/tests/perf/long-thread")).toBe(
+      "/TWX/tests/perf/long-thread",
+    );
   });
 
-  it("re-prefixes plugin pages and preserves nested plugin paths", () => {
-    expect(isBoardPathWithoutPrefix("/plugins/example-plugin")).toBe(true);
-    expect(extractCompanyPrefixFromPath("/plugins/example-plugin")).toBeNull();
-    expect(applyCompanyPrefix("/plugins/example-plugin", "TWX")).toBe(
-      "/TWX/plugins/example-plugin",
-    );
-    expect(toCompanyRelativePath("/TWX/plugins/example-plugin")).toBe(
+  it("redirects bare and nested unprefixed plugin paths into the active company", () => {
+    expect(literalRoutePaths("App")).toContain("plugins/*");
+
+    for (const path of [
+      "/plugins",
       "/plugins/example-plugin",
-    );
+      "/plugins/example-plugin/settings?tab=advanced#section",
+    ]) {
+      expect(isBoardPathWithoutPrefix(path)).toBe(true);
+      expect(extractCompanyPrefixFromPath(path)).toBeNull();
+      expect(applyCompanyPrefix(path, "TWX")).toBe(`/TWX${path}`);
+      expect(toCompanyRelativePath(`/TWX${path}`)).toBe(path);
+    }
   });
 
   it("treats /artifacts as a board route that needs a company prefix", () => {
