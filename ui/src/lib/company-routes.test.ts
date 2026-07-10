@@ -1,10 +1,67 @@
+import { readFileSync } from "node:fs";
+import { PLUGIN_RESERVED_COMPANY_ROUTE_SEGMENTS } from "@paperclipai/shared/constants";
+import ts from "typescript";
 import { describe, expect, it } from "vitest";
 import {
   applyCompanyPrefix,
+  BOARD_ROUTE_ROOTS,
   extractCompanyPrefixFromPath,
+  GLOBAL_ROUTE_ROOTS,
   isBoardPathWithoutPrefix,
+  isGlobalPath,
   toCompanyRelativePath,
 } from "./company-routes";
+
+function literalRoutePaths(functionName: string): string[] {
+  const appSource = readFileSync(new URL("../App.tsx", import.meta.url), "utf8");
+  const sourceFile = ts.createSourceFile(
+    "App.tsx",
+    appSource,
+    ts.ScriptTarget.Latest,
+    true,
+    ts.ScriptKind.TSX,
+  );
+  let target: ts.FunctionDeclaration | undefined;
+
+  for (const node of sourceFile.statements) {
+    if (
+      ts.isFunctionDeclaration(node) &&
+      node.name?.text === functionName
+    ) {
+      target = node;
+      break;
+    }
+  }
+
+  if (!target?.body) {
+    throw new Error(`Could not locate ${functionName}() in App.tsx`);
+  }
+
+  const paths: string[] = [];
+  const visit = (node: ts.Node) => {
+    if (
+      ts.isJsxAttribute(node) &&
+      ts.isIdentifier(node.name) &&
+      node.name.text === "path" &&
+      node.initializer &&
+      ts.isStringLiteral(node.initializer)
+    ) {
+      paths.push(node.initializer.text);
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(target.body);
+
+  return paths;
+}
+
+function literalBoardRouteRoots(): string[] {
+  const roots = literalRoutePaths("boardRoutes")
+    .map((path) => path.split("/")[0]!)
+    .filter((root) => root !== "*" && !root.startsWith(":"));
+
+  return [...new Set(roots)].sort();
+}
 
 describe("company routes", () => {
   it("treats execution workspace paths as board routes that need a company prefix", () => {
@@ -36,33 +93,65 @@ describe("company routes", () => {
     expect(toCompanyRelativePath("/PAP/search?q=foo")).toBe("/search?q=foo");
   });
 
-  // Regression for PAP-10257: Team Catalog navigation (auto-select + row/file
-  // clicks) produces company-relative `/teams-catalog/<key>` paths. Without
-  // `teams-catalog` in the board-route allowlist, `extractCompanyPrefixFromPath`
-  // misread the first segment as a company prefix and `useNavigate` skipped the
-  // rewrite, dropping the `/PAP/` prefix and crashing into "Company not found".
-  it("re-prefixes team catalog routes so navigate preserves the company prefix", () => {
-    expect(isBoardPathWithoutPrefix("/teams")).toBe(false);
-    expect(isBoardPathWithoutPrefix("/teams-catalog")).toBe(true);
-    expect(isBoardPathWithoutPrefix("/teams-catalog/core-exec-team")).toBe(true);
-    expect(extractCompanyPrefixFromPath("/teams-catalog/core-exec-team")).toBeNull();
+  // Regression for TWX-1319: the new Work sidebar links (Favourites, Research)
+  // — and the older pipelines/review-queue/learnings routes — were missing from
+  // the board-route allowlist, so `extractCompanyPrefixFromPath` misread the
+  // first segment as a company prefix, NavLink skipped the rewrite, and the
+  // router resolved e.g. `/favourites` as company "FAVOURITES" → error page.
+  it("re-prefixes favourites/research and other board roots missing from the allowlist", () => {
+    for (const root of ["favourites", "research", "pipelines", "review-queue", "learnings"]) {
+      expect(isBoardPathWithoutPrefix(`/${root}`)).toBe(true);
+      expect(extractCompanyPrefixFromPath(`/${root}`)).toBeNull();
+      expect(applyCompanyPrefix(`/${root}`, "TWX")).toBe(`/TWX/${root}`);
+      expect(toCompanyRelativePath(`/TWX/${root}`)).toBe(`/${root}`);
+    }
+    // Already-prefixed paths stay untouched (idempotent — no double prefix).
+    expect(applyCompanyPrefix("/TWX/favourites", "TWX")).toBe("/TWX/favourites");
+  });
 
-    // Auto-select effect: `/teams-catalog/<first-key>` must gain the `/PAP/` prefix.
-    expect(applyCompanyPrefix("/teams-catalog/core-exec-team", "PAP")).toBe(
-      "/PAP/teams-catalog/core-exec-team",
+  it("keeps the board-route allowlist exactly aligned with literal company routes", () => {
+    const literalRoots = literalBoardRouteRoots();
+    expect(literalRoots).toContain("dashboard");
+    expect(literalRoots.length).toBeGreaterThan(20);
+
+    const expectedBoardRoots = literalRoots.filter((root) => !GLOBAL_ROUTE_ROOTS.has(root));
+    expect([...BOARD_ROUTE_ROOTS].sort()).toEqual(expectedBoardRoots);
+
+    for (const root of expectedBoardRoots) {
+      expect(applyCompanyPrefix(`/${root}`, "TWX"), root).toBe(`/TWX/${root}`);
+    }
+
+    for (const root of literalRoots.filter((root) => GLOBAL_ROUTE_ROOTS.has(root))) {
+      expect(isGlobalPath(`/${root}`), root).toBe(true);
+    }
+  });
+
+  it("keeps plugin-reserved company route segments aligned with literal company routes", () => {
+    expect([...PLUGIN_RESERVED_COMPANY_ROUTE_SEGMENTS].sort()).toEqual(literalBoardRouteRoots());
+  });
+
+  it("keeps global instance and test paths out of company-relative rewriting", () => {
+    expect(toCompanyRelativePath("/TWX/instance/settings/adapters")).toBe(
+      "/TWX/instance/settings/adapters",
     );
-    // File-tree click: nested `/files/<encoded>` path is preserved under the prefix.
-    expect(applyCompanyPrefix("/teams-catalog/core-exec-team/files/TEAM.md", "PAP")).toBe(
-      "/PAP/teams-catalog/core-exec-team/files/TEAM.md",
+    expect(toCompanyRelativePath("/TWX/tests/perf/long-thread")).toBe(
+      "/TWX/tests/perf/long-thread",
     );
-    // Already-prefixed paths are left untouched (idempotent — no double prefix).
-    expect(applyCompanyPrefix("/PAP/teams-catalog/core-exec-team", "PAP")).toBe(
-      "/PAP/teams-catalog/core-exec-team",
-    );
-    // Round-trips back to a company-relative path.
-    expect(toCompanyRelativePath("/PAP/teams-catalog/core-exec-team")).toBe(
-      "/teams-catalog/core-exec-team",
-    );
+  });
+
+  it("redirects bare and nested unprefixed plugin paths into the active company", () => {
+    expect(literalRoutePaths("App")).toContain("plugins/*");
+
+    for (const path of [
+      "/plugins",
+      "/plugins/example-plugin",
+      "/plugins/example-plugin/settings?tab=advanced#section",
+    ]) {
+      expect(isBoardPathWithoutPrefix(path)).toBe(true);
+      expect(extractCompanyPrefixFromPath(path)).toBeNull();
+      expect(applyCompanyPrefix(path, "TWX")).toBe(`/TWX${path}`);
+      expect(toCompanyRelativePath(`/TWX${path}`)).toBe(path);
+    }
   });
 
   it("treats /artifacts as a board route that needs a company prefix", () => {
