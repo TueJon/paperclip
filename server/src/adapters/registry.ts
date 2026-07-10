@@ -127,6 +127,7 @@ import { getDisabledAdapterTypes } from "../services/adapter-plugin-store.js";
 import { processAdapter } from "./process/index.js";
 import { httpAdapter } from "./http/index.js";
 import { freeMeshAdapter } from "./free-mesh/index.js";
+import { julesAdapter } from "./jules/index.js";
 
 function readConfiguredCommand(config: Record<string, unknown>, fallback: string): string {
   const value = typeof config.command === "string" ? config.command.trim() : "";
@@ -447,6 +448,7 @@ function registerBuiltInAdapters() {
     hermesGatewayAdapter,
     hermesLocalAdapter,
     freeMeshAdapter,
+    julesAdapter,
     openclawGatewayAdapter,
     processAdapter,
     httpAdapter,
