@@ -70,6 +70,7 @@ export { feedbackVotes } from "./feedback_votes.js";
 export { feedbackExports } from "./feedback_exports.js";
 export { issueReadStates } from "./issue_read_states.js";
 export { issueFavourites } from "./issue_favourites.js";
+export { issueCheckoutRevocations } from "./issue_checkout_revocations.js";
 export { assets } from "./assets.js";
 export { issueAttachments } from "./issue_attachments.js";
 export { documents } from "./documents.js";

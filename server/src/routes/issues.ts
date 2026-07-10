@@ -2868,6 +2868,14 @@ export function issueRoutes(
     return false;
   }
 
+  // Marker decision for the TWX-1313 post-reassignment comment grace. Kept
+  // distinct from mention grants so closed-issue handling can treat it as a
+  // comment-only grant (no reopen/resume side effects).
+  const REVOKED_RUN_COMMENT_GRACE_DECISION = {
+    allowed: true,
+    reason: "allow_revoked_checkout_run_grace",
+  } as const;
+
   async function assertAgentIssueCommentAllowed(
     req: Request,
     res: Response,
@@ -2904,14 +2912,126 @@ export function issueRoutes(
     }
     const boundaryDecision = await decideIssueAccess(req, issue, "issue:comment");
     if (!boundaryDecision.allowed) {
+      // Mid-run reassignment revokes the running agent's boundary access, which
+      // used to silently discard the run's final work report (TWX-1313). The
+      // originating run keeps comment access for this issue.
+      if (await findRevokedCheckoutRunGrace(req, issue)) {
+        return REVOKED_RUN_COMMENT_GRACE_DECISION;
+      }
       res.status(403).json({ error: "Issue is outside this actor's authorization boundary" });
       return false;
     }
     return boundaryDecision;
   }
 
-  function isIssueMentionGrantDecision(decision: true | Awaited<ReturnType<typeof decideIssueAccess>>) {
+  type IssueCommentAccessDecision =
+    | true
+    | Awaited<ReturnType<typeof decideIssueAccess>>
+    | typeof REVOKED_RUN_COMMENT_GRACE_DECISION;
+
+  function isIssueMentionGrantDecision(decision: IssueCommentAccessDecision) {
     return decision !== true && decision.reason === "allow_issue_mention_grant";
+  }
+
+  function isRevokedRunCommentGraceDecision(decision: IssueCommentAccessDecision) {
+    return decision !== true && decision.reason === "allow_revoked_checkout_run_grace";
+  }
+
+  // Atomically consumes the requesting run's one-shot post-reassignment grace.
+  async function findRevokedCheckoutRunGrace(req: Request, issue: { id: string }) {
+    if (req.actor.type !== "agent" || !req.actor.agentId) return null;
+    const runId = req.actor.runId?.trim();
+    if (!runId) return null;
+    if (!(await svc.consumeCheckoutRevocationGrace(issue.id, req.actor.agentId, runId))) return null;
+    return { agentId: req.actor.agentId, runId };
+  }
+
+  // Preserves a rejected issue update from a revoked run as a visible comment
+  // on the issue: the agent's comment body (the work report) plus a structured
+  // trace of the field changes that were NOT applied.
+  async function captureRevokedRunIssueWrite(input: {
+    issue: { id: string; companyId: string };
+    grace: { agentId: string; runId: string };
+    capture: { commentBody: string | null; requestedChanges: Record<string, unknown> };
+  }) {
+    const truncateText = (value: string, max: number) => (value.length > max ? `${value.slice(0, max - 1)}…` : value);
+    const body = input.capture.commentBody?.trim()
+      ? input.capture.commentBody
+      : "This run attempted to update the issue after it was reassigned mid-run; the update was rejected and did not include a comment body.";
+    const recentComments = await svc.listComments(input.issue.id, {
+      afterCommentId: null,
+      order: "desc",
+      limit: 20,
+    });
+    const duplicate = (recentComments ?? []).find(
+      (comment: { createdByRunId?: string | null; body?: string }) =>
+        comment.createdByRunId === input.grace.runId && comment.body === body,
+    );
+    if (duplicate) {
+      return { commentId: duplicate.id as string, deduped: true };
+    }
+    const changeRows = Object.entries(input.capture.requestedChanges)
+      .filter(([, value]) => value !== undefined)
+      .slice(0, 20)
+      .map(([field, value]) => ({
+        type: "key_value" as const,
+        label: truncateText(field, 120),
+        value: truncateText(typeof value === "string" && value.trim() ? value : JSON.stringify(value) ?? "null", 2000),
+      }));
+    const comment = await svc.addComment(
+      input.issue.id,
+      body,
+      { agentId: input.grace.agentId, runId: input.grace.runId },
+      {
+        presentation: {
+          kind: "system_notice",
+          tone: "warning",
+          title: "Preserved after mid-run reassignment",
+          detailsDefaultOpen: false,
+        },
+        metadata: {
+          version: 1,
+          sourceRunId: input.grace.runId,
+          sections: [
+            {
+              title: "Rejected issue update (reassigned mid-run)",
+              rows: [
+                { type: "run_link" as const, runId: input.grace.runId, title: "Originating run" },
+                ...changeRows,
+              ],
+            },
+          ],
+        },
+      },
+    );
+    return { commentId: comment.id as string, deduped: false };
+  }
+
+  // When a mutation from a previously-revoked run is denied, preserve its
+  // comment/work report on the issue and respond with the original denial plus
+  // a pointer to the preserved comment. Returns true when it wrote the response.
+  async function respondWithCapturedRevokedRunWrite(
+    req: Request,
+    res: Response,
+    issue: { id: string; companyId: string },
+    capture: { commentBody: string | null; requestedChanges: Record<string, unknown> } | undefined,
+    failure: { status: number; error: string; details?: Record<string, unknown> },
+  ) {
+    if (!capture) return false;
+    const grace = await findRevokedCheckoutRunGrace(req, issue);
+    if (!grace) return false;
+    const preserved = await captureRevokedRunIssueWrite({ issue, grace, capture });
+    res.status(failure.status).json({
+      error: failure.error,
+      details: {
+        ...(failure.details ?? {}),
+        midRunReassignment: true,
+        preservedCommentId: preserved.commentId,
+        preservedCommentDeduped: preserved.deduped,
+        hint: "The issue was reassigned while this run held it. The requested changes were rejected, but the comment/work report was preserved on the issue.",
+      },
+    });
+    return true;
   }
 
   async function filterIssuesForActor<T extends Parameters<typeof decideIssueAccess>[1]>(req: Request, rows: T[]) {
@@ -2963,6 +3083,14 @@ export function issueRoutes(
     },
     options: {
       allowCheckoutManagerBoundaryOverride?: boolean;
+      // Provided by the issue PATCH route: when the denial hits a run whose
+      // checkout was revoked by a mid-run reassignment, preserve the rejected
+      // write's comment/work report on the issue instead of discarding it
+      // silently (TWX-1313).
+      captureRevokedRunWrite?: {
+        commentBody: string | null;
+        requestedChanges: Record<string, unknown>;
+      };
     } = {},
   ) {
     if (req.actor.type !== "agent") return true;
@@ -3001,6 +3129,14 @@ export function issueRoutes(
         issue.assigneeAgentId !== null &&
         await hasActiveCheckoutManagementOverride(actorAgentId, issue.companyId, issue.assigneeAgentId);
       if (!hasCheckoutManagementOverride) {
+        if (
+          await respondWithCapturedRevokedRunWrite(req, res, issue, options.captureRevokedRunWrite, {
+            status: 403,
+            error: "Issue is outside this actor's authorization boundary",
+          })
+        ) {
+          return false;
+        }
         res.status(403).json({ error: "Issue is outside this actor's authorization boundary" });
         return false;
       }
@@ -3015,27 +3151,31 @@ export function issueRoutes(
       ) {
         return true;
       }
-      if (issue.status === "in_progress") {
-        res.status(409).json({
-          error: "Issue is checked out by another agent",
-          details: {
-            issueId: issue.id,
-            assigneeAgentId: issue.assigneeAgentId,
-            actorAgentId,
-          },
-        });
-      } else {
-        res.status(403).json({
-          error: "Agent cannot mutate another agent's issue",
-          details: {
-            issueId: issue.id,
-            assigneeAgentId: issue.assigneeAgentId,
-            actorAgentId,
-            status: issue.status,
-            securityPrinciples: ["Least Privilege", "Complete Mediation", "Fail Securely"],
-          },
-        });
+      const denial = issue.status === "in_progress"
+        ? {
+            status: 409,
+            error: "Issue is checked out by another agent",
+            details: {
+              issueId: issue.id,
+              assigneeAgentId: issue.assigneeAgentId,
+              actorAgentId,
+            },
+          }
+        : {
+            status: 403,
+            error: "Agent cannot mutate another agent's issue",
+            details: {
+              issueId: issue.id,
+              assigneeAgentId: issue.assigneeAgentId,
+              actorAgentId,
+              status: issue.status,
+              securityPrinciples: ["Least Privilege", "Complete Mediation", "Fail Securely"],
+            },
+          };
+      if (await respondWithCapturedRevokedRunWrite(req, res, issue, options.captureRevokedRunWrite, denial)) {
+        return false;
       }
+      res.status(denial.status).json({ error: denial.error, details: denial.details });
       return false;
     }
     if (issue.status !== "in_progress") {
@@ -7134,9 +7274,21 @@ export function issueRoutes(
     }
     assertCompanyAccess(req, existing.companyId);
     assertNoAgentHostWorkspaceCommandMutation(req, collectIssueWorkspaceCommandPaths(req.body));
+    const {
+      comment: capturableCommentBody,
+      reviewRequest: _capturableReviewRequest,
+      reopen: _capturableReopen,
+      resume: _capturableResume,
+      interrupt: _capturableInterrupt,
+      ...capturableUpdateFields
+    } = (req.body ?? {}) as Record<string, unknown>;
     if (
       !(await assertAgentIssueMutationAllowed(req, res, existing, {
         allowCheckoutManagerBoundaryOverride: isHumanReviewRoutingCorrectionRequest(req.body),
+        captureRevokedRunWrite: {
+          commentBody: typeof capturableCommentBody === "string" ? capturableCommentBody : null,
+          requestedChanges: capturableUpdateFields,
+        },
       }))
     ) return;
     if (!(await assertCheapRecoveryIssueAssigneeProfileAllowed(req, res, existing, req.body))) return;
@@ -9100,7 +9252,8 @@ export function issueRoutes(
       issue.assigneeAgentId !== req.actor.agentId &&
       !reopenRequested &&
       !resumeRequested &&
-      isIssueMentionGrantDecision(commentAccessDecision);
+      (isIssueMentionGrantDecision(commentAccessDecision) ||
+        isRevokedRunCommentGraceDecision(commentAccessDecision));
     const effectiveReopenRequested = mentionGrantedPeerAgentCommentOnly ? false : reopenRequested;
     const effectiveResumeRequested = mentionGrantedPeerAgentCommentOnly ? false : resumeRequested;
     if (
