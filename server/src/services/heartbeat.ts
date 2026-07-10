@@ -2217,6 +2217,16 @@ export function resolveMasterRuntimeAdapter(input: {
   };
 }
 
+// TWX: failover runs must not inherit the target adapter's built-in default
+// model — claude-local defaults to claude-fable-5 (flagship), so codex→claude
+// failover burned premium quota (2026-07-10 token-burn audit). Pin the cheap
+// lane of the target runtime instead. `model` is intentionally NOT a shared
+// key: source model ids are meaningless on the other runtime.
+const MASTER_RUNTIME_FALLBACK_MODEL_DEFAULTS: Record<string, Record<string, string>> = {
+  [MASTER_RUNTIME_ADAPTERS.claude]: { model: "claude-sonnet-5", effort: "medium" },
+  [MASTER_RUNTIME_ADAPTERS.codex]: { model: "gpt-5.6-terra", modelReasoningEffort: "medium" },
+};
+
 export function coerceMasterRuntimeFallbackConfig(input: {
   config: Record<string, unknown>;
   sourceAdapterType: string;
@@ -2229,6 +2239,8 @@ export function coerceMasterRuntimeFallbackConfig(input: {
       config[key] = input.config[key];
     }
   }
+  const fallbackModelDefaults = MASTER_RUNTIME_FALLBACK_MODEL_DEFAULTS[input.targetAdapterType];
+  if (fallbackModelDefaults) Object.assign(config, fallbackModelDefaults);
   return config;
 }
 
@@ -11368,9 +11380,14 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
     const taskSession = taskKey
       ? await getTaskSession(agent.companyId, agent.id, executionAdapterType, taskKey)
       : null;
-    const taskSessionDecodedParams = normalizeSessionParams(
-      sessionCodec.deserialize(taskSession?.sessionParamsJson ?? null),
-    );
+    // TWX: config freshness must read the RAW persisted session params. Adapter
+    // session codecs whitelist adapter-owned keys and strip the __paperclip*
+    // fingerprint metadata, so decoding first made every run report
+    // "effective run configuration fingerprint metadata is missing" and start a
+    // fresh session (re-ingesting the full context; 2026-07-10 token-burn
+    // audit). The codec-decoded shape is still used for the actual adapter
+    // resume via previousSessionParams below.
+    const taskSessionRawParams = normalizeSessionParams(taskSession?.sessionParamsJson ?? null);
     const explicitResumeSessionParams = normalizeResumeParamsForAdapter(
       executionAdapterType,
       sessionCodec.deserialize(parseObject(context.resumeSessionParams)),
@@ -11795,7 +11812,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
     const sessionConfigFreshness = resolveTaskSessionConfigFreshness({
       hasTaskSession: taskSession != null,
       configuredModel,
-      taskSessionParams: taskSessionDecodedParams,
+      taskSessionParams: taskSessionRawParams,
       configMetadata: sessionConfigMetadata,
       wakeResetReason: wakeSessionResetReason,
       preserveLegacySessionWithoutConfigMetadata: acceptedPlanContinuationWake && !acceptedPlanWakeRoutingDecision,

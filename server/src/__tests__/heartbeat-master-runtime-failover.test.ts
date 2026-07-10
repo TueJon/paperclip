@@ -171,6 +171,8 @@ describe("master runtime failover", () => {
       workspaceRuntime: { services: [] },
       timeoutSec: 120,
       graceSec: 5,
+      model: "gpt-5.6-terra",
+      modelReasoningEffort: "medium",
     });
   });
 });
