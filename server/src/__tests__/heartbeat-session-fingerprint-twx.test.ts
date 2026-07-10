@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
+  buildEffectiveRunSessionConfigMetadata,
+  buildTaskSessionWorkspaceConfigFingerprintValue,
   coerceMasterRuntimeFallbackConfig,
   resolveTaskSessionConfigFreshness,
 } from "../services/heartbeat.ts";
@@ -84,6 +86,148 @@ describe("TWX session fingerprint freshness reads raw persisted params", () => {
     expect(decision.reset).toBe(true);
     expect(decision.reasons).toEqual([wakeReason]);
     expect(decision.storedFingerprint).toBe("v1:sha256:stable-fingerprint");
+  });
+});
+
+describe("TWX session fingerprint ignores task metadata churn", () => {
+  const stableWorkspaceConfig = {
+    requestedMode: "isolated_workspace",
+    effectiveMode: "isolated_workspace",
+    projectId: "project-1",
+    projectWorkspaceId: "project-workspace-1",
+    executionWorkspaceId: "execution-workspace-1",
+    projectPolicy: { workspaceStrategy: { type: "git_worktree" } },
+    issueWorkMode: "standard",
+    issueExecutionPolicy: null,
+    issueSettings: { branchName: "fix/TWX-1368" },
+    trustPreset: {
+      kind: "standard",
+      preset: "standard",
+      boundary: null,
+      sourcePresets: {},
+    },
+    reusableExecutionWorkspaceConfig: null,
+    existingExecutionWorkspace: null,
+  };
+
+  it("does not fingerprint broad issue/project update timestamps", () => {
+    const beforeComment = {
+      ...stableWorkspaceConfig,
+      issueConfigRevisionAt: "2026-07-10T14:40:00.000Z",
+      projectConfigRevisionAt: "2026-07-10T13:00:00.000Z",
+    };
+    const afterComment = {
+      ...stableWorkspaceConfig,
+      issueConfigRevisionAt: "2026-07-10T14:47:00.000Z",
+      projectConfigRevisionAt: "2026-07-10T14:45:00.000Z",
+    };
+
+    expect(buildTaskSessionWorkspaceConfigFingerprintValue(beforeComment)).toEqual(
+      buildTaskSessionWorkspaceConfigFingerprintValue(afterComment),
+    );
+  });
+
+  it("still fingerprints concrete workspace settings", () => {
+    expect(buildTaskSessionWorkspaceConfigFingerprintValue(stableWorkspaceConfig)).not.toEqual(
+      buildTaskSessionWorkspaceConfigFingerprintValue({
+        ...stableWorkspaceConfig,
+        issueSettings: { branchName: "fix/TWX-1368-v2" },
+      }),
+    );
+  });
+
+  it.each([
+    ["raw issue policy", {
+      issueExecutionPolicy: {
+        authorizationPolicy: { trustPreset: "low_trust_review" },
+      },
+    }],
+    ["resolved trust", {
+      trustPreset: {
+        kind: "low_trust_review",
+        preset: "low_trust_review",
+        boundary: { companyId: "company-1", projectIds: ["project-1"] },
+        sourcePresets: { issue: "low_trust_review" },
+      },
+    }],
+  ])("fingerprints %s changes", (_label, changedPolicy) => {
+    expect(buildTaskSessionWorkspaceConfigFingerprintValue(stableWorkspaceConfig)).not.toEqual(
+      buildTaskSessionWorkspaceConfigFingerprintValue({
+        ...stableWorkspaceConfig,
+        ...changedPolicy,
+      }),
+    );
+  });
+
+  it("resets session freshness when the resolved trust policy changes", async () => {
+    const before = await buildEffectiveRunSessionConfigMetadata({
+      adapterType: "codex_local",
+      effectiveAdapterConfig: { model: "gpt-5.6-sol" },
+      agentRuntimeConfig: {},
+      modelProfile: null,
+      issueOverrides: null,
+      workspaceConfig: buildTaskSessionWorkspaceConfigFingerprintValue(stableWorkspaceConfig),
+      environment: null,
+      environmentEnv: null,
+      projectEnv: null,
+      routineEnv: null,
+      runtimeSkills: [],
+    });
+    const after = await buildEffectiveRunSessionConfigMetadata({
+      adapterType: "codex_local",
+      effectiveAdapterConfig: { model: "gpt-5.6-sol" },
+      agentRuntimeConfig: {},
+      modelProfile: null,
+      issueOverrides: null,
+      workspaceConfig: buildTaskSessionWorkspaceConfigFingerprintValue({
+        ...stableWorkspaceConfig,
+        issueExecutionPolicy: {
+          authorizationPolicy: { trustPreset: "low_trust_review" },
+        },
+        trustPreset: {
+          kind: "low_trust_review",
+          preset: "low_trust_review",
+          boundary: { companyId: "company-1", projectIds: ["project-1"] },
+          sourcePresets: { issue: "low_trust_review" },
+        },
+      }),
+      environment: null,
+      environmentEnv: null,
+      projectEnv: null,
+      routineEnv: null,
+      runtimeSkills: [],
+    });
+
+    const decision = resolveTaskSessionConfigFreshness({
+      hasTaskSession: true,
+      configuredModel: "gpt-5.6-sol",
+      taskSessionParams: {
+        __paperclipConfiguredModel: "gpt-5.6-sol",
+        __paperclipConfigFingerprint: before.fingerprint,
+        __paperclipConfigFingerprintVersion: before.version,
+        __paperclipConfigCategories: before.categories,
+        __paperclipConfigCategoryFingerprints: before.categoryFingerprints,
+      },
+      configMetadata: after,
+    });
+
+    expect(decision.reset).toBe(true);
+    expect(decision.changedCategories).toContain("workspaceConfig");
+    expect(decision.reasons).toContain("effective run configuration changed: workspace config");
+  });
+
+  it.each([
+    ["project identity", { projectId: "project-2" }],
+    ["project workspace identity", { projectWorkspaceId: "project-workspace-2" }],
+    ["execution workspace identity", { executionWorkspaceId: "execution-workspace-2" }],
+    ["issue work mode", { issueWorkMode: "planning" }],
+  ])("fingerprints %s changes", (_label, changedIdentity) => {
+    expect(buildTaskSessionWorkspaceConfigFingerprintValue(stableWorkspaceConfig)).not.toEqual(
+      buildTaskSessionWorkspaceConfigFingerprintValue({
+        ...stableWorkspaceConfig,
+        ...changedIdentity,
+      }),
+    );
   });
 });
 
