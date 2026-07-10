@@ -23,8 +23,12 @@ jobs:
           fetch-depth: 0
 
       - name: Block manual lockfile edits
+        # manual-sync/* branches merge upstream/master wholesale and must carry
+        # upstream's lockfile refreshes; the build lane's frozen install still
+        # verifies lockfile consistency for them.
         if: >-
           github.head_ref != 'chore/refresh-lockfile' &&
+          !startsWith(github.head_ref, 'manual-sync/') &&
           github.event.pull_request.user.login != 'dependabot[bot]'
         run: |
           # Diff the PR branch against its merge base so recent base-branch commits
