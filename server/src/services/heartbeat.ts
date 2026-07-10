@@ -3,7 +3,7 @@ import path from "node:path";
 import { execFile as execFileCallback } from "node:child_process";
 import { promisify } from "node:util";
 import { createHash, randomUUID } from "node:crypto";
-import { and, asc, desc, eq, getTableColumns, gt, gte, inArray, isNull, lt, lte, notInArray, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, getTableColumns, gt, gte, inArray, isNull, lt, lte, ne, notInArray, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   AGENT_DEFAULT_MAX_CONCURRENT_RUNS,
@@ -328,6 +328,9 @@ const TRANSIENT_AGENT_ERROR_CODES = new Set<string>([
   "adapter_failed",
   "codex_transient_upstream",
   "claude_transient_upstream",
+  // Provider cooldowns expire on their own timestamp, so a double-limit is never
+  // a human-attention failure — leaving the agent in `error` strands it forever.
+  "master_runtime_all_limited",
   "timeout",
 ]);
 const HARD_AGENT_ERROR_CODES = new Set<string>([
@@ -368,7 +371,24 @@ const MAX_TURN_CONTINUATION_DEFAULT_MAX_ATTEMPTS = 2;
 const MAX_TURN_CONTINUATION_MAX_ATTEMPTS_CAP = 10;
 const MAX_TURN_CONTINUATION_DEFAULT_DELAY_MS = 1_000;
 const MAX_TURN_CONTINUATION_MAX_DELAY_MS = 5 * 60 * 1000;
-const MAX_TURN_CONTINUATION_LIVE_RUN_STATUSES = ["scheduled_retry", "queued", "running"] as const;
+const SCHEDULED_RETRY_LIVE_RUN_STATUSES = ["scheduled_retry", "queued", "running"] as const;
+// TWX-1309: a double-limit (both master runtimes cooling down) carries its own
+// expiry, so instead of parking the issue `blocked` (which never auto-resumes
+// without a blocker relation) we queue a durable scheduled retry at the
+// earliest cooldown expiry. Escalation to a real `blocked` park happens only
+// when this bounded budget is exhausted.
+export const MASTER_RUNTIME_ALL_LIMITED_RETRY_REASON = "master_runtime_all_limited_retry";
+const MASTER_RUNTIME_ALL_LIMITED_WAKE_REASON = "master_runtime_all_limited_retry";
+const MASTER_RUNTIME_ALL_LIMITED_RETRY_MAX_ATTEMPTS = 6;
+// A single wait is capped so week-long provider caps re-check periodically
+// instead of sleeping the full window on one attempt.
+const MASTER_RUNTIME_ALL_LIMITED_RETRY_MAX_WAIT_MS = 6 * 60 * 60 * 1000;
+const MASTER_RUNTIME_ALL_LIMITED_RETRY_FALLBACK_DELAY_MS = 5 * 60 * 1000;
+// Grace keeps the retry from firing a hair before the provider actually
+// resets; jitter spreads retries that all saw the same expiry instant so the
+// herd doesn't stampede the freshly reset runtime.
+const MASTER_RUNTIME_ALL_LIMITED_RETRY_GRACE_MS = 15_000;
+const MASTER_RUNTIME_ALL_LIMITED_RETRY_JITTER_MS = 120_000;
 type CodexTransientFallbackMode =
   | "same_session"
   | "safer_invocation"
@@ -2133,6 +2153,36 @@ export function normalizeMasterRuntimeFailoverSettings(
     reason: settings.reason ?? null,
     updatedAt: settings.updatedAt ?? null,
   };
+}
+
+export function computeMasterRuntimeAllLimitedRetryDelayMs(
+  settings: MasterRuntimeFailoverSettings | null | undefined,
+  now = new Date(),
+  random: () => number = Math.random,
+): number {
+  return computeMasterRuntimeAllLimitedRetryPlan(settings, now, random).delayMs;
+}
+
+export function computeMasterRuntimeAllLimitedRetryPlan(
+  settings: MasterRuntimeFailoverSettings | null | undefined,
+  now = new Date(),
+  random: () => number = Math.random,
+): { delayMs: number; waitCapped: boolean } {
+  const normalized = normalizeMasterRuntimeFailoverSettings(settings, now);
+  const expiries = [normalized.claudeLimitedUntil, normalized.codexLimitedUntil]
+    .map((value) => (value ? new Date(value).getTime() : Number.NaN))
+    .filter((time) => Number.isFinite(time));
+  // The earlier of the two cooldowns is when a master runtime becomes usable
+  // again (auto mode fails over to whichever side frees up first).
+  const uncappedWaitMs = expiries.length
+    ? Math.min(...expiries) - now.getTime()
+    : MASTER_RUNTIME_ALL_LIMITED_RETRY_FALLBACK_DELAY_MS;
+  const waitCapped = uncappedWaitMs > MASTER_RUNTIME_ALL_LIMITED_RETRY_MAX_WAIT_MS;
+  const waitMs = Math.min(uncappedWaitMs, MASTER_RUNTIME_ALL_LIMITED_RETRY_MAX_WAIT_MS);
+  const jitter =
+    MASTER_RUNTIME_ALL_LIMITED_RETRY_GRACE_MS +
+    Math.floor(random() * MASTER_RUNTIME_ALL_LIMITED_RETRY_JITTER_MS);
+  return { delayMs: waitMs + jitter, waitCapped };
 }
 
 function isMasterRuntimeLimited(
@@ -8647,15 +8697,23 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
       wakeReason?: string;
       maxAttempts?: number;
       delayMs?: number;
+      preserveRetryAttempt?: boolean;
     },
   ) {
     const now = opts?.now ?? new Date();
     const retryReason = opts?.retryReason ?? BOUNDED_TRANSIENT_HEARTBEAT_RETRY_REASON;
     const wakeReason = opts?.wakeReason ?? BOUNDED_TRANSIENT_HEARTBEAT_RETRY_WAKE_REASON;
     const maxAttempts = Math.max(0, Math.floor(opts?.maxAttempts ?? BOUNDED_TRANSIENT_HEARTBEAT_RETRY_MAX_ATTEMPTS));
-    const nextAttempt = (run.scheduledRetryAttempt ?? 0) + 1;
+    // Promoted scheduled retries keep their row, including retry metadata.
+    // Only inherit an attempt counter when it belongs to this retry reason;
+    // otherwise one recovery chain can dilute or exhaust another chain's budget.
+    const priorAttempt = run.scheduledRetryReason === retryReason
+      ? (run.scheduledRetryAttempt ?? 0)
+      : 0;
+    const nextAttempt = priorAttempt + (opts?.preserveRetryAttempt ? 0 : 1);
+    const hasAttemptBudget = maxAttempts > 0 && nextAttempt <= maxAttempts;
     const baseSchedule = opts?.delayMs != null
-      ? nextAttempt <= maxAttempts
+      ? hasAttemptBudget
         ? {
             attempt: nextAttempt,
             baseDelayMs: Math.max(0, Math.floor(opts.delayMs)),
@@ -8664,7 +8722,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
             maxAttempts,
           }
         : null
-      : nextAttempt <= maxAttempts
+      : hasAttemptBudget
         ? computeBoundedTransientHeartbeatRetrySchedule(nextAttempt, now, opts?.random)
         : null;
     const transientRecovery =
@@ -8682,10 +8740,10 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
         eventType: "lifecycle",
         stream: "system",
         level: "warn",
-        message: `Bounded retry exhausted after ${run.scheduledRetryAttempt ?? 0} scheduled attempts; no further automatic retry will be queued`,
+        message: `Bounded retry exhausted after ${priorAttempt} scheduled attempts; no further automatic retry will be queued`,
         payload: {
           retryReason,
-          scheduledRetryAttempt: run.scheduledRetryAttempt ?? 0,
+          scheduledRetryAttempt: priorAttempt,
           maxAttempts,
         },
       });
@@ -8799,8 +8857,19 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
           details: Record<string, unknown>;
         };
 
+    // Cooldown retries dedupe by issue rather than by failing run: two runs on
+    // the same issue can hit a double-limit milliseconds apart (they raced for
+    // the checkout), and per-run dedupe would still queue one retry each. The
+    // FOR UPDATE row lock below serializes the twins so exactly one live retry
+    // survives per issue.
+    const issueScopedRetryDedupe = retryReason === MASTER_RUNTIME_ALL_LIMITED_RETRY_REASON;
+    const guardedRetryReason =
+      retryReason === MAX_TURN_CONTINUATION_RETRY_REASON || issueScopedRetryDedupe;
+    const suppressionLabel = issueScopedRetryDedupe
+      ? "master-runtime cooldown retry"
+      : "max-turn continuation";
     const scheduleResult = await db.transaction(async (tx): Promise<ScheduledRetryTransactionResult> => {
-      if (retryReason === MAX_TURN_CONTINUATION_RETRY_REASON) {
+      if (guardedRetryReason) {
         if (issueId) {
           await tx.execute(
             sql`select id from issues where company_id = ${run.companyId} and id = ${issueId} for update`,
@@ -8817,13 +8886,27 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
           .where(
             and(
               eq(heartbeatRuns.companyId, run.companyId),
-              eq(heartbeatRuns.retryOfRunId, run.id),
               eq(heartbeatRuns.scheduledRetryReason, retryReason),
-              eq(heartbeatRuns.scheduledRetryAttempt, schedule.attempt),
-              inArray(heartbeatRuns.status, [...MAX_TURN_CONTINUATION_LIVE_RUN_STATUSES]),
-              issueId
-                ? sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}`
-                : sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' is null`,
+              inArray(heartbeatRuns.status, [...SCHEDULED_RETRY_LIVE_RUN_STATUSES]),
+              ne(heartbeatRuns.id, run.id),
+              issueScopedRetryDedupe && issueId
+                ? and(
+                    // Scope to the same agent so a stale retry left over from a
+                    // previous assignee cannot satisfy the dedupe for the new
+                    // assignee's run — it would be cancelled as issue_reassigned
+                    // at promotion, leaving no live cooldown retry at all.
+                    eq(heartbeatRuns.agentId, run.agentId),
+                    sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}`,
+                  )
+                : and(
+                    eq(heartbeatRuns.retryOfRunId, run.id),
+                    ...(issueScopedRetryDedupe
+                      ? []
+                      : [eq(heartbeatRuns.scheduledRetryAttempt, schedule.attempt)]),
+                    issueId
+                      ? sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}`
+                      : sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' is null`,
+                  ),
             ),
           )
           .orderBy(asc(heartbeatRuns.createdAt), asc(heartbeatRuns.id))
@@ -8869,7 +8952,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
           if (!lockedIssue) {
             return {
               outcome: "not_scheduled",
-              reason: "Scheduled max-turn continuation suppressed because the target issue no longer exists",
+              reason: `Scheduled ${suppressionLabel} suppressed because the target issue no longer exists`,
               errorCode: "issue_not_found",
               issueId,
               details: { issueId },
@@ -8879,7 +8962,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
           if (lockedIssue.assigneeAgentId !== run.agentId) {
             return {
               outcome: "not_scheduled",
-              reason: "Scheduled max-turn continuation suppressed because issue ownership changed",
+              reason: `Scheduled ${suppressionLabel} suppressed because issue ownership changed`,
               errorCode: "issue_reassigned",
               issueId,
               details: {
@@ -8893,28 +8976,39 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
           if (lockedIssue.status === "cancelled" || lockedIssue.status === "done") {
             return {
               outcome: "not_scheduled",
-              reason: `Scheduled max-turn continuation suppressed because issue reached terminal status (${lockedIssue.status})`,
+              reason: `Scheduled ${suppressionLabel} suppressed because issue reached terminal status (${lockedIssue.status})`,
               errorCode: lockedIssue.status === "cancelled" ? "issue_cancelled" : "issue_terminal_status",
               issueId,
               details: { issueId, currentStatus: lockedIssue.status },
             };
           }
 
-          if (lockedIssue.status !== "in_progress") {
+          // A cooldown retry only needs the issue to still be workable by this
+          // agent: it may legitimately sit in `in_review`/`todo` when the failed
+          // run was a comment wake rather than a checkout. Max-turn
+          // continuations, by contrast, resume a specific in-flight execution.
+          if (retryReason === MAX_TURN_CONTINUATION_RETRY_REASON && lockedIssue.status !== "in_progress") {
             return {
               outcome: "not_scheduled",
-              reason: `Scheduled max-turn continuation suppressed because issue is no longer in_progress (current status: ${lockedIssue.status})`,
+              reason: `Scheduled ${suppressionLabel} suppressed because issue is no longer in_progress (current status: ${lockedIssue.status})`,
               errorCode: "issue_not_in_progress",
               issueId,
               details: { issueId, currentStatus: lockedIssue.status, requiredStatus: "in_progress" },
             };
           }
 
-          if (lockedIssue.executionRunId !== run.id) {
+          // Cooldown retries tolerate an unlocked issue (the retry checks out on
+          // dispatch) but must not shadow a lock held by another live run — that
+          // run owns recovery for the issue.
+          const executionLockConflict =
+            retryReason === MAX_TURN_CONTINUATION_RETRY_REASON
+              ? lockedIssue.executionRunId !== run.id
+              : lockedIssue.executionRunId != null && lockedIssue.executionRunId !== run.id;
+          if (executionLockConflict) {
             return {
               outcome: "not_scheduled",
               reason:
-                "Scheduled max-turn continuation suppressed because the issue execution lock belongs to a different run",
+                `Scheduled ${suppressionLabel} suppressed because the issue execution lock belongs to a different run`,
               errorCode: "issue_execution_lock_changed",
               issueId,
               details: {
@@ -9035,7 +9129,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
         eventType: "lifecycle",
         stream: "system",
         level: "info",
-        message: `Reused existing max-turn continuation ${retryRun.scheduledRetryAttempt}/${schedule.maxAttempts}`,
+        message: `Reused existing ${suppressionLabel} ${retryRun.scheduledRetryAttempt}/${schedule.maxAttempts}`,
         payload: {
           retryRunId: retryRun.id,
           retryReason,
@@ -9083,6 +9177,79 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
       attempt: schedule.attempt,
       maxAttempts: schedule.maxAttempts,
     };
+  }
+
+  // Terminal escalation for a double-limited master runtime: only reached when
+  // the bounded cooldown-retry budget is exhausted (or force mode disables
+  // fallback), so a human decision is genuinely required.
+  async function parkIssueBlockedForMasterRuntimeExhaustion(input: {
+    companyId: string;
+    issueId: string;
+    agentId: string;
+    runId: string;
+    message: string;
+  }) {
+    const issueOwner = await db
+      .select({ assigneeAgentId: issues.assigneeAgentId })
+      .from(issues)
+      .where(and(eq(issues.companyId, input.companyId), eq(issues.id, input.issueId)))
+      .then((rows) => rows[0] ?? null);
+    if (!issueOwner || issueOwner.assigneeAgentId !== input.agentId) {
+      logger.info(
+        {
+          issueId: input.issueId,
+          runId: input.runId,
+          expectedAssigneeAgentId: input.agentId,
+          currentAssigneeAgentId: issueOwner?.assigneeAgentId ?? null,
+        },
+        "skipping master runtime exhaustion park because issue ownership changed",
+      );
+      return;
+    }
+
+    const recentLimitedNotice = await db
+      .select({ id: issueComments.id })
+      .from(issueComments)
+      .where(and(
+        eq(issueComments.companyId, input.companyId),
+        eq(issueComments.issueId, input.issueId),
+        eq(issueComments.body, input.message),
+        isNull(issueComments.deletedAt),
+        gte(issueComments.createdAt, new Date(Date.now() - MASTER_RUNTIME_ALL_LIMITED_COMMENT_COOLDOWN_MS)),
+      ))
+      .limit(1)
+      .then((rows) => rows[0] ?? null)
+      .catch((err) => {
+        logger.warn(
+          { err, issueId: input.issueId, runId: input.runId },
+          "failed to check for recent master runtime blocked comment",
+        );
+        return null;
+      });
+    if (!recentLimitedNotice) {
+      await issuesSvc
+        .addComment(input.issueId, input.message, { agentId: input.agentId, runId: input.runId })
+        .catch((err) => {
+          logger.warn(
+            { err, issueId: input.issueId, runId: input.runId },
+            "failed to post master runtime blocked comment",
+          );
+        });
+    }
+    await issuesSvc
+      .update(input.issueId, {
+        status: "blocked",
+        actorAgentId: input.agentId,
+        // Runtime-exhaustion parking is a system decision without a blocker issue;
+        // it is exempt from the agent blocked-disposition guard.
+        allowAgentBlockedWithoutLivePath: true,
+      })
+      .catch((err) => {
+        logger.warn(
+          { err, issueId: input.issueId, runId: input.runId },
+          "failed to mark issue blocked after master runtime exhaustion",
+        );
+      });
   }
 
   async function recordMasterRuntimeLimit(input: {
@@ -11244,40 +11411,46 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
         finishedAt: new Date(),
         error: message,
       });
+      // TWX-1309: a double-limit is a transient cooldown with a known expiry,
+      // not a human-attention failure. Queue a durable scheduled retry at the
+      // earliest cooldown expiry (before releasing the execution lock, so the
+      // retry can inherit it atomically) and park the issue `blocked` only once
+      // the bounded retry budget is exhausted.
+      let retryOutcome: Awaited<ReturnType<typeof scheduleBoundedRetryForRun>> | null = null;
+      if (failedRun) {
+        const retryPlan = computeMasterRuntimeAllLimitedRetryPlan(
+          experimentalSettings.masterRuntimeFailover,
+        );
+        retryOutcome = await scheduleBoundedRetryForRun(failedRun, agent, {
+          retryReason: MASTER_RUNTIME_ALL_LIMITED_RETRY_REASON,
+          wakeReason: MASTER_RUNTIME_ALL_LIMITED_WAKE_REASON,
+          maxAttempts: MASTER_RUNTIME_ALL_LIMITED_RETRY_MAX_ATTEMPTS,
+          delayMs: retryPlan.delayMs,
+          // A capped sleep is only a periodic re-check, not another failed
+          // recovery attempt. Once the remaining wait is uncapped, each
+          // same-reason recheck must spend budget so exhaustion stays reachable.
+          preserveRetryAttempt: retryPlan.waitCapped,
+        });
+      }
+      // Park before releasing: a `blocked` issue is not eligible for the
+      // release path's immediate-recovery queueing, so exhaustion cannot spawn
+      // a fresh recovery run for an issue we just decided needs a human.
+      if (
+        retryOutcome?.outcome === "retry_exhausted" &&
+        issueId &&
+        issueContext &&
+        issueContext.assigneeAgentId === agent.id
+      ) {
+        await parkIssueBlockedForMasterRuntimeExhaustion({
+          companyId: agent.companyId,
+          issueId,
+          agentId: agent.id,
+          runId: run.id,
+          message: `${message} Automatic cooldown retries are exhausted; parking the issue as blocked.`,
+        });
+      }
       if (failedRun) {
         await releaseIssueExecutionAndPromote(failedRun);
-      }
-      if (issueId && issueContext && issueContext.assigneeAgentId === agent.id) {
-        const recentLimitedNotice = await db
-          .select({ id: issueComments.id })
-          .from(issueComments)
-          .where(and(
-            eq(issueComments.issueId, issueId),
-            eq(issueComments.companyId, agent.companyId),
-            eq(issueComments.body, message),
-            isNull(issueComments.deletedAt),
-            gte(issueComments.createdAt, new Date(Date.now() - MASTER_RUNTIME_ALL_LIMITED_COMMENT_COOLDOWN_MS)),
-          ))
-          .limit(1)
-          .then((rows) => rows[0] ?? null)
-          .catch((err) => {
-            logger.warn({ err, issueId, runId: run.id }, "failed to check for recent master runtime blocked comment");
-            return null;
-          });
-        if (!recentLimitedNotice) {
-          await issuesSvc.addComment(issueId, message, { agentId: agent.id, runId: run.id }).catch((err) => {
-            logger.warn({ err, issueId, runId: run.id }, "failed to post master runtime blocked comment");
-          });
-        }
-        await issuesSvc.update(issueId, {
-          status: "blocked",
-          actorAgentId: agent.id,
-          // Runtime-exhaustion parking is a system decision without a blocker issue;
-          // it is exempt from the agent blocked-disposition guard.
-          allowAgentBlockedWithoutLivePath: true,
-        }).catch((err) => {
-          logger.warn({ err, issueId, runId: run.id }, "failed to mark issue blocked after master runtime exhaustion");
-        });
       }
       await finalizeAgentStatus(agent.id, "failed");
       return;
@@ -13329,22 +13502,39 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
                 maxAttempts: MASTER_RUNTIME_FAILOVER_RETRY_MAX_ATTEMPTS,
                 delayMs: 0,
               });
-            } else if (issueId) {
-              const blockedMessage =
-                limitRecord.fallbackLimited
-                  ? "Both Claude and Codex master runtimes are currently limited. Paperclip stopped this work instead of routing it to a non-master adapter."
-                  : `The ${limitedRuntime} master runtime is limited and instance failover mode is ${limitRecord.settings.mode}; no automatic fallback retry was queued.`;
-              await issuesSvc.addComment(issueId, blockedMessage, { agentId: agent.id, runId: livenessRun.id }).catch((err) => {
-                logger.warn({ err, issueId, runId: livenessRun.id }, "failed to post master runtime limit comment");
+            } else if (limitRecord.fallbackLimited && limitRecord.settings.mode === "auto") {
+              // TWX-1309: both masters cooling down — queue a durable retry at
+              // cooldown expiry instead of parking `blocked`; escalate only
+              // when the bounded budget is exhausted.
+              const retryPlan = computeMasterRuntimeAllLimitedRetryPlan(limitRecord.settings);
+              const cooldownRetry = await scheduleBoundedRetryForRun(livenessRun, executionAgent, {
+                retryReason: MASTER_RUNTIME_ALL_LIMITED_RETRY_REASON,
+                wakeReason: MASTER_RUNTIME_ALL_LIMITED_WAKE_REASON,
+                maxAttempts: MASTER_RUNTIME_ALL_LIMITED_RETRY_MAX_ATTEMPTS,
+                delayMs: retryPlan.delayMs,
+                // Long provider cooldowns are re-checked in bounded sleep
+                // segments without spending the actual failure budget.
+                preserveRetryAttempt: retryPlan.waitCapped,
               });
-              await issuesSvc.update(issueId, {
-                status: "blocked",
-                actorAgentId: agent.id,
-                // Runtime-limit parking is a system decision without a blocker issue;
-                // it is exempt from the agent blocked-disposition guard.
-                allowAgentBlockedWithoutLivePath: true,
-              }).catch((err) => {
-                logger.warn({ err, issueId, runId: livenessRun.id }, "failed to mark issue blocked after master runtime limit");
+              if (cooldownRetry.outcome === "retry_exhausted" && issueId) {
+                await parkIssueBlockedForMasterRuntimeExhaustion({
+                  companyId: agent.companyId,
+                  issueId,
+                  agentId: agent.id,
+                  runId: livenessRun.id,
+                  message:
+                    "Both Claude and Codex master runtimes are currently limited and automatic cooldown retries are exhausted. Paperclip stopped this work instead of routing it to a non-master adapter.",
+                });
+              }
+            } else if (issueId) {
+              await parkIssueBlockedForMasterRuntimeExhaustion({
+                companyId: agent.companyId,
+                issueId,
+                agentId: agent.id,
+                runId: livenessRun.id,
+                message: limitRecord.fallbackLimited
+                  ? "Both Claude and Codex master runtimes are currently limited. Paperclip stopped this work instead of routing it to a non-master adapter."
+                  : `The ${limitedRuntime} master runtime is limited and instance failover mode is ${limitRecord.settings.mode}; no automatic fallback retry was queued.`,
               });
             }
           }
@@ -16147,6 +16337,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
         wakeReason?: string;
         maxAttempts?: number;
         delayMs?: number;
+        preserveRetryAttempt?: boolean;
       },
     ) => {
       const run = await getRun(runId, { unsafeFullResultJson: true });
