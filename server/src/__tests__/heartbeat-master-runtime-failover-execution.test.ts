@@ -20,7 +20,10 @@ import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
-import { heartbeatService } from "../services/heartbeat.ts";
+import {
+  MASTER_RUNTIME_ALL_LIMITED_RETRY_REASON,
+  heartbeatService,
+} from "../services/heartbeat.ts";
 import { instanceSettingsService } from "../services/instance-settings.ts";
 
 const adapterExecute = vi.hoisted(() => vi.fn(async (input: {
@@ -217,12 +220,11 @@ describeEmbeddedPostgres("heartbeat master runtime failover execution", () => {
     });
   }, 15_000);
 
-  it("posts the all-limited issue notice at most once per cooldown window", async () => {
+  it("queues a durable retry for an all-limited wake without blocking the issue", async () => {
     const companyId = randomUUID();
     const agentId = randomUUID();
     const issueId = randomUUID();
-    const noticeText =
-      "Both master runtimes are currently marked limited. Paperclip will not route this run to non-master adapters.";
+    const now = Date.now();
 
     await db.insert(companies).values({
       id: companyId,
@@ -248,7 +250,7 @@ describeEmbeddedPostgres("heartbeat master runtime failover execution", () => {
     await db.insert(issues).values({
       id: issueId,
       companyId,
-      title: "Repeated limited wakes should not spam the thread",
+      title: "Resume after both master runtimes cool down",
       status: "todo",
       priority: "medium",
       responsibleUserId: "responsible-user",
@@ -257,80 +259,150 @@ describeEmbeddedPostgres("heartbeat master runtime failover execution", () => {
     await instanceSettingsService(db).updateExperimental({
       masterRuntimeFailover: {
         ...DEFAULT_MASTER_RUNTIME_FAILOVER,
-        claudeLimitedUntil: "2099-01-01T00:00:00.000Z",
-        codexLimitedUntil: "2099-01-01T00:00:00.000Z",
+        claudeLimitedUntil: new Date(now + 60 * 60 * 1_000).toISOString(),
+        codexLimitedUntil: new Date(now + 2 * 60 * 60 * 1_000).toISOString(),
       },
     });
 
     const heartbeat = heartbeatService(db);
-    const wake = () =>
-      heartbeat.wakeup(agentId, {
-        source: "on_demand",
-        triggerDetail: "manual",
-        contextSnapshot: { issueId },
-      });
-    const readLastHeartbeatAt = () =>
-      db
-        .select({ lastHeartbeatAt: agents.lastHeartbeatAt })
-        .from(agents)
-        .where(eq(agents.id, agentId))
-        .then((rows) => rows[0]?.lastHeartbeatAt?.getTime() ?? null);
-    // The run flips to failed before the issue comment is posted, so also wait
-    // for finalizeAgentStatus (which runs after the comment phase) to bump
-    // lastHeartbeatAt before inspecting the thread.
-    const waitForAllLimitedFailure = async (runId: string, heartbeatAtBefore: number | null) => {
-      await vi.waitFor(async () => {
-        const latest = await heartbeat.getRun(runId);
-        expect(latest?.status).toBe("failed");
-        expect(latest?.errorCode).toBe("master_runtime_all_limited");
-        expect(await readLastHeartbeatAt()).not.toBe(heartbeatAtBefore);
-      }, { timeout: 5_000 });
-    };
-    const listNotices = () =>
-      db
-        .select({ id: issueComments.id, body: issueComments.body })
-        .from(issueComments)
-        .where(eq(issueComments.issueId, issueId))
-        .then((rows) => rows.filter((row) => row.body === noticeText));
-
-    let heartbeatAtBefore = await readLastHeartbeatAt();
-    const first = await wake();
-    expect(first).not.toBeNull();
-    await waitForAllLimitedFailure(first!.id, heartbeatAtBefore);
-    expect(await listNotices()).toHaveLength(1);
-
-    heartbeatAtBefore = await readLastHeartbeatAt();
-    const second = await wake();
-    expect(second).not.toBeNull();
-    await waitForAllLimitedFailure(second!.id, heartbeatAtBefore);
-
-    const noticesAfterRepeat = await listNotices();
-    expect(noticesAfterRepeat).toHaveLength(1);
-
-    // Terminal-run recovery can briefly re-checkout the issue before parking
-    // it, so wait for the blocked state instead of asserting it point-in-time.
+    const run = await heartbeat.wakeup(agentId, {
+      source: "on_demand",
+      triggerDetail: "manual",
+      contextSnapshot: { issueId },
+    });
+    expect(run).not.toBeNull();
     await vi.waitFor(async () => {
-      const blockedIssue = await db
-        .select({ status: issues.status })
+      const latest = await heartbeat.getRun(run!.id);
+      expect(latest).toMatchObject({
+        status: "failed",
+        errorCode: "master_runtime_all_limited",
+      });
+      const retry = await db
+        .select({
+          id: heartbeatRuns.id,
+          status: heartbeatRuns.status,
+          attempt: heartbeatRuns.scheduledRetryAttempt,
+          reason: heartbeatRuns.scheduledRetryReason,
+        })
+        .from(heartbeatRuns)
+        .where(eq(heartbeatRuns.retryOfRunId, run!.id))
+        .then((rows) => rows[0] ?? null);
+      expect(retry).toMatchObject({
+        status: "scheduled_retry",
+        attempt: 1,
+        reason: MASTER_RUNTIME_ALL_LIMITED_RETRY_REASON,
+      });
+    }, { timeout: 5_000 });
+
+    const retry = await db
+      .select({ id: heartbeatRuns.id })
+      .from(heartbeatRuns)
+      .where(eq(heartbeatRuns.retryOfRunId, run!.id))
+      .then((rows) => rows[0] ?? null);
+    const issue = await db
+      .select({ status: issues.status, executionRunId: issues.executionRunId })
+      .from(issues)
+      .where(eq(issues.id, issueId))
+      .then((rows) => rows[0] ?? null);
+    expect(issue).toEqual({ status: "todo", executionRunId: retry?.id });
+    const comments = await db
+      .select()
+      .from(issueComments)
+      .where(eq(issueComments.issueId, issueId));
+    expect(comments).toHaveLength(0);
+    expect(adapterExecute).not.toHaveBeenCalled();
+  }, 15_000);
+
+  it("parks an exhausted post-execution cooldown before generic recovery can queue", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const issueId = randomUUID();
+    const runId = randomUUID();
+    const now = new Date();
+
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Paperclip",
+      issuePrefix: `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+      requireBoardApprovalForNewAgents: false,
+      defaultResponsibleUserId: "responsible-user",
+    });
+    await db.insert(agents).values({
+      id: agentId,
+      companyId,
+      name: "ClaudeCoder",
+      role: "engineer",
+      status: "idle",
+      adapterType: "claude_local",
+      adapterConfig: {},
+      runtimeConfig: {},
+      permissions: {},
+    });
+    await db.insert(heartbeatRuns).values({
+      id: runId,
+      companyId,
+      agentId,
+      invocationSource: "automation",
+      triggerDetail: "system",
+      status: "queued",
+      responsibleUserId: "responsible-user",
+      scheduledRetryAttempt: 6,
+      scheduledRetryReason: MASTER_RUNTIME_ALL_LIMITED_RETRY_REASON,
+      contextSnapshot: { issueId, wakeReason: MASTER_RUNTIME_ALL_LIMITED_RETRY_REASON },
+      updatedAt: now,
+      createdAt: now,
+    });
+    await db.insert(issues).values({
+      id: issueId,
+      companyId,
+      title: "Stop after the cooldown retry budget is exhausted",
+      status: "in_progress",
+      priority: "medium",
+      responsibleUserId: "responsible-user",
+      assigneeAgentId: agentId,
+      executionRunId: runId,
+      executionAgentNameKey: "claudecoder",
+      executionLockedAt: now,
+    });
+    await instanceSettingsService(db).updateExperimental({
+      masterRuntimeFailover: {
+        ...DEFAULT_MASTER_RUNTIME_FAILOVER,
+        codexLimitedUntil: new Date(now.getTime() + 60 * 60 * 1_000).toISOString(),
+      },
+    });
+    adapterExecute.mockResolvedValueOnce({
+      exitCode: 1,
+      signal: null,
+      timedOut: false,
+      errorMessage: "You've hit your usage limit; try again later.",
+      errorCode: "provider_quota",
+      retryNotBefore: new Date(now.getTime() + 2 * 60 * 60 * 1_000).toISOString(),
+      resultJson: { stopReason: "provider_quota" },
+    });
+
+    const heartbeat = heartbeatService(db);
+    await heartbeat.resumeQueuedRuns();
+    await vi.waitFor(async () => {
+      expect(await heartbeat.getRun(runId)).toMatchObject({ status: "failed" });
+      const issue = await db
+        .select({ status: issues.status, executionRunId: issues.executionRunId })
         .from(issues)
         .where(eq(issues.id, issueId))
         .then((rows) => rows[0] ?? null);
-      expect(blockedIssue?.status).toBe("blocked");
+      expect(issue).toEqual({ status: "blocked", executionRunId: null });
     }, { timeout: 5_000 });
 
-    // Age the notice past the 6h cooldown window: the next limited wake may
-    // post a fresh copy so long-running exhaustion stays visible.
-    await db
-      .update(issueComments)
-      .set({ createdAt: new Date(Date.now() - 7 * 60 * 60 * 1000) })
-      .where(eq(issueComments.id, noticesAfterRepeat[0]!.id));
-
-    heartbeatAtBefore = await readLastHeartbeatAt();
-    const third = await wake();
-    expect(third).not.toBeNull();
-    await waitForAllLimitedFailure(third!.id, heartbeatAtBefore);
-
-    expect(await listNotices()).toHaveLength(2);
-    expect(adapterExecute).not.toHaveBeenCalled();
+    const runs = await db
+      .select({ id: heartbeatRuns.id, status: heartbeatRuns.status })
+      .from(heartbeatRuns)
+      .where(eq(heartbeatRuns.companyId, companyId));
+    expect(runs).toEqual([{ id: runId, status: "failed" }]);
+    const comments = await db
+      .select({ body: issueComments.body })
+      .from(issueComments)
+      .where(eq(issueComments.issueId, issueId));
+    expect(comments).toHaveLength(1);
+    expect(comments[0]?.body).toContain("automatic cooldown retries are exhausted");
+    expect(adapterExecute).toHaveBeenCalledTimes(1);
   }, 20_000);
 });

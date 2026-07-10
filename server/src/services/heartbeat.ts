@@ -3,7 +3,7 @@ import path from "node:path";
 import { execFile as execFileCallback } from "node:child_process";
 import { promisify } from "node:util";
 import { createHash, randomUUID } from "node:crypto";
-import { and, asc, desc, eq, getTableColumns, gt, gte, inArray, isNull, lt, lte, notInArray, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, getTableColumns, gt, gte, inArray, isNull, lt, lte, ne, notInArray, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   AGENT_DEFAULT_MAX_CONCURRENT_RUNS,
@@ -371,7 +371,7 @@ const MAX_TURN_CONTINUATION_DEFAULT_MAX_ATTEMPTS = 2;
 const MAX_TURN_CONTINUATION_MAX_ATTEMPTS_CAP = 10;
 const MAX_TURN_CONTINUATION_DEFAULT_DELAY_MS = 1_000;
 const MAX_TURN_CONTINUATION_MAX_DELAY_MS = 5 * 60 * 1000;
-const MAX_TURN_CONTINUATION_LIVE_RUN_STATUSES = ["scheduled_retry", "queued", "running"] as const;
+const SCHEDULED_RETRY_LIVE_RUN_STATUSES = ["scheduled_retry", "queued", "running"] as const;
 // TWX-1309: a double-limit (both master runtimes cooling down) carries its own
 // expiry, so instead of parking the issue `blocked` (which never auto-resumes
 // without a blocker relation) we queue a durable scheduled retry at the
@@ -2160,19 +2160,29 @@ export function computeMasterRuntimeAllLimitedRetryDelayMs(
   now = new Date(),
   random: () => number = Math.random,
 ): number {
+  return computeMasterRuntimeAllLimitedRetryPlan(settings, now, random).delayMs;
+}
+
+export function computeMasterRuntimeAllLimitedRetryPlan(
+  settings: MasterRuntimeFailoverSettings | null | undefined,
+  now = new Date(),
+  random: () => number = Math.random,
+): { delayMs: number; waitCapped: boolean } {
   const normalized = normalizeMasterRuntimeFailoverSettings(settings, now);
   const expiries = [normalized.claudeLimitedUntil, normalized.codexLimitedUntil]
     .map((value) => (value ? new Date(value).getTime() : Number.NaN))
-    .filter((time) => Number.isFinite(time) && time > now.getTime());
+    .filter((time) => Number.isFinite(time));
   // The earlier of the two cooldowns is when a master runtime becomes usable
   // again (auto mode fails over to whichever side frees up first).
-  const waitMs = expiries.length
-    ? Math.min(Math.min(...expiries) - now.getTime(), MASTER_RUNTIME_ALL_LIMITED_RETRY_MAX_WAIT_MS)
+  const uncappedWaitMs = expiries.length
+    ? Math.min(...expiries) - now.getTime()
     : MASTER_RUNTIME_ALL_LIMITED_RETRY_FALLBACK_DELAY_MS;
+  const waitCapped = uncappedWaitMs > MASTER_RUNTIME_ALL_LIMITED_RETRY_MAX_WAIT_MS;
+  const waitMs = Math.min(uncappedWaitMs, MASTER_RUNTIME_ALL_LIMITED_RETRY_MAX_WAIT_MS);
   const jitter =
     MASTER_RUNTIME_ALL_LIMITED_RETRY_GRACE_MS +
     Math.floor(random() * MASTER_RUNTIME_ALL_LIMITED_RETRY_JITTER_MS);
-  return waitMs + jitter;
+  return { delayMs: waitMs + jitter, waitCapped };
 }
 
 function isMasterRuntimeLimited(
@@ -8640,15 +8650,23 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
       wakeReason?: string;
       maxAttempts?: number;
       delayMs?: number;
+      preserveRetryAttempt?: boolean;
     },
   ) {
     const now = opts?.now ?? new Date();
     const retryReason = opts?.retryReason ?? BOUNDED_TRANSIENT_HEARTBEAT_RETRY_REASON;
     const wakeReason = opts?.wakeReason ?? BOUNDED_TRANSIENT_HEARTBEAT_RETRY_WAKE_REASON;
     const maxAttempts = Math.max(0, Math.floor(opts?.maxAttempts ?? BOUNDED_TRANSIENT_HEARTBEAT_RETRY_MAX_ATTEMPTS));
-    const nextAttempt = (run.scheduledRetryAttempt ?? 0) + 1;
+    // Promoted scheduled retries keep their row, including retry metadata.
+    // Only inherit an attempt counter when it belongs to this retry reason;
+    // otherwise one recovery chain can dilute or exhaust another chain's budget.
+    const priorAttempt = run.scheduledRetryReason === retryReason
+      ? (run.scheduledRetryAttempt ?? 0)
+      : 0;
+    const nextAttempt = priorAttempt + (opts?.preserveRetryAttempt ? 0 : 1);
+    const hasAttemptBudget = maxAttempts > 0 && nextAttempt <= maxAttempts;
     const baseSchedule = opts?.delayMs != null
-      ? nextAttempt <= maxAttempts
+      ? hasAttemptBudget
         ? {
             attempt: nextAttempt,
             baseDelayMs: Math.max(0, Math.floor(opts.delayMs)),
@@ -8657,7 +8675,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
             maxAttempts,
           }
         : null
-      : nextAttempt <= maxAttempts
+      : hasAttemptBudget
         ? computeBoundedTransientHeartbeatRetrySchedule(nextAttempt, now, opts?.random)
         : null;
     const transientRecovery =
@@ -8675,10 +8693,10 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
         eventType: "lifecycle",
         stream: "system",
         level: "warn",
-        message: `Bounded retry exhausted after ${run.scheduledRetryAttempt ?? 0} scheduled attempts; no further automatic retry will be queued`,
+        message: `Bounded retry exhausted after ${priorAttempt} scheduled attempts; no further automatic retry will be queued`,
         payload: {
           retryReason,
-          scheduledRetryAttempt: run.scheduledRetryAttempt ?? 0,
+          scheduledRetryAttempt: priorAttempt,
           maxAttempts,
         },
       });
@@ -8822,7 +8840,8 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
             and(
               eq(heartbeatRuns.companyId, run.companyId),
               eq(heartbeatRuns.scheduledRetryReason, retryReason),
-              inArray(heartbeatRuns.status, [...MAX_TURN_CONTINUATION_LIVE_RUN_STATUSES]),
+              inArray(heartbeatRuns.status, [...SCHEDULED_RETRY_LIVE_RUN_STATUSES]),
+              ne(heartbeatRuns.id, run.id),
               issueScopedRetryDedupe && issueId
                 ? and(
                     // Scope to the same agent so a stale retry left over from a
@@ -9123,6 +9142,24 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
     runId: string;
     message: string;
   }) {
+    const issueOwner = await db
+      .select({ assigneeAgentId: issues.assigneeAgentId })
+      .from(issues)
+      .where(and(eq(issues.companyId, input.companyId), eq(issues.id, input.issueId)))
+      .then((rows) => rows[0] ?? null);
+    if (!issueOwner || issueOwner.assigneeAgentId !== input.agentId) {
+      logger.info(
+        {
+          issueId: input.issueId,
+          runId: input.runId,
+          expectedAssigneeAgentId: input.agentId,
+          currentAssigneeAgentId: issueOwner?.assigneeAgentId ?? null,
+        },
+        "skipping master runtime exhaustion park because issue ownership changed",
+      );
+      return;
+    }
+
     const recentLimitedNotice = await db
       .select({ id: issueComments.id })
       .from(issueComments)
@@ -11334,13 +11371,20 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
       // the bounded retry budget is exhausted.
       let retryOutcome: Awaited<ReturnType<typeof scheduleBoundedRetryForRun>> | null = null;
       if (failedRun) {
+        const retryPlan = computeMasterRuntimeAllLimitedRetryPlan(
+          experimentalSettings.masterRuntimeFailover,
+        );
         retryOutcome = await scheduleBoundedRetryForRun(failedRun, agent, {
           retryReason: MASTER_RUNTIME_ALL_LIMITED_RETRY_REASON,
           wakeReason: MASTER_RUNTIME_ALL_LIMITED_WAKE_REASON,
           maxAttempts: MASTER_RUNTIME_ALL_LIMITED_RETRY_MAX_ATTEMPTS,
-          delayMs: computeMasterRuntimeAllLimitedRetryDelayMs(
-            experimentalSettings.masterRuntimeFailover,
-          ),
+          delayMs: retryPlan.delayMs,
+          // A capped sleep is only a periodic re-check, not another failed
+          // recovery attempt. Likewise, a promoted cooldown retry that wakes
+          // while the recorded expiry is still pending keeps its budget slot.
+          preserveRetryAttempt:
+            retryPlan.waitCapped ||
+            failedRun.scheduledRetryReason === MASTER_RUNTIME_ALL_LIMITED_RETRY_REASON,
         });
       }
       // Park before releasing: a `blocked` issue is not eligible for the
@@ -13412,11 +13456,15 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
               // TWX-1309: both masters cooling down — queue a durable retry at
               // cooldown expiry instead of parking `blocked`; escalate only
               // when the bounded budget is exhausted.
+              const retryPlan = computeMasterRuntimeAllLimitedRetryPlan(limitRecord.settings);
               const cooldownRetry = await scheduleBoundedRetryForRun(livenessRun, executionAgent, {
                 retryReason: MASTER_RUNTIME_ALL_LIMITED_RETRY_REASON,
                 wakeReason: MASTER_RUNTIME_ALL_LIMITED_WAKE_REASON,
                 maxAttempts: MASTER_RUNTIME_ALL_LIMITED_RETRY_MAX_ATTEMPTS,
-                delayMs: computeMasterRuntimeAllLimitedRetryDelayMs(limitRecord.settings),
+                delayMs: retryPlan.delayMs,
+                // Long provider cooldowns are re-checked in bounded sleep
+                // segments without spending the actual failure budget.
+                preserveRetryAttempt: retryPlan.waitCapped,
               });
               if (cooldownRetry.outcome === "retry_exhausted" && issueId) {
                 await parkIssueBlockedForMasterRuntimeExhaustion({
@@ -16239,6 +16287,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
         wakeReason?: string;
         maxAttempts?: number;
         delayMs?: number;
+        preserveRetryAttempt?: boolean;
       },
     ) => {
       const run = await getRun(runId, { unsafeFullResultJson: true });

@@ -3,6 +3,7 @@ import { DEFAULT_MASTER_RUNTIME_FAILOVER, type MasterRuntimeFailoverSettings } f
 import {
   coerceMasterRuntimeFallbackConfig,
   computeMasterRuntimeAllLimitedRetryDelayMs,
+  computeMasterRuntimeAllLimitedRetryPlan,
   isHardMasterRuntimeLimitResult,
   normalizeMasterRuntimeFailoverSettings,
   resolveMasterRuntimeAdapter,
@@ -208,7 +209,7 @@ describe("master runtime failover", () => {
     });
 
     it("caps a single wait for far-out expiries so long caps re-check periodically", () => {
-      const delay = computeMasterRuntimeAllLimitedRetryDelayMs(
+      const plan = computeMasterRuntimeAllLimitedRetryPlan(
         settings({
           claudeLimitedUntil: "2026-06-12T22:00:00.000Z",
           codexLimitedUntil: "2026-06-12T22:00:00.000Z",
@@ -216,7 +217,10 @@ describe("master runtime failover", () => {
         now,
         () => 0,
       );
-      expect(delay).toBe(6 * 60 * 60 * 1000 + GRACE_MS);
+      expect(plan).toEqual({
+        delayMs: 6 * 60 * 60 * 1000 + GRACE_MS,
+        waitCapped: true,
+      });
     });
 
     it("falls back to a short delay when no future expiry is recorded", () => {
