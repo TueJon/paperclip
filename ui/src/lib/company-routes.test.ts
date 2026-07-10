@@ -1,4 +1,5 @@
 import { readFileSync } from "node:fs";
+import { PLUGIN_RESERVED_COMPANY_ROUTE_SEGMENTS } from "@paperclipai/shared/constants";
 import ts from "typescript";
 import { describe, expect, it } from "vitest";
 import {
@@ -123,6 +124,10 @@ describe("company routes", () => {
     for (const root of literalRoots.filter((root) => GLOBAL_ROUTE_ROOTS.has(root))) {
       expect(isGlobalPath(`/${root}`), root).toBe(true);
     }
+  });
+
+  it("keeps plugin-reserved company route segments aligned with literal company routes", () => {
+    expect([...PLUGIN_RESERVED_COMPANY_ROUTE_SEGMENTS].sort()).toEqual(literalBoardRouteRoots());
   });
 
   it("keeps global instance and test paths out of company-relative rewriting", () => {
