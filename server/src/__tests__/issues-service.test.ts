@@ -348,8 +348,8 @@ describeEmbeddedPostgres("issueService.addComment run id resolution (TWX-1304)",
     });
   }
 
-  async function addAgentComment(runId: string | null) {
-    return svc.addComment(issueId, "Progress update", { agentId, runId });
+  async function addAgentComment(runId: string | null, dbOrTx?: Parameters<typeof svc.addComment>[4]) {
+    return svc.addComment(issueId, "Progress update", { agentId, runId }, undefined, dbOrTx);
   }
 
   it("nulls a non-uuid synthetic run id instead of throwing", async () => {
@@ -424,6 +424,56 @@ describeEmbeddedPostgres("issueService.addComment run id resolution (TWX-1304)",
     });
 
     const rows = await db.select().from(issueComments).where(eq(issueComments.issueId, issueId));
+    expect(rows[0]?.createdByRunId).toBeNull();
+  });
+
+  it("nulls a run id owned by another company", async () => {
+    await seedIssue();
+    const otherCompanyId = randomUUID();
+    const otherAgentId = randomUUID();
+    const runId = randomUUID();
+    await db.insert(companies).values({
+      id: otherCompanyId,
+      name: "Other company",
+      issuePrefix: `O${otherCompanyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+      requireBoardApprovalForNewAgents: false,
+    });
+    await db.insert(agents).values({
+      id: otherAgentId,
+      companyId: otherCompanyId,
+      name: "Other company agent",
+      role: "engineer",
+      status: "running",
+      adapterType: "codex_local",
+      adapterConfig: {},
+      runtimeConfig: {},
+      permissions: {},
+    });
+    await db.insert(heartbeatRuns).values({
+      id: runId,
+      companyId: otherCompanyId,
+      agentId: otherAgentId,
+      invocationSource: "assignment",
+      status: "running",
+    });
+
+    await expect(addAgentComment(runId)).resolves.toMatchObject({
+      createdByRunId: null,
+    });
+
+    const rows = await db.select().from(issueComments).where(eq(issueComments.issueId, issueId));
+    expect(rows[0]?.createdByRunId).toBeNull();
+  });
+
+  it("resolves the run id through the caller transaction", async () => {
+    await seedIssue();
+
+    await expect(
+      db.transaction((tx) => addAgentComment(randomUUID(), tx)),
+    ).resolves.toMatchObject({ createdByRunId: null });
+
+    const rows = await db.select().from(issueComments).where(eq(issueComments.issueId, issueId));
+    expect(rows).toHaveLength(1);
     expect(rows[0]?.createdByRunId).toBeNull();
   });
 });

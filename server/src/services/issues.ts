@@ -81,6 +81,7 @@ import {
 import { mergeExecutionWorkspaceConfig } from "./execution-workspaces.js";
 import { buildInitialIssueMonitorFields, normalizeIssueExecutionPolicy } from "./issue-execution-policy.js";
 import { instanceSettingsService } from "./instance-settings.js";
+import { resolveOwnedRunId } from "./persisted-run-id.js";
 import { redactCurrentUserText } from "../log-redaction.js";
 import { redactSensitiveText } from "../redaction.js";
 import { resolveIssueGoalId, resolveNextIssueGoalId } from "./issue-goal-fallback.js";
@@ -4610,30 +4611,6 @@ export function issueService(db: Db) {
     return TERMINAL_HEARTBEAT_RUN_STATUSES.has(run.status);
   }
 
-  async function resolveIssueCommentCreatedByRunId(
-    runId: string | null | undefined,
-    input: { companyId: string; actorAgentId?: string | null },
-    dbOrTx: DbReader = db,
-  ) {
-    // issue_comments.created_by_run_id is a uuid FK to heartbeat_runs.id. Agent
-    // bridge tokens can carry synthetic, pruned, or otherwise stale run ids; keep
-    // the comment write available and only persist a run id that is still real for
-    // this company/actor.
-    if (!runId || !isUuidLike(runId)) return null;
-    const run = await dbOrTx
-      .select({
-        id: heartbeatRuns.id,
-        companyId: heartbeatRuns.companyId,
-        agentId: heartbeatRuns.agentId,
-      })
-      .from(heartbeatRuns)
-      .where(eq(heartbeatRuns.id, runId))
-      .then((rows) => rows[0] ?? null);
-    if (!run || run.companyId !== input.companyId) return null;
-    if (input.actorAgentId && run.agentId !== input.actorAgentId) return null;
-    return run.id;
-  }
-
   async function adoptStaleCheckoutRun(input: {
     issueId: string;
     actorAgentId: string;
@@ -7576,11 +7553,11 @@ export function issueService(db: Db) {
       const presentation = issueCommentPresentationSchema.nullable().parse(options?.presentation ?? null);
       const metadata = issueCommentMetadataSchema.nullable().parse(options?.metadata ?? null);
       const createdAt = options?.createdAt ? new Date(options.createdAt) : null;
-      const createdByRunId = await resolveIssueCommentCreatedByRunId(
-        actor.runId,
-        { companyId: issue.companyId, actorAgentId: actor.agentId ?? null },
-        dbOrTx,
-      );
+      const createdByRunId = await resolveOwnedRunId(dbOrTx, {
+        runId: actor.runId,
+        companyId: issue.companyId,
+        agentId: actor.agentId ?? null,
+      });
       const [comment] = await dbOrTx
         .insert(issueComments)
         .values({

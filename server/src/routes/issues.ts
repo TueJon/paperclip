@@ -148,6 +148,7 @@ import { assertEnvironmentSelectionForCompany } from "./environment-selection.js
 import { executionWorkspaceService as executionWorkspaceServiceDirect } from "../services/execution-workspaces.js";
 import { feedbackService } from "../services/feedback.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
+import { resolveOwnedRunId } from "../services/persisted-run-id.js";
 import {
   ISSUE_BLOCKER_DIAGNOSTICS_MAX_BLOCKERS,
   ISSUE_WAKE_DIAGNOSTICS_LOOKBACK_DAYS,
@@ -7455,6 +7456,12 @@ export function issueRoutes(
           );
           if (!updated) return null;
 
+          const createdByRunId = await resolveOwnedRunId(tx, {
+            runId: actor.runId,
+            companyId: updated.companyId,
+            agentId: actor.agentId ?? null,
+          });
+
           await tx.insert(issueExecutionDecisions).values({
             id: decisionId,
             companyId: updated.companyId,
@@ -7465,7 +7472,7 @@ export function issueRoutes(
             actorUserId: actor.actorType === "user" ? actor.actorId : null,
             outcome: decision.outcome,
             body: decision.body,
-            createdByRunId: actor.runId ?? null,
+            createdByRunId,
           });
 
           return updated;
@@ -9322,6 +9329,11 @@ export function issueRoutes(
           if (!updated) throw new AutoApprovalIssueMissingError();
 
           if (transition.decision && decisionId) {
+            const createdByRunId = await resolveOwnedRunId(tx, {
+              runId: actor.runId,
+              companyId: updated.companyId,
+              agentId: actor.agentId ?? null,
+            });
             await tx.insert(issueExecutionDecisions).values({
               id: decisionId,
               companyId: updated.companyId,
@@ -9332,7 +9344,7 @@ export function issueRoutes(
               actorUserId: actor.actorType === "user" ? actor.actorId : null,
               outcome: transition.decision.outcome,
               body: transition.decision.body,
-              createdByRunId: actor.runId ?? null,
+              createdByRunId,
             });
           }
 

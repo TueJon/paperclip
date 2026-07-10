@@ -1,8 +1,7 @@
 import { randomUUID } from "node:crypto";
-import { eq } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { activityLog, heartbeatRuns } from "@paperclipai/db";
-import { PLUGIN_EVENT_TYPES, isUuidLike, type PluginEventType } from "@paperclipai/shared";
+import { activityLog } from "@paperclipai/db";
+import { PLUGIN_EVENT_TYPES, type PluginEventType } from "@paperclipai/shared";
 import type { PluginEvent } from "@paperclipai/plugin-sdk";
 import { publishLiveEvent } from "./live-events.js";
 import { redactCurrentUserValue } from "../log-redaction.js";
@@ -10,6 +9,7 @@ import { sanitizeRecord } from "../redaction.js";
 import { logger } from "../middleware/logger.js";
 import type { PluginEventBus } from "./plugin-event-bus.js";
 import { instanceSettingsService } from "./instance-settings.js";
+import { resolveOwnedRunId } from "./persisted-run-id.js";
 
 const PLUGIN_EVENT_SET: ReadonlySet<string> = new Set(PLUGIN_EVENT_TYPES);
 const ACTIVITY_ACTION_TO_PLUGIN_EVENT: Readonly<Record<string, PluginEventType>> = {
@@ -69,25 +69,6 @@ export interface LogActivityInput {
   details?: Record<string, unknown> | null;
 }
 
-/**
- * activity_log.run_id is a uuid column with an FK to heartbeat_runs.id. Synthetic /
- * non-persisted heartbeat run identifiers (e.g. "ceo-heartbeat", or a run id whose row
- * was never written) reach this path via req.actor.runId and would otherwise 500 the
- * caller — either "invalid input syntax for type uuid" (non-uuid) or a foreign key
- * constraint violation (uuid with no matching row). Resolve to null unless the id is a
- * real persisted run so activity logging never breaks the originating write.
- */
-async function resolvePersistedRunId(db: Db, runId: string | null | undefined): Promise<string | null> {
-  if (!runId || !isUuidLike(runId)) return null;
-  const row = await db
-    .select({ id: heartbeatRuns.id })
-    .from(heartbeatRuns)
-    .where(eq(heartbeatRuns.id, runId))
-    .limit(1)
-    .then((rows) => rows[0] ?? null);
-  return row ? runId : null;
-}
-
 export async function logActivity(db: Db, input: LogActivityInput) {
   const currentUserRedactionOptions = {
     enabled: (await instanceSettingsService(db).getGeneral()).censorUsernameInLogs,
@@ -96,7 +77,11 @@ export async function logActivity(db: Db, input: LogActivityInput) {
   const redactedDetails = sanitizedDetails
     ? redactCurrentUserValue(sanitizedDetails, currentUserRedactionOptions)
     : null;
-  const persistedRunId = await resolvePersistedRunId(db, input.runId);
+  const persistedRunId = await resolveOwnedRunId(db, {
+    runId: input.runId,
+    companyId: input.companyId,
+    agentId: input.agentId ?? null,
+  });
   await db.insert(activityLog).values({
     companyId: input.companyId,
     actorType: input.actorType,
