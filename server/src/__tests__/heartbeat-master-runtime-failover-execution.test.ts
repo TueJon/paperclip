@@ -153,6 +153,14 @@ describeEmbeddedPostgres("heartbeat master runtime failover execution", () => {
       const latest = await heartbeat.getRun(run!.id);
       expect(latest?.status).toBe("succeeded");
     }, { timeout: 5_000 });
+    await vi.waitFor(async () => {
+      const terminalEvents = await db
+        .select({ message: heartbeatRunEvents.message })
+        .from(heartbeatRunEvents)
+        .where(eq(heartbeatRunEvents.runId, run!.id));
+      expect(terminalEvents).toContainEqual({ message: "run succeeded" });
+      expect(terminalEvents).toContainEqual({ message: "run scratch cleaned" });
+    }, { timeout: 5_000 });
 
     expect(requestedAdapterTypes).toContain("codex_local");
     expect(adapterExecute).toHaveBeenCalledTimes(1);
@@ -163,11 +171,15 @@ describeEmbeddedPostgres("heartbeat master runtime failover execution", () => {
         adapterConfig: {
           promptTemplate: "Follow the heartbeat.",
           timeoutSec: 90,
+          model: "gpt-5.6-terra",
+          modelReasoningEffort: "medium",
         },
       },
       config: {
         promptTemplate: "Follow the heartbeat.",
         timeoutSec: 90,
+        model: "gpt-5.6-terra",
+        modelReasoningEffort: "medium",
       },
       context: {
         paperclipMasterRuntime: {
@@ -179,7 +191,6 @@ describeEmbeddedPostgres("heartbeat master runtime failover execution", () => {
         },
       },
     });
-    expect(adapterExecute.mock.calls[0]?.[0].agent.adapterConfig).not.toHaveProperty("model");
 
     const sourceAgent = await db
       .select({ adapterType: agents.adapterType })
