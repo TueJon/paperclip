@@ -15,14 +15,21 @@ const GENERATED_WITH_RE = /^\s*(?:🤖\s*)?(generated|assisted)\s+(?:with|by)\s+
 
 const AI_IDENTITIES = [
   { label: 'Paperclip', pattern: /\bpaperclip\b|@paperclip\.(?:ing|local)\b/i },
-  { label: 'Claude/Anthropic', pattern: /\banthropic\b|@anthropic\.com\b|\bclaude\s+(?:code|ai|bot|agent)\b/i },
+  {
+    label: 'Claude/Anthropic',
+    pattern: /\banthropic\b|@(?:anthropic\.com|claude\.ai)\b|\bclaude\s+(?:code|ai|bot|agent)\b/i,
+  },
   { label: 'Codex/OpenAI', pattern: /\bcodex\b|\bopenai\b|@openai\.com\b|\bchatgpt\b/i },
   { label: 'GitHub Copilot', pattern: /\bgithub\s+copilot\b|\bcopilot\s+(?:bot|agent)\b/i },
-  { label: 'Gemini', pattern: /\bgoogle\s+gemini\b|\bgemini\s+(?:ai|bot|agent)\b/i },
-  { label: 'Cursor', pattern: /\bcursor\s+(?:ai|bot|agent)\b/i },
+  {
+    label: 'Gemini',
+    pattern: /\bgoogle\s+gemini\b|\bgemini\s+(?:ai|bot|agent)\b|\bgemini\b[^<]*<[^>]*@google\.com>/i,
+  },
+  { label: 'Cursor', pattern: /\bcursor\s+(?:ai|bot|agent)\b|@cursor\.com\b/i },
   { label: 'Devin', pattern: /\bdevin\s+(?:ai|bot|agent)\b/i },
   { label: 'Jules', pattern: /\bjules\s+(?:ai|bot|agent)\b/i },
   { label: 'Grok', pattern: /\bgrok\s+(?:ai|bot|agent)\b/i },
+  { label: 'Generic AI agent', pattern: /\b(?:ai|llm)(?:\s+coding)?\s+(?:assistant|bot|agent)\b/i },
 ];
 
 function identifyAi(value) {

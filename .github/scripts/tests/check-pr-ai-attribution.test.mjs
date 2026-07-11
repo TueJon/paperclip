@@ -32,6 +32,18 @@ test('blocks Claude and Codex provider trailers case-insensitively', () => {
   assert.match(result.failures[0], /Codex\/OpenAI/);
 });
 
+test('blocks Claude with its AI domain while allowing a human named Claude', () => {
+  const aiResult = checkAiAttribution([
+    commit('abababababab', 'fix: example\n\nCo-Authored-By: Claude <noreply@claude.ai>'),
+  ]);
+  const humanResult = checkAiAttribution([
+    commit('cdcdcdcdcdcd', 'fix: example\n\nCo-Authored-By: Claude Dupont <claude@example.com>'),
+  ]);
+
+  assert.equal(aiResult.passed, false);
+  assert.equal(humanResult.passed, true);
+});
+
 test('blocks Generated-By, Assisted-By, and generated-with AI footers', () => {
   const messages = [
     'fix: one\n\nGenerated-By: ChatGPT',
