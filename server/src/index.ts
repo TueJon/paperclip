@@ -4,6 +4,7 @@
 // instrumentationReady before opening DB connections or constructing the
 // HTTP server, so trace coverage does not depend on incidental timing.
 import { instrumentationReady, shutdownInstrumentation } from "./instrumentation.js";
+import { claimShutdownSignals } from "./shutdown-signals.js";
 import { existsSync, readFileSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
 import { resolve } from "node:path";
@@ -1187,6 +1188,19 @@ export async function startServer(): Promise<StartedServer> {
 
       process.exit(0);
     };
+
+    // embedded-postgres (via async-exit-hook) installs SIGTERM/SIGINT
+    // listeners at module load that stop the clusters and then call
+    // process.exit(128+signal), pre-empting the graceful drain above. The
+    // shutdown handler stops embedded Postgres itself, so claim exclusive
+    // ownership of the shutdown signals before registering it.
+    const removedSignalListeners = claimShutdownSignals();
+    if (removedSignalListeners > 0) {
+      logger.info(
+        { removedSignalListeners },
+        "removed foreign shutdown signal listeners before registering graceful shutdown",
+      );
+    }
 
     process.once("SIGINT", () => {
       void shutdown("SIGINT");
