@@ -41,12 +41,18 @@ jobs:
         run: |
           if [ -z "$COMMITPERCLIP_KEY" ]; then
             echo "available=false" >> "$GITHUB_OUTPUT"
-            echo "COMMITPERCLIP_KEY is not configured; skipping commitperclip quality/security gates."
+            echo "COMMITPERCLIP_KEY is not configured."
           else
             echo "available=true" >> "$GITHUB_OUTPUT"
           fi
         env:
           COMMITPERCLIP_KEY: ${{ secrets.COMMITPERCLIP_KEY }}
+
+      - name: Fail closed when protected fork key is unavailable
+        if: steps.commitperclip-key.outputs.available != 'true' && github.repository == 'tue-Jonas/paperclip'
+        run: |
+          echo "COMMITPERCLIP_KEY is required on the protected tue-Jonas/paperclip fork."
+          exit 1
 
       - name: Generate commitperclip token
         if: steps.commitperclip-key.outputs.available == 'true'

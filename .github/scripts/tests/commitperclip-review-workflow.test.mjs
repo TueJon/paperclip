@@ -28,7 +28,7 @@ test('dependency review uses pull_request_target event refs', async () => {
   assert.match(dependencyReviewStep, /\bid:\s*dependency-review\b/);
 });
 
-test('commitperclip gates are skipped when the app key is unavailable', async () => {
+test('commitperclip gates require a configured app key on the protected fork', async () => {
   const workflow = await readFile(workflowPath, 'utf8');
   const tokenCheckStep = workflow.match(
     /- name: Check commitperclip token availability[\s\S]*?(?=\n\s*- name:|\n\s*jobs:|\n?$)/
@@ -37,6 +37,14 @@ test('commitperclip gates are skipped when the app key is unavailable', async ()
   assert.ok(tokenCheckStep, 'workflow should check for COMMITPERCLIP_KEY before generating a token');
   assert.match(tokenCheckStep, /available=false/);
   assert.match(tokenCheckStep, /COMMITPERCLIP_KEY:\s*\$\{\{\s*secrets\.COMMITPERCLIP_KEY\s*\}\}/);
+
+  const missingKeyStep = workflow.match(
+    /- name: Fail closed when protected fork key is unavailable[\s\S]*?(?=\n\s*- name:|\n\s*jobs:|\n?$)/
+  )?.[0];
+  assert.ok(missingKeyStep, 'protected fork should fail rather than satisfy review by skipping');
+  assert.match(missingKeyStep, /steps\.commitperclip-key\.outputs\.available != 'true'/);
+  assert.match(missingKeyStep, /github\.repository == 'tue-Jonas\/paperclip'/);
+  assert.match(missingKeyStep, /exit 1/);
 
   for (const stepName of [
     'Generate commitperclip token',

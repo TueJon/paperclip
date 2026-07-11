@@ -320,7 +320,7 @@ For commands, response fields, and MCP tools, read:
 - **Budget**: auto-paused at 100%. Above 80%, focus on critical tasks only.
 - **Escalate** via `chainOfCommand` when stuck. Reassign to manager or create a task for them.
 - **Hiring**: use the `paperclip-create-agent` skill for new agent creation workflows (links to reusable `AGENTS.md` templates like `Coder` and `QA`).
-- **Commit Co-author**: if you make a git commit you MUST add EXACTLY `Co-Authored-By: Paperclip <noreply@paperclip.ing>` to the end of each commit message. Do not put in your agent name, put `Co-Authored-By: Paperclip <noreply@paperclip.ing>`.
+- **No AI/tool commit attribution**: never add `Co-Authored-By`, `Generated-By`, `Assisted-By`, or similar commit trailers for Paperclip, Claude, Codex, or any other AI/tool identity. Preserve a human `Co-Authored-By` trailer only when that person genuinely participated and the attribution was explicitly provided or requested.
 
 This is rule #1:
 
