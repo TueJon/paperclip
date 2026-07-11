@@ -10,12 +10,14 @@
 import { fileURLToPath } from 'node:url';
 import { ghFetch } from './get-bot-token.mjs';
 import { fetchAllPullRequestFiles } from './fetch-pr-files.mjs';
+import { fetchPullRequestCommits } from './fetch-pr-commits.mjs';
 import { checkTemplate } from './check-pr-template.mjs';
 import { checkLinkedIssue } from './check-pr-linked-issue.mjs';
 import { checkDedupSearch } from './check-pr-dedup-search.mjs';
 import { checkTestCoverage } from './check-pr-test-coverage.mjs';
 import { checkLockfile } from './check-pr-lockfile.mjs';
 import { checkDependencies } from './check-pr-dependencies.mjs';
+import { checkAiAttribution } from './check-pr-ai-attribution.mjs';
 
 const COMMENT_SIGNATURE = '— commitperclip';
 
@@ -54,10 +56,12 @@ export async function findExistingComment(fetchFromGitHub, token, repo, prNumber
       token
     );
 
-    const existing = comments.find(
-      c => (c.user.login === 'commitperclip[bot]' || c.user.login === 'commitperclip') &&
-           c.body.includes(COMMENT_SIGNATURE)
-    );
+    const existing = comments.find(c => {
+      const login = c.user.login;
+      const isUpstreamBot = login === 'commitperclip[bot]' || login === 'commitperclip';
+      const isForkBot = c.user.type === 'Bot' && /^commitperclip-[a-z0-9-]+\[bot\]$/i.test(login);
+      return (isUpstreamBot || isForkBot) && c.body.includes(COMMENT_SIGNATURE);
+    });
     if (existing) return existing;
 
     if (comments.length < 100) return null;
@@ -80,6 +84,50 @@ async function upsertComment(token, repo, prNumber, body, existing) {
   }
 }
 
+export async function evaluateQualityGates({
+  pr,
+  files,
+  commits,
+  author,
+  branch,
+  token,
+  repo,
+  prNumber,
+  dependencyCheck = checkDependencies,
+}) {
+  const prBody = pr.body ?? '';
+  const prTitle = pr.title ?? '';
+  const [
+    templateResult,
+    issueResult,
+    dedupResult,
+    testResult,
+    lockfileResult,
+    aiAttributionResult,
+    depsResult,
+  ] = await Promise.all([
+    Promise.resolve(checkTemplate(prBody)),
+    Promise.resolve(checkLinkedIssue(prBody, prTitle)),
+    Promise.resolve(checkDedupSearch(prBody, prTitle)),
+    Promise.resolve(checkTestCoverage(files, prTitle)),
+    Promise.resolve(checkLockfile(files, author, branch)),
+    Promise.resolve(checkAiAttribution(commits, pr.commits)),
+    dependencyCheck(files, token, repo, prNumber, pr.base?.ref),
+  ]);
+
+  const failures = [
+    ...templateResult.failures,
+    ...issueResult.failures,
+    ...dedupResult.failures,
+    ...testResult.failures,
+    ...lockfileResult.failures,
+    ...aiAttributionResult.failures,
+  ];
+  const informational = depsResult.informational ?? [];
+
+  return { passed: failures.length === 0, failures, informational };
+}
+
 async function main() {
   const { GH_TOKEN, GH_REPO, PR_NUMBER, PR_AUTHOR, PR_BRANCH } = process.env;
 
@@ -100,36 +148,28 @@ async function main() {
   }
 
   // Fetch PR data once — gates use this, no redundant API calls
-  const [pr, files] = await Promise.all([
+  const [pr, files, commits] = await Promise.all([
     ghFetch(`/repos/${GH_REPO}/pulls/${prNumber}`, GH_TOKEN),
     fetchAllPullRequestFiles(ghFetch, GH_REPO, prNumber, GH_TOKEN),
+    fetchPullRequestCommits(ghFetch, GH_REPO, prNumber, GH_TOKEN),
   ]);
 
-  const prBody = pr.body ?? '';
   const author = PR_AUTHOR ?? pr.user.login;
   const branch = PR_BRANCH ?? pr.head.ref;
-
-  // Run all quality gates (pure functions run sync, deps check is async)
-  const prTitle = pr.title ?? '';
-  const [templateResult, issueResult, dedupResult, testResult, lockfileResult, depsResult] =
-    await Promise.all([
-      Promise.resolve(checkTemplate(prBody)),
-      Promise.resolve(checkLinkedIssue(prBody, prTitle)),
-      Promise.resolve(checkDedupSearch(prBody, prTitle)),
-      Promise.resolve(checkTestCoverage(files, prTitle)),
-      Promise.resolve(checkLockfile(files, author, branch)),
-      checkDependencies(files, GH_TOKEN, GH_REPO, prNumber, pr.base?.ref),
-    ]);
-
-  const allFailures = [
-    ...templateResult.failures,
-    ...issueResult.failures,
-    ...dedupResult.failures,
-    ...testResult.failures,
-    ...lockfileResult.failures,
-  ];
-  const informational = depsResult.informational ?? [];
-  const allPassed = allFailures.length === 0;
+  const {
+    passed: allPassed,
+    failures: allFailures,
+    informational,
+  } = await evaluateQualityGates({
+    pr,
+    files,
+    commits,
+    author,
+    branch,
+    token: GH_TOKEN,
+    repo: GH_REPO,
+    prNumber,
+  });
 
   const commentBody = buildComment(author, allFailures, informational);
 
