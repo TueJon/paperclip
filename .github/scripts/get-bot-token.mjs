@@ -3,6 +3,8 @@
  * get-bot-token.mjs
  * Generates a short-lived GitHub installation token for the commitperclip app.
  * Reads COMMITPERCLIP_KEY env var (PEM content of private key).
+ * Optional COMMITPERCLIP_APP_ID env var overrides the GitHub App id
+ * (empty/whitespace values fall back to the default upstream app id).
  * Prints the token to stdout.
  *
  * Also exports: generateJWT(privateKey), ghFetch(path, token, options)
@@ -11,13 +13,13 @@
 import { createSign } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
-const APP_ID = '3718661';
+const DEFAULT_APP_ID = '3718661';
 const OWNER_PATTERN = /^[a-zA-Z0-9_.-]+$/;
 const REPO_PATTERN = /^[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+$/;
 
-export function generateJWT(privateKey) {
+export function generateJWT(privateKey, appId = (process.env.COMMITPERCLIP_APP_ID || '').trim() || DEFAULT_APP_ID) {
   const now = Math.floor(Date.now() / 1000);
-  const payload = { iat: now - 10, exp: now + 60, iss: APP_ID };
+  const payload = { iat: now - 10, exp: now + 60, iss: appId };
   const header = Buffer.from(JSON.stringify({ alg: 'RS256', typ: 'JWT' })).toString('base64url');
   const body = Buffer.from(JSON.stringify(payload)).toString('base64url');
   const data = `${header}.${body}`;

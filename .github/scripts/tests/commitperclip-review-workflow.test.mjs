@@ -22,8 +22,8 @@ test('dependency review uses pull_request_target event refs', async () => {
   )?.[0];
 
   assert.ok(dependencyReviewStep, 'Dependency Review step should exist');
-  assert.doesNotMatch(dependencyReviewStep, /\bbase-ref:/);
-  assert.doesNotMatch(dependencyReviewStep, /\bhead-ref:/);
+  assert.match(dependencyReviewStep, /base-ref:\s*\$\{\{\s*github\.event\.pull_request\.base\.sha\s*\}\}/);
+  assert.match(dependencyReviewStep, /head-ref:\s*\$\{\{\s*github\.event\.pull_request\.head\.sha\s*\}\}/);
   assert.match(dependencyReviewStep, /\bcontinue-on-error:\s*true\b/);
   assert.match(dependencyReviewStep, /\bid:\s*dependency-review\b/);
 });
@@ -48,12 +48,17 @@ test('commitperclip gates are skipped when the app key is unavailable', async ()
     assert.match(step, /if:\s*steps\.commitperclip-key\.outputs\.available == 'true'/);
   }
 
+  const tokenStep = workflow.match(
+    /- name: Generate commitperclip token[\s\S]*?(?=\n\s*- name:|\n\s*jobs:|\n?$)/
+  )?.[0];
+  assert.match(tokenStep, /COMMITPERCLIP_APP_ID:\s*\$\{\{\s*vars\.COMMITPERCLIP_APP_ID\s*\}\}/);
+
   const failStep = workflow.match(
     /- name: Fail if quality gates failed[\s\S]*?(?=\n\s*- name:|\n\s*jobs:|\n?$)/
   )?.[0];
   assert.ok(failStep, 'quality failure step should exist');
-  assert.match(
-    failStep,
-    /if:\s*steps\.commitperclip-key\.outputs\.available == 'true' && steps\.quality\.outcome == 'failure'/
-  );
+  const failIf = failStep.match(/if:\s*([\s\S]*?)\n\s*run:/)?.[1];
+  assert.ok(failIf, 'quality failure step should have an if: guard');
+  assert.match(failIf, /steps\.commitperclip-key\.outputs\.available == 'true'/);
+  assert.match(failIf, /steps\.quality\.outcome == 'failure'/);
 });

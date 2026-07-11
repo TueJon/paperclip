@@ -1,6 +1,42 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { resolveInstallationId } from '../get-bot-token.mjs';
+import crypto from 'node:crypto';
+import { generateJWT, resolveInstallationId } from '../get-bot-token.mjs';
+
+test('generateJWT: uses the configured fork-local app id', () => {
+  const { privateKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const jwt = generateJWT(privateKey.export({ type: 'pkcs8', format: 'pem' }), '7654321');
+  const payload = JSON.parse(Buffer.from(jwt.split('.')[1], 'base64url').toString());
+
+  assert.equal(payload.iss, '7654321');
+});
+
+test('generateJWT: falls back to the default app id when the env var is unset', () => {
+  const { privateKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const previous = process.env.COMMITPERCLIP_APP_ID;
+  delete process.env.COMMITPERCLIP_APP_ID;
+  try {
+    const jwt = generateJWT(privateKey.export({ type: 'pkcs8', format: 'pem' }));
+    const payload = JSON.parse(Buffer.from(jwt.split('.')[1], 'base64url').toString());
+    assert.equal(payload.iss, '3718661');
+  } finally {
+    if (previous !== undefined) process.env.COMMITPERCLIP_APP_ID = previous;
+  }
+});
+
+test('generateJWT: falls back to the default app id when the env var is empty', () => {
+  const { privateKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const previous = process.env.COMMITPERCLIP_APP_ID;
+  process.env.COMMITPERCLIP_APP_ID = '';
+  try {
+    const jwt = generateJWT(privateKey.export({ type: 'pkcs8', format: 'pem' }));
+    const payload = JSON.parse(Buffer.from(jwt.split('.')[1], 'base64url').toString());
+    assert.equal(payload.iss, '3718661');
+  } finally {
+    if (previous === undefined) delete process.env.COMMITPERCLIP_APP_ID;
+    else process.env.COMMITPERCLIP_APP_ID = previous;
+  }
+});
 
 test('resolveInstallationId: uses the repo installation endpoint when repo context is available', async () => {
   const seenPaths = [];
