@@ -4,6 +4,10 @@ import { readFile } from 'node:fs/promises';
 
 const agentInstructionsPath = new URL('../../../AGENTS.md', import.meta.url);
 const paperclipSkillPath = new URL('../../../skills/paperclip/SKILL.md', import.meta.url);
+const docMaintenanceSkillPath = new URL(
+  '../../../.agents/skills/doc-maintenance/SKILL.md',
+  import.meta.url
+);
 
 async function readCommitPolicies() {
   return Promise.all([
@@ -26,5 +30,19 @@ test('canonical agent policies do not mandate the Paperclip co-author trailer', 
 
   for (const policy of policies) {
     assert.doesNotMatch(policy, /MUST add EXACTLY[^\n]+Co-Authored-By:\s*Paperclip/i);
+  }
+});
+
+test('commit-generating skills do not embed the Paperclip co-author trailer', async () => {
+  const skills = await Promise.all([
+    readFile(paperclipSkillPath, 'utf8'),
+    readFile(docMaintenanceSkillPath, 'utf8'),
+  ]);
+
+  for (const skill of skills) {
+    assert.doesNotMatch(
+      skill,
+      /Co-Authored-By:\s*Paperclip\s*<noreply@paperclip\.ing>/i
+    );
   }
 });
