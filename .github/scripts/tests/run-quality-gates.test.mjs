@@ -49,7 +49,7 @@ test('findExistingComment: recognizes a fork-local commitperclip bot', async () 
       user: { login: 'commitperclip-tue-jonas[bot]', type: 'Bot' },
       body: 'Gate failure.\n\n— commitperclip',
     },
-  ]), 'token', 'tue-Jonas/paperclip', 82);
+  ]), 'token', 'TueJon/paperclip', 82);
 
   assert.equal(comment.id, 4273223);
 });
@@ -61,7 +61,7 @@ test('findExistingComment: does not trust a human with a commitperclip-like logi
       user: { login: 'commitperclip-lookalike[bot]', type: 'User' },
       body: 'Spoofed.\n\n— commitperclip',
     },
-  ]), 'token', 'tue-Jonas/paperclip', 82);
+  ]), 'token', 'TueJon/paperclip', 82);
 
   assert.equal(comment, null);
 });
@@ -84,7 +84,7 @@ test('evaluateQualityGates: includes AI-attribution failures from PR commits', a
     author: 'tue-Jonas',
     branch: 'fix/TWX-10-ai-attribution-gate',
     token: 'token',
-    repo: 'tue-Jonas/paperclip',
+    repo: 'TueJon/paperclip',
     prNumber: 99,
     dependencyCheck: async () => ({ passed: true, informational: [] }),
   });

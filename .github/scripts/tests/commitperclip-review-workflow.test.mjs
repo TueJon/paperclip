@@ -43,7 +43,7 @@ test('commitperclip gates require a configured app key on the protected fork', a
   )?.[0];
   assert.ok(missingKeyStep, 'protected fork should fail rather than satisfy review by skipping');
   assert.match(missingKeyStep, /steps\.commitperclip-key\.outputs\.available != 'true'/);
-  assert.match(missingKeyStep, /github\.repository == 'tue-Jonas\/paperclip'/);
+  assert.match(missingKeyStep, /github\.repository == 'TueJon\/paperclip'/);
   assert.match(missingKeyStep, /exit 1/);
 
   for (const stepName of [
