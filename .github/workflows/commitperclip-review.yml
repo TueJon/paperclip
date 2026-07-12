@@ -49,9 +49,9 @@ jobs:
           COMMITPERCLIP_KEY: ${{ secrets.COMMITPERCLIP_KEY }}
 
       - name: Fail closed when protected fork key is unavailable
-        if: steps.commitperclip-key.outputs.available != 'true' && github.repository == 'tue-Jonas/paperclip'
+        if: steps.commitperclip-key.outputs.available != 'true' && github.repository == 'TueJon/paperclip'
         run: |
-          echo "COMMITPERCLIP_KEY is required on the protected tue-Jonas/paperclip fork."
+          echo "COMMITPERCLIP_KEY is required on the protected TueJon/paperclip fork."
           exit 1
 
       - name: Generate commitperclip token
