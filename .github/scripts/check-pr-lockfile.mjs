@@ -12,10 +12,17 @@ export function checkLockfile(files, prAuthor, prBranch) {
 
   const isRefreshBot =
     prAuthor === 'github-actions[bot]' && prBranch === 'chore/refresh-lockfile';
+  // manual-sync/* branches merge upstream/master wholesale and must carry
+  // upstream's lockfile refreshes — same exception as pr.yml's "Block manual
+  // lockfile edits" step. The build lane's frozen install still verifies
+  // lockfile consistency for these PRs.
+  const isManualSync =
+    typeof prBranch === 'string' && prBranch.startsWith('manual-sync/');
 
+  const allowed = isRefreshBot || isManualSync;
   return {
-    passed: isRefreshBot,
-    failures: isRefreshBot ? [] : [
+    passed: allowed,
+    failures: allowed ? [] : [
       'You have changes to `pnpm-lock.yaml` — `pr.yml` will hard-fail this PR with a confusing message about lockfile edits. ' +
       'To fix: run `pnpm install` locally, exclude the lockfile from your commit, push again. ' +
       'The lockfile is regenerated automatically by the refresh bot on a schedule.',

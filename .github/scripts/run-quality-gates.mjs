@@ -17,7 +17,7 @@ import { checkDedupSearch } from './check-pr-dedup-search.mjs';
 import { checkTestCoverage } from './check-pr-test-coverage.mjs';
 import { checkLockfile } from './check-pr-lockfile.mjs';
 import { checkDependencies } from './check-pr-dependencies.mjs';
-import { checkAiAttribution } from './check-pr-ai-attribution.mjs';
+import { checkAiAttribution, createUpstreamAncestorChecker } from './check-pr-ai-attribution.mjs';
 
 const COMMENT_SIGNATURE = '— commitperclip';
 
@@ -94,6 +94,8 @@ export async function evaluateQualityGates({
   repo,
   prNumber,
   dependencyCheck = checkDependencies,
+  // manual-sync/* exemption for inherited upstream trailers; injectable for tests.
+  upstreamAncestorCheck = createUpstreamAncestorChecker(ghFetch, token),
 }) {
   const prBody = pr.body ?? '';
   const prTitle = pr.title ?? '';
@@ -111,7 +113,10 @@ export async function evaluateQualityGates({
     Promise.resolve(checkDedupSearch(prBody, prTitle)),
     Promise.resolve(checkTestCoverage(files, prTitle)),
     Promise.resolve(checkLockfile(files, author, branch)),
-    Promise.resolve(checkAiAttribution(commits, pr.commits)),
+    checkAiAttribution(commits, pr.commits, {
+      branch,
+      isUpstreamAncestor: upstreamAncestorCheck,
+    }),
     dependencyCheck(files, token, repo, prNumber, pr.base?.ref),
   ]);
 

@@ -4,10 +4,50 @@
  * Rejects AI-attribution footers in PR commit messages while preserving
  * legitimate human Co-Authored-By trailers.
  *
- * Export: checkAiAttribution(commits, expectedCommitCount) →
+ * Manual-sync exception: `manual-sync/*` PRs merge upstream/master wholesale,
+ * so they inherit upstream commits whose messages may carry AI-attribution
+ * trailers written by upstream contributors. Those trailers are upstream
+ * history, not new attribution added in this repo, and rewriting them would
+ * destroy the shared merge ancestry the sync exists to preserve. On a
+ * manual-sync branch a violating commit is therefore exempt if — and only
+ * if — it is verified to be an ancestor of upstream master via the GitHub
+ * compare API. Commits authored on the sync branch itself (merge commits,
+ * conflict resolutions) can never be upstream ancestors and stay fully
+ * checked, as does every non-manual-sync branch. Verification failures
+ * (API error, unknown SHA) fail closed: the commit stays flagged.
+ *
+ * Export: checkAiAttribution(commits, expectedCommitCount, options) →
  *   { passed: boolean, failures: string[] }
  */
 import { fileURLToPath } from 'node:url';
+
+export const UPSTREAM_REPO = 'paperclipai/paperclip';
+
+export function isManualSyncBranch(branch) {
+  return typeof branch === 'string' && branch.startsWith('manual-sync/');
+}
+
+/**
+ * Returns an async (sha) => boolean that reports whether the commit is an
+ * ancestor of upstream master. Fails closed (false) on any API error.
+ */
+export function createUpstreamAncestorChecker(fetchFromGitHub, token, upstreamRepo = UPSTREAM_REPO) {
+  return async sha => {
+    if (!/^[0-9a-f]{7,40}$/i.test(sha ?? '')) return false;
+    try {
+      const comparison = await fetchFromGitHub(
+        `/repos/${upstreamRepo}/compare/master...${sha}`,
+        token
+      );
+      // "identical"/"behind" ⇒ sha is reachable from upstream master, i.e.
+      // genuine inherited upstream history. "ahead"/"diverged" ⇒ authored
+      // outside upstream master — not exempt.
+      return comparison?.status === 'identical' || comparison?.status === 'behind';
+    } catch {
+      return false;
+    }
+  };
+}
 
 const TRAILER_RE =
   /^\s*(co-?authored-by|generated-by|assisted-by|ai-generated-by|ai-assisted-by)\s*:\s*(.+?)\s*$/gim;
@@ -52,7 +92,9 @@ export function findAiAttributionTrailers(message) {
   return matches;
 }
 
-export function checkAiAttribution(commits, expectedCommitCount = commits.length) {
+export async function checkAiAttribution(commits, expectedCommitCount = commits.length, options = {}) {
+  const { branch, isUpstreamAncestor } = options;
+
   if (Number.isInteger(expectedCommitCount) && expectedCommitCount > commits.length) {
     return {
       passed: false,
@@ -63,11 +105,16 @@ export function checkAiAttribution(commits, expectedCommitCount = commits.length
     };
   }
 
-  const violations = commits.flatMap(commit => {
+  let violations = commits.flatMap(commit => {
     const trailers = findAiAttributionTrailers(commit.commit?.message ?? '');
     if (trailers.length === 0) return [];
     return [{ sha: commit.sha ?? '', identities: [...new Set(trailers.map(item => item.identity))] }];
   });
+
+  if (violations.length > 0 && isManualSyncBranch(branch) && typeof isUpstreamAncestor === 'function') {
+    const inherited = await Promise.all(violations.map(v => isUpstreamAncestor(v.sha)));
+    violations = violations.filter((_, index) => !inherited[index]);
+  }
 
   if (violations.length === 0) {
     return { passed: true, failures: [] };
@@ -92,7 +139,9 @@ export function checkAiAttribution(commits, expectedCommitCount = commits.length
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const commits = JSON.parse(process.env.PR_COMMITS ?? '[]');
   const expected = Number.parseInt(process.env.PR_COMMIT_COUNT ?? `${commits.length}`, 10);
-  const result = checkAiAttribution(commits, expected);
+  // Standalone mode has no GitHub token, so no upstream-ancestry exemption:
+  // manual-sync branches fail closed here just like every other branch.
+  const result = await checkAiAttribution(commits, expected);
   console.log(JSON.stringify(result));
   process.exit(result.passed ? 0 : 1);
 }
