@@ -131,6 +131,9 @@ vi.mock("../services/index.js", () => ({
   companyService: () => ({
     getById: vi.fn(async () => ({ id: "company-1", attachmentMaxBytes: 10 * 1024 * 1024 })),
   }),
+  companySkillService: () => ({
+    listRuntimeSkillEntries: vi.fn(async () => []),
+  }),
   accessService: () => mockAccessService,
   agentService: () => mockAgentService,
   documentAnnotationService: () => ({ remapOpenThreadsForDocument: async () => [] }),

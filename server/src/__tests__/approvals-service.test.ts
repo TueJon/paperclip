@@ -129,7 +129,7 @@ describe("approvalService resolution idempotency", () => {
 
     expect(result.applied).toBe(true);
     expect(result.approval.status).toBe("approved");
-    expect(mockAgentService.activatePendingApproval).toHaveBeenCalledWith("agent-1");
+    expect(mockAgentService.activatePendingApproval).toHaveBeenCalledWith("agent-1", approved.payload);
   });
 
   it("keeps legacy owner-null approvals board-wide resolvable", async () => {

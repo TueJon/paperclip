@@ -10648,7 +10648,150 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
       payload: staleness.details,
     });
 
+    // A stale assignment wake must not silently strand the new owner. The
+    // mutation route normally wakes the replacement assignee, but that wake can
+    // be shadowed or dropped by another guard (TWX-1047).
+    if (staleness.errorCode === "issue_assignee_changed") {
+      await wakeReassignedAssigneeAfterStaleCancel(cancelled, issueId);
+    }
+
     return cancelled;
+  }
+
+  async function wakeReassignedAssigneeAfterStaleCancel(
+    cancelledRun: typeof heartbeatRuns.$inferSelect,
+    issueId: string,
+  ) {
+    const logAssignmentWakeSkipped = async (
+      reason: string,
+      details: Record<string, unknown> = {},
+    ) => {
+      await logActivity(db, {
+        companyId: cancelledRun.companyId,
+        actorType: "system",
+        actorId: "system",
+        agentId: cancelledRun.agentId,
+        runId: cancelledRun.id,
+        action: "issue.reassignment_wake_skipped",
+        entityType: "issue",
+        entityId: issueId,
+        details: {
+          assignmentWakeSkipped: true,
+          assignmentWakeSkipReason: reason,
+          cancelledRunId: cancelledRun.id,
+          previousAssigneeAgentId: cancelledRun.agentId,
+          ...details,
+        },
+      });
+    };
+
+    try {
+      const issue = await db
+        .select({
+          id: issues.id,
+          status: issues.status,
+          assigneeAgentId: issues.assigneeAgentId,
+        })
+        .from(issues)
+        .where(and(eq(issues.id, issueId), eq(issues.companyId, cancelledRun.companyId)))
+        .then((rows) => rows[0] ?? null);
+
+      if (!issue) {
+        await logAssignmentWakeSkipped("issue_not_found");
+        return;
+      }
+      const newAssigneeAgentId = issue.assigneeAgentId;
+      if (!newAssigneeAgentId) {
+        await logAssignmentWakeSkipped("no_agent_assignee", { status: issue.status });
+        return;
+      }
+      if (newAssigneeAgentId === cancelledRun.agentId) {
+        await logAssignmentWakeSkipped("assignee_unchanged", { status: issue.status });
+        return;
+      }
+      if (issue.status !== "todo" && issue.status !== "in_progress") {
+        await logAssignmentWakeSkipped(`status_${issue.status}`, { status: issue.status });
+        return;
+      }
+
+      const existingOpenRun = await db
+        .select({ id: heartbeatRuns.id })
+        .from(heartbeatRuns)
+        .where(
+          and(
+            eq(heartbeatRuns.companyId, cancelledRun.companyId),
+            eq(heartbeatRuns.agentId, newAssigneeAgentId),
+            inArray(heartbeatRuns.status, [...EXECUTION_PATH_HEARTBEAT_RUN_STATUSES]),
+            sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}`,
+          ),
+        )
+        .limit(1)
+        .then((rows) => rows[0] ?? null);
+      if (existingOpenRun) {
+        await logAssignmentWakeSkipped("wake_already_pending", { existingRunId: existingOpenRun.id });
+        return;
+      }
+      const existingPendingWake = await db
+        .select({ id: agentWakeupRequests.id })
+        .from(agentWakeupRequests)
+        .where(
+          and(
+            eq(agentWakeupRequests.companyId, cancelledRun.companyId),
+            eq(agentWakeupRequests.agentId, newAssigneeAgentId),
+            inArray(agentWakeupRequests.status, ["queued", "deferred_issue_execution", "claimed"]),
+            sql`${agentWakeupRequests.payload} ->> 'issueId' = ${issueId}`,
+          ),
+        )
+        .limit(1)
+        .then((rows) => rows[0] ?? null);
+      if (existingPendingWake) {
+        await logAssignmentWakeSkipped("wake_already_pending", {
+          existingWakeupRequestId: existingPendingWake.id,
+        });
+        return;
+      }
+
+      await enqueueWakeup(newAssigneeAgentId, {
+        source: "automation",
+        triggerDetail: "system",
+        reason: "issue_reassigned_wake",
+        idempotencyKey: `reassignment-wake:${issueId}:${newAssigneeAgentId}:${cancelledRun.id}`,
+        payload: {
+          issueId,
+          mutation: "reassignment",
+          previousAssigneeAgentId: cancelledRun.agentId,
+        },
+        requestedByActorType: "system",
+        requestedByActorId: "system",
+        contextSnapshot: {
+          issueId,
+          source: "issue.reassignment_stale_cancel",
+          wakeReason: "issue_reassigned",
+          previousAssigneeAgentId: cancelledRun.agentId,
+        },
+      });
+
+      await logActivity(db, {
+        companyId: cancelledRun.companyId,
+        actorType: "system",
+        actorId: "system",
+        agentId: newAssigneeAgentId,
+        runId: null,
+        action: "issue.reassignment_wake_enqueued",
+        entityType: "issue",
+        entityId: issueId,
+        details: {
+          previousAssigneeAgentId: cancelledRun.agentId,
+          cancelledRunId: cancelledRun.id,
+          status: issue.status,
+        },
+      });
+    } catch (err) {
+      logger.warn(
+        { err, issueId, previousAssigneeAgentId: cancelledRun.agentId },
+        "failed to wake reassigned assignee after stale-cancel",
+      );
+    }
   }
 
   function truncateAgentErrorReason(reason: string | null | undefined): string | null {

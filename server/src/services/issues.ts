@@ -6436,10 +6436,22 @@ export function issueService(db: Db) {
         patch.executionAgentNameKey = null;
         patch.executionLockedAt = null;
       }
+      // Reassignment revokes the running agent's checkout/execution lock. Record
+      // which run(s) held the issue so the originating run keeps a narrow write
+      // grace (comment + captured-update trace) instead of silently losing its
+      // work report to a 403 (TWX-1313).
+      let revokedCheckoutRunIds: string[] = [];
       if (
         (issueData.assigneeAgentId !== undefined && issueData.assigneeAgentId !== existing.assigneeAgentId) ||
         (issueData.assigneeUserId !== undefined && issueData.assigneeUserId !== existing.assigneeUserId)
       ) {
+        if (existing.assigneeAgentId) {
+          revokedCheckoutRunIds = [
+            ...new Set([existing.checkoutRunId, existing.executionRunId].filter(
+              (runId): runId is string => typeof runId === "string" && runId.length > 0,
+            )),
+          ];
+        }
         patch.checkoutRunId = null;
         patch.executionRunId = null;
         patch.executionAgentNameKey = null;
@@ -6473,6 +6485,19 @@ export function issueService(db: Db) {
           .returning()
           .then((rows: Array<typeof issues.$inferSelect>) => rows[0] ?? null);
         if (!updated) return null;
+        if (revokedCheckoutRunIds.length > 0 && existing.assigneeAgentId) {
+          await tx
+            .insert(issueCheckoutRevocations)
+            .values(revokedCheckoutRunIds.map((runId) => ({
+              companyId: existing.companyId,
+              issueId: id,
+              runId,
+              agentId: existing.assigneeAgentId as string,
+              revokedByAgentId: actorAgentId ?? null,
+              revokedByUserId: actorUserId ?? null,
+            })))
+            .onConflictDoNothing();
+        }
         if (nextLabelIds !== undefined) {
           await syncIssueLabels(updated.id, existing.companyId, nextLabelIds, tx);
         }

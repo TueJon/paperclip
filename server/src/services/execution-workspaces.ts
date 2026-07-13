@@ -33,6 +33,7 @@ import {
 import { parseProjectExecutionWorkspacePolicy } from "./execution-workspace-policy.js";
 import { issueRecoveryActionService } from "./issue-recovery-actions.js";
 import { visibleIssueCondition } from "./issue-visibility.js";
+import { resolveOwnedRunId } from "./persisted-run-id.js";
 import { readProjectWorkspaceRuntimeConfig } from "./project-workspace-runtime-config.js";
 import {
   listCurrentRuntimeServicesForExecutionWorkspaces,
@@ -1876,6 +1877,12 @@ export function executionWorkspaceService(db: Db) {
           sourceIssueStatusChanged = sourceBefore.status !== updatedIssue.status;
         }
 
+        const createdByRunId = await resolveOwnedRunId(tx, {
+          runId: input.actor.runId,
+          companyId: lockedWorkspace.companyId,
+          actorType: input.actor.actorType,
+          agentId: input.actor.agentId,
+        });
         const [auditComment] = await tx
           .insert(issueComments)
           .values({
@@ -1884,7 +1891,7 @@ export function executionWorkspaceService(db: Db) {
             authorAgentId: input.actor.actorType === "agent" ? input.actor.agentId : null,
             authorUserId: input.actor.actorType === "user" ? input.actor.actorId : null,
             authorType: input.actor.actorType,
-            createdByRunId: input.actor.runId,
+            createdByRunId,
             body: formatBranchReconcileAuditComment({
               mode: input.mode,
               reason,
