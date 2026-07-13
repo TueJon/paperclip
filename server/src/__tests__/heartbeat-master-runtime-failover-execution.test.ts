@@ -452,6 +452,99 @@ describeEmbeddedPostgres("heartbeat master runtime failover execution", () => {
     expect(adapterExecute).not.toHaveBeenCalled();
   }, 20_000);
 
+  it.each([
+    { mode: "force_claude" as const, adapterType: "claude_local", runtime: "claude" },
+    { mode: "force_codex" as const, adapterType: "codex_local", runtime: "codex" },
+  ])("parks a hard-limited $mode run without retrying", async ({ mode, adapterType, runtime }) => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const issueId = randomUUID();
+    const runId = randomUUID();
+    const now = new Date();
+
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Paperclip",
+      issuePrefix: `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+      requireBoardApprovalForNewAgents: false,
+      defaultResponsibleUserId: "responsible-user",
+    });
+    await db.insert(agents).values({
+      id: agentId,
+      companyId,
+      name: `${runtime}Coder`,
+      role: "engineer",
+      status: "idle",
+      adapterType,
+      adapterConfig: {},
+      runtimeConfig: {},
+      permissions: {},
+    });
+    await db.insert(heartbeatRuns).values({
+      id: runId,
+      companyId,
+      agentId,
+      invocationSource: "assignment",
+      triggerDetail: "system",
+      status: "queued",
+      responsibleUserId: "responsible-user",
+      contextSnapshot: { issueId, wakeReason: "issue_assigned" },
+      updatedAt: now,
+      createdAt: now,
+    });
+    await db.insert(issues).values({
+      id: issueId,
+      companyId,
+      title: `Stop forced ${runtime} after its hard limit`,
+      status: "in_progress",
+      priority: "medium",
+      responsibleUserId: "responsible-user",
+      assigneeAgentId: agentId,
+      executionRunId: runId,
+      executionAgentNameKey: `${runtime}coder`,
+      executionLockedAt: now,
+    });
+    await instanceSettingsService(db).updateExperimental({
+      masterRuntimeFailover: {
+        ...DEFAULT_MASTER_RUNTIME_FAILOVER,
+        mode,
+      },
+    });
+    adapterExecute.mockResolvedValueOnce({
+      exitCode: 1,
+      signal: null,
+      timedOut: false,
+      errorMessage: "You've hit your usage limit; try again later.",
+      errorCode: "provider_quota",
+      retryNotBefore: new Date(now.getTime() + 2 * 60 * 60 * 1_000).toISOString(),
+      resultJson: { stopReason: "provider_quota" },
+    });
+
+    const heartbeat = heartbeatService(db);
+    await heartbeat.resumeQueuedRuns();
+    await vi.waitFor(async () => {
+      expect(await heartbeat.getRun(runId)).toMatchObject({ status: "failed" });
+      const issue = await db
+        .select({ status: issues.status, executionRunId: issues.executionRunId })
+        .from(issues)
+        .where(eq(issues.id, issueId))
+        .then((rows) => rows[0] ?? null);
+      expect(issue).toEqual({ status: "blocked", executionRunId: null });
+    }, { timeout: 5_000 });
+
+    const retryRuns = await db
+      .select({ id: heartbeatRuns.id })
+      .from(heartbeatRuns)
+      .where(eq(heartbeatRuns.retryOfRunId, runId));
+    expect(retryRuns).toHaveLength(0);
+    const comments = await db
+      .select({ body: issueComments.body })
+      .from(issueComments)
+      .where(eq(issueComments.issueId, issueId));
+    expect(comments).toHaveLength(1);
+    expect(comments[0]?.body).toContain(`forced ${runtime} master runtime reached a hard provider limit`);
+  }, 20_000);
+
   it("parks an exhausted post-execution cooldown before generic recovery can queue", async () => {
     const companyId = randomUUID();
     const agentId = randomUUID();

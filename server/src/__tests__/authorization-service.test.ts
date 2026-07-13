@@ -464,6 +464,41 @@ describeEmbeddedPostgres("authorization service", () => {
     });
   });
 
+  it("does not let a cross-company grant bypass skill-test token scope", async () => {
+    const sourceCompany = await createNamedCompany(db, TEST_SOURCE_COMPANY_ID, "SkillTestSource");
+    const targetCompany = await createCompany(db, "SkillTestTarget");
+    const actorAgent = await createAgent(db, sourceCompany.id);
+    const ownIssue = await createIssue(db, sourceCompany.id, { assigneeAgentId: actorAgent.id });
+    const targetIssue = await createIssue(db, targetCompany.id);
+
+    await db.insert(crossCompanyAgentGrants).values({
+      sourceCompanyId: sourceCompany.id,
+      principalType: "agent",
+      principalId: actorAgent.id,
+      targetCompanyId: targetCompany.id,
+      capability: "read",
+      status: "active",
+      createdByUserId: "owner",
+    });
+
+    const decision = await authorizationService(db).decide({
+      actor: {
+        type: "agent",
+        agentId: actorAgent.id,
+        companyId: sourceCompany.id,
+        source: "agent_jwt",
+        keyScope: { kind: "skill_test", issueId: ownIssue.id },
+      },
+      action: "issue:read",
+      resource: { type: "issue", companyId: targetCompany.id, issueId: targetIssue.id },
+    });
+
+    expect(decision).toMatchObject({
+      allowed: false,
+      reason: "deny_scope",
+    });
+  });
+
   it("denies configured source-company cross-company reads without an active grant", async () => {
     const sourceCompany = await createNamedCompany(db, TEST_SOURCE_COMPANY_ID, "SourceNoGrant");
     const targetCompany = await createCompany(db, "TargetNoGrant");

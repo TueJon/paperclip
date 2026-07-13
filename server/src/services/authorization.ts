@@ -1688,6 +1688,15 @@ export function authorizationService(db: Db) {
       });
     }
 
+    if (input.actor.keyScope?.kind === "skill_test") {
+      const skillTestDecision = decideSkillTestAccess({
+        action: input.action,
+        resource: input.resource,
+        scope: input.actor.keyScope,
+      });
+      if (skillTestDecision) return skillTestDecision;
+    }
+
     if (actorCompanyId !== companyId) {
       const isCrossCompanyReadAction = CROSS_COMPANY_AGENT_READ_ACTIONS.has(input.action);
       const isCrossCompanyDelegateAction = CROSS_COMPANY_AGENT_DELEGATE_ACTIONS.has(input.action);
@@ -1730,15 +1739,6 @@ export function authorizationService(db: Db) {
           capability: crossCompanyGrant.capability as CrossCompanyAgentGrantCapability,
         },
       });
-    }
-
-    if (input.actor.keyScope?.kind === "skill_test") {
-      const skillTestDecision = decideSkillTestAccess({
-        action: input.action,
-        resource: input.resource,
-        scope: input.actor.keyScope,
-      });
-      if (skillTestDecision) return skillTestDecision;
     }
 
     if (input.actor.source === "agent_key" && input.actor.keyScope?.kind === "task_bridge") {

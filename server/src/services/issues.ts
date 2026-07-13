@@ -107,6 +107,7 @@ import {
   type IssueLivenessFinding,
 } from "./recovery/issue-graph-liveness.js";
 import { visibleIssueCondition } from "./issue-visibility.js";
+import { resolveOwnedRunId } from "./persisted-run-id.js";
 
 const ALL_ISSUE_STATUSES = ["backlog", "todo", "in_progress", "in_review", "blocked", "done", "cancelled"];
 const MAX_ISSUE_COMMENT_PAGE_LIMIT = 500;
@@ -1251,6 +1252,51 @@ async function listUnresolvedBlockerIssueIds(
       ),
     )
     .then((rows) => rows.map((row) => row.id));
+}
+
+export const INVALID_AGENT_BLOCKED_DISPOSITION_MESSAGE =
+  "Agents cannot set status=blocked without a live blocker or waiting path. " +
+  "Create the blocker issue first and reference it via blockedByIssueIds, or route the wait to a human " +
+  "(set assigneeUserId and use status=in_review, optionally with a pending issue-thread interaction). " +
+  "Done or cancelled blockers do not count as live — replace or clear them.";
+
+async function listLiveBlockerIssueIds(
+  dbOrTx: Pick<Db, "select">,
+  companyId: string,
+  blockerIssueIds: string[],
+) {
+  const uniqueBlockerIssueIds = [...new Set(blockerIssueIds.filter(Boolean))];
+  if (uniqueBlockerIssueIds.length === 0) return [];
+  return dbOrTx
+    .select({ id: issues.id })
+    .from(issues)
+    .where(
+      and(
+        eq(issues.companyId, companyId),
+        inArray(issues.id, uniqueBlockerIssueIds),
+        notInArray(issues.status, ["done", "cancelled"]),
+      ),
+    )
+    .then((rows: Array<{ id: string }>) => rows.map((row) => row.id));
+}
+
+async function hasPendingIssueThreadInteraction(
+  dbOrTx: Pick<Db, "select">,
+  companyId: string,
+  issueId: string,
+) {
+  const rows = await dbOrTx
+    .select({ id: issueThreadInteractions.id })
+    .from(issueThreadInteractions)
+    .where(
+      and(
+        eq(issueThreadInteractions.companyId, companyId),
+        eq(issueThreadInteractions.issueId, issueId),
+        eq(issueThreadInteractions.status, "pending"),
+      ),
+    )
+    .limit(1);
+  return rows.length > 0;
 }
 async function getProjectDefaultGoalId(
   db: ProjectGoalReader,
@@ -6395,6 +6441,7 @@ export function issueService(db: Db) {
         blockedByIssueIds?: string[];
         actorAgentId?: string | null;
         actorUserId?: string | null;
+        allowAgentBlockedWithoutLivePath?: boolean;
       },
       dbOrTx: any = db,
     ) => {
@@ -6410,6 +6457,7 @@ export function issueService(db: Db) {
         blockedByIssueIds,
         actorAgentId,
         actorUserId,
+        allowAgentBlockedWithoutLivePath,
         ...issueData
       } = data;
       const isolatedWorkspacesEnabled = (await instanceSettings.getExperimental()).enableIsolatedWorkspaces;
@@ -6450,6 +6498,41 @@ export function issueService(db: Db) {
             ).get(id)?.unresolvedBlockerIssueIds ?? [];
         if (unresolvedBlockerIssueIds.length > 0) {
           throw unprocessable("Issue is blocked by unresolved blockers", { unresolvedBlockerIssueIds });
+        }
+      }
+      if (
+        patch.status === "blocked" &&
+        actorAgentId &&
+        !actorUserId &&
+        !allowAgentBlockedWithoutLivePath
+      ) {
+        const hasHumanAssigneeWaitingPath =
+          typeof nextAssigneeUserId === "string" && nextAssigneeUserId.trim().length > 0;
+        if (!hasHumanAssigneeWaitingPath) {
+          const candidateBlockerIssueIds = blockedByIssueIds !== undefined
+            ? blockedByIssueIds
+            : (
+                await listIssueDependencyReadinessMap(dbOrTx, existing.companyId, [id])
+              ).get(id)?.blockerIssueIds ?? [];
+          const liveBlockerIssueIds = await listLiveBlockerIssueIds(
+            dbOrTx,
+            existing.companyId,
+            candidateBlockerIssueIds,
+          );
+          if (
+            liveBlockerIssueIds.length === 0 &&
+            !(await hasPendingIssueThreadInteraction(dbOrTx, existing.companyId, id))
+          ) {
+            throw unprocessable(INVALID_AGENT_BLOCKED_DISPOSITION_MESSAGE, {
+              code: "invalid_issue_disposition",
+              missing: "blocked_path",
+              validBlockedPaths: [
+                "live_blocker_issue_ids",
+                "human_assignee_user_id",
+                "pending_issue_thread_interaction",
+              ],
+            });
+          }
         }
       }
       const shouldValidateNextAssignee =
@@ -6735,6 +6818,12 @@ export function issueService(db: Db) {
         .then((rows) => rows[0] ?? null);
       if (!issueCompany) throw notFound("Issue not found");
       await assertAssignableAgent(db, issueCompany.companyId, agentId, { kind: "work" });
+      checkoutRunId = await resolveOwnedRunId(db, {
+        runId: checkoutRunId,
+        companyId: issueCompany.companyId,
+        actorType: "agent",
+        agentId,
+      });
 
       const now = new Date();
       const activePauseHold = await treeControlSvc.getActivePauseHoldGate(issueCompany.companyId, id);
@@ -6931,6 +7020,7 @@ export function issueService(db: Db) {
         db
           .select({
             id: issues.id,
+            companyId: issues.companyId,
             status: issues.status,
             assigneeAgentId: issues.assigneeAgentId,
             checkoutRunId: issues.checkoutRunId,
@@ -6942,6 +7032,12 @@ export function issueService(db: Db) {
       const current = await loadCurrent();
 
       if (!current) throw notFound("Issue not found");
+      actorRunId = await resolveOwnedRunId(db, {
+        runId: actorRunId,
+        companyId: current.companyId,
+        actorType: "agent",
+        agentId: actorAgentId,
+      });
 
       const resolveSameRunOwnership = (candidate: {
         id: string;
@@ -7371,9 +7467,16 @@ export function issueService(db: Db) {
 
     consumeCheckoutRevocationGrace: async (issueId: string, agentId: string, runId: string) => {
       if (!isUuidLike(issueId) || !isUuidLike(agentId) || !isUuidLike(runId)) return false;
+      const issue = await db
+        .select({ companyId: issues.companyId })
+        .from(issues)
+        .where(eq(issues.id, issueId))
+        .then((rows) => rows[0] ?? null);
+      if (!issue) return false;
       const [row] = await db
         .delete(issueCheckoutRevocations)
         .where(and(
+          eq(issueCheckoutRevocations.companyId, issue.companyId),
           eq(issueCheckoutRevocations.issueId, issueId),
           eq(issueCheckoutRevocations.agentId, agentId),
           eq(issueCheckoutRevocations.runId, runId),
@@ -7385,7 +7488,7 @@ export function issueService(db: Db) {
     addComment: async (
       issueId: string,
       body: string,
-      actor: { agentId?: string; userId?: string; runId?: string | null },
+      actor: { agentId?: string; userId?: string; runId?: string | null; runAgentId?: string | null },
       options?: {
         authorType?: IssueCommentAuthorType | null;
         presentation?: IssueCommentPresentation | null;
@@ -7414,6 +7517,12 @@ export function issueService(db: Db) {
       const presentation = issueCommentPresentationSchema.nullable().parse(options?.presentation ?? null);
       const metadata = issueCommentMetadataSchema.nullable().parse(options?.metadata ?? null);
       const createdAt = options?.createdAt ? new Date(options.createdAt) : null;
+      const createdByRunId = await resolveOwnedRunId(dbOrTx, {
+        runId: actor.runId,
+        companyId: issue.companyId,
+        actorType: actor.agentId || actor.runAgentId ? "agent" : actor.userId ? "user" : "system",
+        agentId: actor.agentId ?? actor.runAgentId ?? null,
+      });
       const [comment] = await dbOrTx
         .insert(issueComments)
         .values({
@@ -7422,7 +7531,7 @@ export function issueService(db: Db) {
           authorAgentId: actor.agentId ?? null,
           authorUserId: actor.userId ?? null,
           authorType,
-          createdByRunId: actor.runId ?? null,
+          createdByRunId,
           body: redactedBody,
           presentation,
           metadata,

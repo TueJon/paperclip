@@ -6466,6 +6466,48 @@ describeEmbeddedPostgres("issueService.assertCheckoutOwner stale checkout adopti
     expect(ownership.adoptedFromRunId).toBeNull();
   });
 
+  it.each([
+    ["a synthetic run id", "codex-heartbeat"],
+    ["a missing UUID run id", randomUUID()],
+  ])("nulls %s before checkout lock writes", async (_name, untrustedRunId) => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const issueId = randomUUID();
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Paperclip",
+      issuePrefix: `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+      requireBoardApprovalForNewAgents: false,
+    });
+    await db.insert(agents).values({
+      id: agentId,
+      companyId,
+      name: "Assignee",
+      role: "engineer",
+      status: "active",
+      adapterType: "codex_local",
+      adapterConfig: {},
+      runtimeConfig: {},
+      permissions: {},
+    });
+    await db.insert(issues).values({
+      id: issueId,
+      companyId,
+      title: "Sanitize checkout run attribution",
+      status: "todo",
+      priority: "medium",
+      assigneeAgentId: agentId,
+    });
+
+    const checkedOut = await svc.checkout(issueId, agentId, ["todo"], untrustedRunId);
+
+    expect(checkedOut).toMatchObject({
+      status: "in_progress",
+      checkoutRunId: null,
+      executionRunId: null,
+    });
+  });
+
   it("treats timed_out checkout owners as stale and recoverable", async () => {
     const seeded = await seedOwnershipIssue({ checkoutStatus: "timed_out" });
 

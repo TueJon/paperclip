@@ -27,6 +27,7 @@ import {
   BOUNDED_TRANSIENT_HEARTBEAT_RETRY_DELAYS_MS,
   INTERACTION_CONTINUATION_INFRA_RETRY_REASON,
   INTERACTION_CONTINUATION_INFRA_WAKE_REASON,
+  MASTER_RUNTIME_ALL_LIMITED_RETRY_REASON,
   MAX_TURN_CONTINUATION_RETRY_REASON,
   MAX_TURN_CONTINUATION_WAKE_REASON,
   heartbeatService,
@@ -447,6 +448,157 @@ describeEmbeddedPostgres("heartbeat bounded retry scheduling", () => {
       .where(eq(heartbeatRuns.id, scheduled.run.id))
       .then((rows) => rows[0] ?? null);
     expect(promotedRun?.status).toBe("queued");
+  });
+
+  it("coalesces concurrent master-runtime cooldown schedules by issue and agent", async () => {
+    const { issueId, runId, now } = await seedMaxTurnFixture();
+    const retryOptions = {
+      now,
+      retryReason: MASTER_RUNTIME_ALL_LIMITED_RETRY_REASON,
+      wakeReason: MASTER_RUNTIME_ALL_LIMITED_RETRY_REASON,
+      maxAttempts: 6,
+      delayMs: 1_000,
+    };
+
+    const [first, second] = await Promise.all([
+      heartbeat.scheduleBoundedRetry(runId, retryOptions),
+      heartbeat.scheduleBoundedRetry(runId, retryOptions),
+    ]);
+
+    expect(first.outcome).toBe("scheduled");
+    expect(second.outcome).toBe("scheduled");
+    if (first.outcome !== "scheduled" || second.outcome !== "scheduled") return;
+    expect(first.run.id).toBe(second.run.id);
+
+    const cooldownRuns = await db
+      .select({ id: heartbeatRuns.id })
+      .from(heartbeatRuns)
+      .where(and(
+        eq(heartbeatRuns.scheduledRetryReason, MASTER_RUNTIME_ALL_LIMITED_RETRY_REASON),
+        sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}`,
+      ));
+    expect(cooldownRuns).toHaveLength(1);
+  });
+
+  it("does not reuse a previous assignee's master-runtime cooldown retry", async () => {
+    const { companyId, agentId: oldAgentId, issueId, runId: oldRunId, now } =
+      await seedMaxTurnFixture();
+    const oldRetry = await heartbeat.scheduleBoundedRetry(oldRunId, {
+      now,
+      retryReason: MASTER_RUNTIME_ALL_LIMITED_RETRY_REASON,
+      wakeReason: MASTER_RUNTIME_ALL_LIMITED_RETRY_REASON,
+      maxAttempts: 6,
+      delayMs: 1_000,
+    });
+    expect(oldRetry.outcome).toBe("scheduled");
+    if (oldRetry.outcome !== "scheduled") return;
+
+    const newAgentId = randomUUID();
+    const newRunId = randomUUID();
+    await db.insert(agents).values({
+      id: newAgentId,
+      companyId,
+      name: "CodexCoder",
+      role: "engineer",
+      status: "active",
+      adapterType: "codex_local",
+      adapterConfig: {},
+      runtimeConfig: { heartbeat: { wakeOnDemand: true, maxConcurrentRuns: 1 } },
+      permissions: {},
+    });
+    await db.insert(heartbeatRuns).values({
+      id: newRunId,
+      companyId,
+      agentId: newAgentId,
+      invocationSource: "assignment",
+      triggerDetail: "system",
+      status: "failed",
+      error: "Both master runtimes are limited",
+      errorCode: "master_runtime_all_limited",
+      finishedAt: now,
+      contextSnapshot: { issueId, wakeReason: "issue_assigned" },
+      updatedAt: now,
+      createdAt: now,
+    });
+    await db
+      .update(issues)
+      .set({
+        assigneeAgentId: newAgentId,
+        executionRunId: newRunId,
+        executionAgentNameKey: "codexcoder",
+        executionLockedAt: now,
+        updatedAt: now,
+      })
+      .where(and(eq(issues.id, issueId), eq(issues.assigneeAgentId, oldAgentId)));
+
+    const newRetry = await heartbeat.scheduleBoundedRetry(newRunId, {
+      now,
+      retryReason: MASTER_RUNTIME_ALL_LIMITED_RETRY_REASON,
+      wakeReason: MASTER_RUNTIME_ALL_LIMITED_RETRY_REASON,
+      maxAttempts: 6,
+      delayMs: 1_000,
+    });
+
+    expect(newRetry.outcome).toBe("scheduled");
+    if (newRetry.outcome !== "scheduled") return;
+    expect(newRetry.run.id).not.toBe(oldRetry.run.id);
+    expect(newRetry.run.agentId).toBe(newAgentId);
+  });
+
+  it.each([
+    { name: "reassigned issue", kind: "reassigned" as const, errorCode: "issue_reassigned" },
+    { name: "terminal issue", kind: "terminal" as const, errorCode: "issue_terminal_status" },
+    { name: "foreign execution lock", kind: "execution_lock" as const, errorCode: "issue_execution_lock_changed" },
+  ])("suppresses master-runtime cooldown scheduling for a $name", async ({ kind, errorCode }) => {
+    const { companyId, agentId, issueId, runId, now } = await seedMaxTurnFixture();
+    let patch: Partial<typeof issues.$inferInsert>;
+    if (kind === "reassigned") {
+      const otherAgentId = randomUUID();
+      await db.insert(agents).values({
+        id: otherAgentId,
+        companyId,
+        name: "OtherCoder",
+        role: "engineer",
+        status: "active",
+        adapterType: "codex_local",
+        adapterConfig: {},
+        runtimeConfig: {},
+        permissions: {},
+      });
+      patch = { assigneeAgentId: otherAgentId, executionRunId: null };
+    } else if (kind === "execution_lock") {
+      const otherRunId = randomUUID();
+      await db.insert(heartbeatRuns).values({
+        id: otherRunId,
+        companyId,
+        agentId,
+        invocationSource: "assignment",
+        triggerDetail: "system",
+        status: "running",
+        contextSnapshot: { issueId },
+        updatedAt: now,
+        createdAt: now,
+      });
+      patch = { executionRunId: otherRunId };
+    } else {
+      patch = { status: "done" };
+    }
+    await db.update(issues).set({ ...patch, updatedAt: now }).where(eq(issues.id, issueId));
+
+    const scheduled = await heartbeat.scheduleBoundedRetry(runId, {
+      now,
+      retryReason: MASTER_RUNTIME_ALL_LIMITED_RETRY_REASON,
+      wakeReason: MASTER_RUNTIME_ALL_LIMITED_RETRY_REASON,
+      maxAttempts: 6,
+      delayMs: 1_000,
+    });
+
+    expect(scheduled).toMatchObject({ outcome: "not_scheduled", errorCode });
+    const retries = await db
+      .select({ id: heartbeatRuns.id })
+      .from(heartbeatRuns)
+      .where(eq(heartbeatRuns.retryOfRunId, runId));
+    expect(retries).toHaveLength(0);
   });
 
   it("schedules max-turn continuations with distinct retry metadata", async () => {

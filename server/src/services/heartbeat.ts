@@ -3,7 +3,7 @@ import path from "node:path";
 import { execFile as execFileCallback } from "node:child_process";
 import { promisify } from "node:util";
 import { createHash, randomUUID } from "node:crypto";
-import { and, asc, desc, eq, getTableColumns, gt, gte, inArray, isNull, lt, lte, notInArray, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, getTableColumns, gt, gte, inArray, isNull, lt, lte, ne, notInArray, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   AGENT_DEFAULT_MAX_CONCURRENT_RUNS,
@@ -5464,7 +5464,12 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
       .limit(1)
       .then((rows) => rows[0] ?? null);
     if (existing) return null;
-    return issuesSvc.addComment(input.issueId, input.body, { runId: input.run.id }, { authorType: "system" });
+    return issuesSvc.addComment(
+      input.issueId,
+      input.body,
+      { runId: input.run.id, runAgentId: input.run.agentId },
+      { authorType: "system" },
+    );
   }
 
   async function getActiveRecoveryActionId(companyId: string, sourceIssueId: string) {
@@ -9450,6 +9455,123 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
         }
       }
 
+      if (retryReason === MASTER_RUNTIME_ALL_LIMITED_RETRY_REASON) {
+        if (issueId) {
+          await tx.execute(
+            sql`select id from issues where company_id = ${run.companyId} and id = ${issueId} for update`,
+          );
+        } else {
+          await tx.execute(
+            sql`select id from heartbeat_runs where company_id = ${run.companyId} and id = ${run.id} for update`,
+          );
+        }
+
+        const existingCooldownRetry = await tx
+          .select()
+          .from(heartbeatRuns)
+          .where(
+            and(
+              eq(heartbeatRuns.companyId, run.companyId),
+              eq(heartbeatRuns.scheduledRetryReason, retryReason),
+              inArray(heartbeatRuns.status, [...MAX_TURN_CONTINUATION_LIVE_RUN_STATUSES]),
+              ne(heartbeatRuns.id, run.id),
+              issueId
+                ? and(
+                    eq(heartbeatRuns.agentId, run.agentId),
+                    sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}`,
+                  )
+                : and(
+                    eq(heartbeatRuns.retryOfRunId, run.id),
+                    sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' is null`,
+                  ),
+            ),
+          )
+          .orderBy(asc(heartbeatRuns.createdAt), asc(heartbeatRuns.id))
+          .limit(1)
+          .then((rows) => rows[0] ?? null);
+
+        if (existingCooldownRetry) {
+          if (existingCooldownRetry.wakeupRequestId) {
+            const existingWakeup = await tx
+              .select({ coalescedCount: agentWakeupRequests.coalescedCount })
+              .from(agentWakeupRequests)
+              .where(eq(agentWakeupRequests.id, existingCooldownRetry.wakeupRequestId))
+              .then((rows) => rows[0] ?? null);
+            await tx
+              .update(agentWakeupRequests)
+              .set({
+                coalescedCount: (existingWakeup?.coalescedCount ?? 0) + 1,
+                updatedAt: now,
+              })
+              .where(eq(agentWakeupRequests.id, existingCooldownRetry.wakeupRequestId));
+          }
+          return {
+            outcome: "scheduled",
+            run: existingCooldownRetry,
+            reusedExisting: true,
+          };
+        }
+
+        if (issueId) {
+          const lockedIssue = await tx
+            .select({
+              id: issues.id,
+              status: issues.status,
+              assigneeAgentId: issues.assigneeAgentId,
+              executionRunId: issues.executionRunId,
+            })
+            .from(issues)
+            .where(and(eq(issues.id, issueId), eq(issues.companyId, run.companyId)))
+            .then((rows) => rows[0] ?? null);
+
+          if (!lockedIssue) {
+            return {
+              outcome: "not_scheduled",
+              reason: "Scheduled master-runtime cooldown retry suppressed because the target issue no longer exists",
+              errorCode: "issue_not_found",
+              issueId,
+              details: { issueId },
+            };
+          }
+          if (lockedIssue.assigneeAgentId !== run.agentId) {
+            return {
+              outcome: "not_scheduled",
+              reason: "Scheduled master-runtime cooldown retry suppressed because issue ownership changed",
+              errorCode: "issue_reassigned",
+              issueId,
+              details: {
+                issueId,
+                previousAssigneeAgentId: run.agentId,
+                currentAssigneeAgentId: lockedIssue.assigneeAgentId,
+              },
+            };
+          }
+          if (lockedIssue.status === "cancelled" || lockedIssue.status === "done") {
+            return {
+              outcome: "not_scheduled",
+              reason: `Scheduled master-runtime cooldown retry suppressed because issue reached terminal status (${lockedIssue.status})`,
+              errorCode: lockedIssue.status === "cancelled" ? "issue_cancelled" : "issue_terminal_status",
+              issueId,
+              details: { issueId, currentStatus: lockedIssue.status },
+            };
+          }
+          if (lockedIssue.executionRunId != null && lockedIssue.executionRunId !== run.id) {
+            return {
+              outcome: "not_scheduled",
+              reason:
+                "Scheduled master-runtime cooldown retry suppressed because the issue execution lock belongs to a different run",
+              errorCode: "issue_execution_lock_changed",
+              issueId,
+              details: {
+                issueId,
+                expectedExecutionRunId: run.id,
+                currentExecutionRunId: lockedIssue.executionRunId,
+              },
+            };
+          }
+        }
+      }
+
       const wakeupRequest = await tx
         .insert(agentWakeupRequests)
         .values({
@@ -11310,7 +11432,8 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
         // descendant can otherwise keep stdout open after the recorded child
         // dies, leaving both the promise and handle stuck indefinitely.
         const canProbeLiveness = tracksLocalChild && (!!run.processPid || !!run.processGroupId);
-        if (!canProbeLiveness || processPidAlive || processGroupAlive) continue;
+        const onlyTrackedProcessGroupIsAlive = !run.processPid && processGroupAlive;
+        if (!canProbeLiveness || processPidAlive || onlyTrackedProcessGroupIsAlive) continue;
 
         runningProcesses.delete(run.id);
         activeRunExecutions.delete(run.id);
@@ -13901,6 +14024,16 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
                     "Both Claude and Codex master runtimes are currently limited and automatic cooldown retries are exhausted. Paperclip stopped this work instead of routing it to a non-master adapter.",
                 });
               }
+            } else if (limitRecord.settings.mode !== "auto" && issueId) {
+              await parkIssueBlockedForMasterRuntimeExhaustion({
+                companyId: agent.companyId,
+                issueId,
+                agentId: agent.id,
+                runId: livenessRun.id,
+                message:
+                  `The forced ${limitedRuntime} master runtime reached a hard provider limit. ` +
+                  "Paperclip parked this work instead of retrying the known-limited forced runtime.",
+              });
             }
           }
         } else if (outcome === "failed" && readTransientRecoveryContractFromRun(livenessRun)) {
@@ -16915,6 +17048,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
         wakeReason?: string;
         maxAttempts?: number;
         delayMs?: number;
+        preserveRetryAttempt?: boolean;
       },
     ) => {
       const run = await getRun(runId, { unsafeFullResultJson: true });

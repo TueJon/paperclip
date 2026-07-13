@@ -1335,6 +1335,38 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
     expect(failedRun?.errorCode).toBe("process_lost");
   });
 
+  it.skipIf(process.platform === "win32")(
+    "reaps a stale handle when the recorded child pid is dead but its process group is alive",
+    async () => {
+      const orphan = await spawnOrphanedProcessGroup();
+      cleanupPids.add(orphan.descendantPid);
+      expect(orphan.processPid).not.toBeNull();
+      expect(isPidAlive(orphan.processPid!)).toBe(false);
+      expect(isPidAlive(orphan.descendantPid)).toBe(true);
+
+      const { runId } = await seedRunFixture({
+        agentStatus: "idle",
+        processPid: orphan.processPid,
+        processGroupId: orphan.processGroupId,
+      });
+      runningProcesses.set(runId, {
+        child: { pid: orphan.processPid } as ChildProcess,
+        graceSec: 1,
+        processGroupId: orphan.processGroupId,
+      });
+      const heartbeat = heartbeatService(db);
+
+      const result = await heartbeat.reapOrphanedRuns();
+      expect(result).toEqual({ reaped: 1, runIds: [runId] });
+      expect(runningProcesses.has(runId)).toBe(false);
+      expect(await waitForPidExit(orphan.descendantPid, 2_000)).toBe(true);
+
+      const failedRun = await heartbeat.getRun(runId);
+      expect(failedRun).toMatchObject({ status: "failed", errorCode: "process_lost" });
+      expect(failedRun?.error).toContain("descendant process group");
+    },
+  );
+
   it("keeps a run with an in-memory handle alive when the recorded pid is still alive", async () => {
     // The handle-aware probe must not reap (or relabel as detached) a legitimately running run:
     // a present handle plus a live pid means the process is genuinely working.
