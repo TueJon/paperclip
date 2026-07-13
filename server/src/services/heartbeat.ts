@@ -11292,7 +11292,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
     const reaped: string[] = [];
 
     for (const { run, adapterType, adapterConfig } of activeRuns) {
-      if (runningProcesses.has(run.id) || activeRunExecutions.has(run.id)) continue;
+      const hasInMemoryHandle = runningProcesses.has(run.id) || activeRunExecutions.has(run.id);
 
       // Apply staleness threshold to avoid false positives
       if (staleThresholdMs > 0) {
@@ -11303,6 +11303,23 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
       const tracksLocalChild = isTrackedLocalChildProcessAdapter(adapterType);
       const processPidAlive = tracksLocalChild && run.processPid && isProcessAlive(run.processPid);
       const processGroupAlive = tracksLocalChild && run.processGroupId && isProcessGroupAlive(run.processGroupId);
+
+      if (hasInMemoryHandle) {
+        // A retained executor handle is only proof of liveness when the local
+        // child cannot be probed or its pid/process group is still alive. A
+        // descendant can otherwise keep stdout open after the recorded child
+        // dies, leaving both the promise and handle stuck indefinitely.
+        const canProbeLiveness = tracksLocalChild && (!!run.processPid || !!run.processGroupId);
+        if (!canProbeLiveness || processPidAlive || processGroupAlive) continue;
+
+        runningProcesses.delete(run.id);
+        activeRunExecutions.delete(run.id);
+        logger.warn(
+          { runId: run.id, processPid: run.processPid, processGroupId: run.processGroupId },
+          "dropping stale in-memory handle for dead-pid running run before reap",
+        );
+      }
+
       if (processPidAlive) {
         if (run.errorCode !== DETACHED_PROCESS_ERROR_CODE) {
           const detachedMessage = `Lost in-memory process handle, but child pid ${run.processPid} is still alive`;
