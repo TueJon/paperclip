@@ -68,6 +68,9 @@ jobs:
       - name: Test standalone package build concurrency
         run: node --test ./scripts/__tests__/build-standalone-concurrency.test.mjs
 
+      - name: Test commitperclip quality-gate scripts
+        run: node --test './.github/scripts/tests/*.test.mjs'
+
       - name: Validate release package manifest
         run: node ./scripts/release-package-map.mjs check
 

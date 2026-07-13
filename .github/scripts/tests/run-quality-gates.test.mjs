@@ -93,3 +93,44 @@ test('evaluateQualityGates: includes AI-attribution failures from PR commits', a
   assert.ok(result.failures.some(failure => failure.includes('AI-attribution trailer')));
   assert.ok(result.failures.some(failure => failure.includes('deadbeef1234')));
 });
+
+test('evaluateQualityGates: manual-sync PR keeps inherited lockfile and trailers, flags new ones', async () => {
+  const upstreamShas = new Set(['aaaaaaaaaaaa']);
+  const result = await evaluateQualityGates({
+    pr: {
+      title: 'chore: sync upstream master',
+      body: '',
+      commits: 2,
+      base: { ref: 'master' },
+    },
+    files: [
+      { filename: 'pnpm-lock.yaml', status: 'modified' },
+      { filename: 'src/example.ts', status: 'modified' },
+    ],
+    commits: [
+      {
+        sha: 'aaaaaaaaaaaa',
+        commit: { message: 'feat: upstream work\n\nCo-Authored-By: Claude <noreply@anthropic.com>' },
+      },
+      {
+        sha: 'ffffffffffff',
+        commit: { message: 'fix: conflict resolution\n\nCo-Authored-By: Claude <noreply@anthropic.com>' },
+      },
+    ],
+    author: 'tue-Jonas',
+    branch: 'manual-sync/TWX-1750-upstream-2026-07-13',
+    token: 'token',
+    repo: 'TueJon/paperclip',
+    prNumber: 95,
+    dependencyCheck: async () => ({ passed: true, informational: [] }),
+    upstreamAncestorCheck: async sha => upstreamShas.has(sha),
+  });
+
+  // Inherited upstream lockfile + trailer are exempt on manual-sync branches…
+  assert.ok(!result.failures.some(failure => failure.includes('pnpm-lock.yaml')));
+  assert.ok(!result.failures.some(failure => failure.includes('aaaaaaaaaaaa')));
+  // …but a trailer on a commit authored on the sync branch itself still fails.
+  assert.ok(result.failures.some(failure =>
+    failure.includes('AI-attribution trailer') && failure.includes('ffffffffffff')
+  ));
+});

@@ -23,6 +23,26 @@ test('fails when lockfile changed by regular user', () => {
   assert.ok(result.failures[0].includes('pnpm-lock.yaml'));
 });
 
+test('passes when lockfile changed on a manual-sync branch (inherited upstream refresh)', () => {
+  const result = checkLockfile(
+    makeFiles(['pnpm-lock.yaml']),
+    'tue-Jonas',
+    'manual-sync/TWX-1750-upstream-2026-07-13'
+  );
+  assert.deepEqual(result, { passed: true, failures: [] });
+});
+
+test('fails on branches that merely mention manual-sync without the prefix', () => {
+  assert.equal(
+    checkLockfile(makeFiles(['pnpm-lock.yaml']), 'tue-Jonas', 'feat/manual-sync/foo').passed,
+    false
+  );
+  assert.equal(
+    checkLockfile(makeFiles(['pnpm-lock.yaml']), 'tue-Jonas', 'manual-sync').passed,
+    false
+  );
+});
+
 test('fails when lockfile changed by bot on wrong branch', () => {
   const result = checkLockfile(
     makeFiles(['pnpm-lock.yaml']),
