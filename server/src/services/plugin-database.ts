@@ -318,7 +318,7 @@ function bindSql(statement: string, params: readonly unknown[] = []): SQL {
     // list ("ANY(($1))"), breaking `col = ANY($1)`; sql.param binds the array
     // as a single postgres array parameter (TWX-1850).
     const value = params[index - 1];
-    chunks.push(Array.isArray(value) ? sql.param(value) : sql`${value}`);
+    chunks.push(Array.isArray(value) ? sql`${sql.param(value)}` : sql`${value}`);
     seen.add(index);
     cursor = match.index! + match[0].length;
   }
