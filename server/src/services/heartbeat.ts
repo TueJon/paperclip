@@ -12093,9 +12093,17 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
     const taskSession = taskKey
       ? await getTaskSession(agent.companyId, agent.id, executionAdapterType, taskKey)
       : null;
-    const taskSessionDecodedParams = normalizeSessionParams(
-      sessionCodec.deserialize(taskSession?.sessionParamsJson ?? null),
-    );
+    // TWX: config freshness must read the RAW persisted session params. Adapter
+    // session codecs whitelist adapter-owned keys and strip the __paperclip*
+    // fingerprint metadata, so decoding first makes every run report
+    // "effective run configuration fingerprint metadata is missing" and start a
+    // fresh session (re-ingesting the full context; 2026-07-10 token-burn
+    // audit). The codec-decoded shape is still used for the actual adapter
+    // resume via previousSessionParams below. MERGE GUARD (TWX-1830): the
+    // 2026-07-13 upstream merge silently resolved this hunk back to
+    // sessionCodec.deserialize — when syncing upstream, keep the raw read here;
+    // heartbeat-session-fingerprint-twx.test.ts has a call-site tripwire.
+    const taskSessionRawParams = normalizeSessionParams(taskSession?.sessionParamsJson ?? null);
     const explicitResumeSessionParams = normalizeResumeParamsForAdapter(
       executionAdapterType,
       sessionCodec.deserialize(parseObject(context.resumeSessionParams)),
@@ -12490,7 +12498,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
     const sessionConfigFreshness = resolveTaskSessionConfigFreshness({
       hasTaskSession: taskSession != null,
       configuredModel,
-      taskSessionParams: taskSessionDecodedParams,
+      taskSessionParams: taskSessionRawParams,
       configMetadata: sessionConfigMetadata,
       wakeResetReason: wakeSessionResetReason,
       preserveLegacySessionWithoutConfigMetadata: acceptedPlanContinuationWake && !acceptedPlanWakeRoutingDecision,

@@ -267,3 +267,29 @@ describe("TWX master-runtime failover pins the cheap lane of the target runtime"
     })).toBe(config);
   });
 });
+
+// TWX-1830 merge tripwire: the 2026-07-13 upstream merge silently resolved the
+// freshness call site back to `sessionCodec.deserialize(...)`, stripping the
+// __paperclip* fingerprint metadata again (fp-missing 0% → 73-83% within one
+// restart). The pure-function tests above cannot catch a call-site revert, so
+// this test pins the source of heartbeat.ts itself: the freshness decision must
+// be fed RAW persisted params, never codec-decoded ones.
+describe("TWX-1830 call-site tripwire: freshness reads raw persisted params", () => {
+  it("resolveTaskSessionConfigFreshness is called with taskSessionRawParams built without a codec", async () => {
+    const { readFile } = await import("node:fs/promises");
+    const source = await readFile(
+      new URL("../services/heartbeat.ts", import.meta.url),
+      "utf8",
+    );
+
+    // The raw variable must exist and be built straight from the persisted row.
+    expect(source).toMatch(
+      /const taskSessionRawParams = normalizeSessionParams\(taskSession\?\.sessionParamsJson \?\? null\)/,
+    );
+    // The freshness input must be the raw params.
+    expect(source).toMatch(/taskSessionParams:\s*taskSessionRawParams/);
+    // The regressed shape must not come back: no codec-decoded variable feeding
+    // the freshness decision.
+    expect(source).not.toMatch(/taskSessionParams:\s*taskSessionDecodedParams/);
+  });
+});
