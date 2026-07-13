@@ -462,6 +462,52 @@ describeEmbeddedPostgres("plugin database namespaces", () => {
     expect(migrations).toHaveLength(1);
   });
 
+  it("binds array params as a single postgres array so ANY($1) works", async () => {
+    const pluginManifest = manifest();
+    const namespace = derivePluginDatabaseNamespace(pluginManifest.id);
+    const packageRoot = await createPluginPackage(
+      pluginManifest,
+      `
+      CREATE TABLE ${namespace}.delivery_rows (
+        delivery_key text PRIMARY KEY,
+        sent boolean NOT NULL DEFAULT false
+      );
+      `,
+    );
+    const pluginId = await installPluginRecord(pluginManifest);
+    const pluginDb = pluginDatabaseService(db);
+    await pluginDb.applyMigrations(pluginId, pluginManifest, packageRoot);
+
+    for (const key of ["a:1", "b:2", "c:3"]) {
+      await pluginDb.execute(
+        pluginId,
+        `INSERT INTO ${namespace}.delivery_rows (delivery_key) VALUES ($1)`,
+        [key],
+      );
+    }
+
+    const updated = await pluginDb.execute(
+      pluginId,
+      `UPDATE ${namespace}.delivery_rows SET sent = true WHERE delivery_key = ANY($1)`,
+      [["a:1", "b:2"]],
+    );
+    expect(updated.rowCount).toBe(2);
+
+    const single = await pluginDb.execute(
+      pluginId,
+      `UPDATE ${namespace}.delivery_rows SET sent = true WHERE delivery_key = ANY($1)`,
+      [["c:3"]],
+    );
+    expect(single.rowCount).toBe(1);
+
+    const rows = await pluginDb.query<{ delivery_key: string }>(
+      pluginId,
+      `SELECT delivery_key FROM ${namespace}.delivery_rows WHERE delivery_key = ANY($1) ORDER BY delivery_key`,
+      [["a:1", "c:3", "missing"]],
+    );
+    expect(rows.map((row) => row.delivery_key)).toEqual(["a:1", "c:3"]);
+  });
+
   it("rejects runtime writes to public core tables", async () => {
     const pluginManifest = manifest();
     const namespace = derivePluginDatabaseNamespace(pluginManifest.id);

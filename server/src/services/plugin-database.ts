@@ -314,7 +314,11 @@ function bindSql(statement: string, params: readonly unknown[] = []): SQL {
       throw new Error(`SQL placeholder $${match[1]} has no matching parameter`);
     }
     chunks.push(sql.raw(statement.slice(cursor, match.index)));
-    chunks.push(sql`${params[index - 1]}`);
+    // Interpolating an array into sql`` expands it into a parenthesized scalar
+    // list ("ANY(($1))"), breaking `col = ANY($1)`; sql.param binds the array
+    // as a single postgres array parameter (TWX-1850).
+    const value = params[index - 1];
+    chunks.push(Array.isArray(value) ? sql.param(value) : sql`${value}`);
     seen.add(index);
     cursor = match.index! + match[0].length;
   }
