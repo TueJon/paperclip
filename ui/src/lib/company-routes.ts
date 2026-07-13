@@ -13,6 +13,7 @@ export const BOARD_ROUTE_ROOTS: ReadonlySet<string> = new Set([
   "issues",
   "favourites",
   "research",
+  "cases",
   "routines",
   "pipelines",
   "review-queue",
