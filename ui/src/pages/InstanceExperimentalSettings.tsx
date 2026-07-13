@@ -4,13 +4,14 @@ import { AlertTriangle, Clock, FlaskConical, Play, Search } from "lucide-react";
 import type {
   InstanceExperimentalSettings,
   IssueGraphLivenessAutoRecoveryPreview,
-  MasterRuntimeFailoverSettings,
   PatchInstanceExperimentalSettings,
 } from "@paperclipai/shared";
 import { instanceSettingsApi } from "@/api/instanceSettings";
+import { getWorktreeInstanceId, isWorktreeRuntime } from "../lib/worktree-branding";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { queryKeys } from "../lib/queryKeys";
 import { ToggleSwitch } from "@/components/ui/toggle-switch";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
@@ -33,11 +34,41 @@ function formatRecoveryState(state: string) {
   return state.replace(/_/g, " ");
 }
 
-function formatRuntimeLimit(value: string | null) {
-  if (!value) return "Available";
-  const parsed = new Date(value);
-  if (Number.isNaN(parsed.getTime()) || parsed.getTime() <= Date.now()) return "Available";
-  return `Limited until ${parsed.toLocaleString()}`;
+type WorktreeRunExecutionDisplayState =
+  | { kind: "off" }
+  | { kind: "armed"; activatedAt: string }
+  | { kind: "fail_closed"; reason: "missing_cutoff" | "missing_instance_id" | "instance_mismatch" };
+
+/**
+ * Mirror of the server's `resolveWorktreeRunExecutionActivation` fail-closed
+ * ladder (server/src/services/instance-settings.ts) so the card never claims a
+ * copied/legacy row is arming execution. The derived fields are display-only —
+ * the PATCH the toggle sends still writes just the boolean.
+ */
+function resolveWorktreeRunExecutionDisplayState(
+  settings:
+    | Pick<
+        InstanceExperimentalSettings,
+        | "enableWorktreeRunExecution"
+        | "worktreeRunExecutionActivatedAt"
+        | "worktreeRunExecutionActivationInstanceId"
+      >
+    | undefined,
+  currentInstanceId: string | null,
+): WorktreeRunExecutionDisplayState {
+  if (settings?.enableWorktreeRunExecution !== true) return { kind: "off" };
+  if (!settings.worktreeRunExecutionActivatedAt) return { kind: "fail_closed", reason: "missing_cutoff" };
+  if (!currentInstanceId) return { kind: "fail_closed", reason: "missing_instance_id" };
+  if (settings.worktreeRunExecutionActivationInstanceId !== currentInstanceId) {
+    return { kind: "fail_closed", reason: "instance_mismatch" };
+  }
+  return { kind: "armed", activatedAt: settings.worktreeRunExecutionActivatedAt };
+}
+
+function formatActivationTimestamp(iso: string): string {
+  const parsed = new Date(iso);
+  if (Number.isNaN(parsed.getTime())) return iso;
+  return parsed.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
 }
 
 // PAP-11233: keep Conference Room code intact, but hide the user-facing opt-in for now.
@@ -178,6 +209,7 @@ export function InstanceExperimentalSettings() {
       queryClient.setQueryData(queryKeys.instance.experimentalSettings, updatedSettings);
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: queryKeys.instance.experimentalSettings }),
+        queryClient.invalidateQueries({ queryKey: ["built-in-agents"] }),
         queryClient.invalidateQueries({ queryKey: queryKeys.health }),
       ]);
     },
@@ -239,6 +271,12 @@ export function InstanceExperimentalSettings() {
     );
   }
 
+  const inWorktree = isWorktreeRuntime();
+  const enableWorktreeRunExecution = experimentalQuery.data?.enableWorktreeRunExecution === true;
+  const worktreeRunExecutionState = resolveWorktreeRunExecutionDisplayState(
+    experimentalQuery.data,
+    getWorktreeInstanceId(),
+  );
   const enableEnvironments = experimentalQuery.data?.enableEnvironments === true;
   const enableIsolatedWorkspaces = experimentalQuery.data?.enableIsolatedWorkspaces === true;
   // Streamlined left navigation is now the standard sidebar (PAP-12472); the
@@ -251,17 +289,14 @@ export function InstanceExperimentalSettings() {
   const enableTaskWatchdogs = experimentalQuery.data?.enableTaskWatchdogs === true;
   const enableCloudSync = experimentalQuery.data?.enableCloudSync === true;
   const enableExternalObjects = experimentalQuery.data?.enableExternalObjects === true;
+  const enableBuiltInAgents = experimentalQuery.data?.enableBuiltInAgents === true;
+  const enableDecisions = experimentalQuery.data?.enableDecisions === true;
   const enableGoalsSidebarLink = experimentalQuery.data?.enableGoalsSidebarLink === true;
+  const enableCases = experimentalQuery.data?.enableCases === true;
   const enableServerInfoDebugView = experimentalQuery.data?.enableServerInfoDebugView === true;
   const autoRestartDevServerWhenIdle = experimentalQuery.data?.autoRestartDevServerWhenIdle === true;
-  // TWB-305: defaults to enabled, so treat anything other than an explicit `false`
-  // as on (avoids a misleading "off" flash while the query is loading).
-  const enableTransientAgentErrorAutoClear =
-    experimentalQuery.data?.enableTransientAgentErrorAutoClear !== false;
   const enableIssueGraphLivenessAutoRecovery =
     experimentalQuery.data?.enableIssueGraphLivenessAutoRecovery === true;
-  const masterRuntimeFailover = experimentalQuery.data?.masterRuntimeFailover;
-  const masterRuntimeMode = masterRuntimeFailover?.mode ?? "auto";
   const lookbackHours =
     experimentalQuery.data?.issueGraphLivenessAutoRecoveryLookbackHours ?? 24;
   const parsedLookbackHours = Number.parseInt(lookbackHoursDraft, 10);
@@ -295,24 +330,6 @@ export function InstanceExperimentalSettings() {
       issueGraphLivenessAutoRecoveryLookbackHours: parsedLookbackHours,
     }, {
       onSuccess: () => runRecoveryMutation.mutate(parsedLookbackHours),
-    });
-  }
-
-  function updateMasterRuntimeFailover(patch: Partial<MasterRuntimeFailoverSettings>) {
-    const current = masterRuntimeFailover ?? {
-      mode: "auto" as const,
-      claudeLimitedUntil: null,
-      codexLimitedUntil: null,
-      activeRuntime: null,
-      reason: null,
-      updatedAt: null,
-    };
-    toggleMutation.mutate({
-      masterRuntimeFailover: {
-        ...current,
-        ...patch,
-        updatedAt: new Date().toISOString(),
-      },
     });
   }
 
@@ -350,59 +367,80 @@ export function InstanceExperimentalSettings() {
         </div>
       )}
 
-      <Card className="block p-5">
-        <div className="flex flex-col gap-4 md:flex-row md:items-start md:justify-between">
-          <div className="space-y-1.5">
-            <h2 className="text-sm font-semibold">Master Runtime Failover</h2>
-            <p className="max-w-2xl text-sm text-muted-foreground">
-              Route Claude and Codex agents through the active master runtime when one account is exhausted.
-            </p>
-            <div className="mt-2 grid gap-1 text-xs text-muted-foreground sm:grid-cols-2">
-              <div>Claude: {formatRuntimeLimit(masterRuntimeFailover?.claudeLimitedUntil ?? null)}</div>
-              <div>Codex: {formatRuntimeLimit(masterRuntimeFailover?.codexLimitedUntil ?? null)}</div>
-              <div>Active: {masterRuntimeFailover?.activeRuntime ?? "auto"}</div>
-              <div>Reason: {masterRuntimeFailover?.reason ?? "none"}</div>
-            </div>
-          </div>
-          <div className="space-y-2">
-            <div className="flex flex-wrap gap-2">
-              {[
-                ["auto", "Auto"],
-                ["force_claude", "Force Claude"],
-                ["force_codex", "Force Codex"],
-              ].map(([value, label]) => (
-                <Button
-                  key={value}
-                  type="button"
-                  variant={masterRuntimeMode === value ? "default" : "outline"}
-                  size="sm"
-                  onClick={() => updateMasterRuntimeFailover({ mode: value as MasterRuntimeFailoverSettings["mode"] })}
-                  disabled={toggleMutation.isPending}
-                >
-                  {label}
-                </Button>
-              ))}
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                onClick={() =>
-                  updateMasterRuntimeFailover({
-                    claudeLimitedUntil: null,
-                    codexLimitedUntil: null,
-                    activeRuntime: null,
-                    reason: "manual_clear",
-                  })
+      {inWorktree ? (
+        <Card className="block p-5">
+          <div className="flex flex-col gap-4">
+            <div className="flex items-start justify-between gap-4">
+              <div className="space-y-1.5">
+                <h2 className="text-sm font-semibold">Run tasks in this worktree</h2>
+                <p className="max-w-2xl text-sm text-muted-foreground">
+                  This is an isolated git-worktree preview instance. Turn this on to let the scheduler execute runs
+                  here. Only tasks created after enabling will run automatically — copied/pre-existing tasks stay
+                  parked. Toggling off and on resets the cutoff.
+                </p>
+              </div>
+              <ToggleSwitch
+                checked={enableWorktreeRunExecution}
+                onCheckedChange={(checked) =>
+                  toggleMutation.mutate({ enableWorktreeRunExecution: checked })
                 }
                 disabled={toggleMutation.isPending}
-              >
-                Clear Limits
-              </Button>
+                aria-label="Toggle worktree run execution setting"
+              />
             </div>
-            <p className="max-w-xs text-xs text-muted-foreground">
-              Force modes are instance-wide and bypass automatic limit protection until Auto is selected again.
+
+            {worktreeRunExecutionState.kind === "armed" ? (
+              <div className="flex items-center gap-2 rounded-md border border-emerald-500/30 bg-emerald-500/5 px-3 py-2 text-sm text-foreground">
+                <Play className="h-4 w-4 shrink-0 text-emerald-600" />
+                <span>
+                  Running tasks created after{" "}
+                  <span className="font-medium">
+                    {formatActivationTimestamp(worktreeRunExecutionState.activatedAt)}
+                  </span>
+                  .
+                </span>
+              </div>
+            ) : null}
+
+            {worktreeRunExecutionState.kind === "fail_closed" ? (
+              <div className="flex items-start gap-2 rounded-md border border-amber-500/30 bg-amber-500/5 px-3 py-2 text-sm">
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" />
+                <div className="space-y-0.5">
+                  <p className="font-medium text-foreground">Execution is suppressed — effectively off.</p>
+                  <p className="text-muted-foreground">
+                    {worktreeRunExecutionState.reason === "instance_mismatch"
+                      ? "This setting was armed in a different instance and copied here, so no tasks run automatically."
+                      : "This setting is missing its activation cutoff, so no tasks run automatically."}{" "}
+                    Toggle it off and back on to arm execution for tasks created here.
+                  </p>
+                </div>
+              </div>
+            ) : null}
+          </div>
+        </Card>
+      ) : null}
+
+      <Card className="block p-5">
+        <div className="flex items-start justify-between gap-4">
+          <div className="space-y-1.5">
+            <div className="flex items-center gap-2">
+              <h2 className="text-sm font-semibold">Cases</h2>
+              <Badge variant="secondary">Experimental</Badge>
+            </div>
+            <p className="max-w-2xl text-sm text-muted-foreground">
+              Durable work products (blog posts, tweet storms…) that tasks create and iterate on. Adds the
+              Cases tab and the agent case API.
+            </p>
+            <p className="max-w-2xl text-xs text-muted-foreground">
+              Turning Cases off hides the tab and blocks the case API; existing case data is kept.
             </p>
           </div>
+          <ToggleSwitch
+            checked={enableCases}
+            onCheckedChange={() => toggleMutation.mutate({ enableCases: !enableCases })}
+            disabled={toggleMutation.isPending}
+            aria-label="Toggle cases experimental setting"
+          />
         </div>
       </Card>
 
@@ -420,6 +458,24 @@ export function InstanceExperimentalSettings() {
             onCheckedChange={() => toggleMutation.mutate({ enableEnvironments: !enableEnvironments })}
             disabled={toggleMutation.isPending}
             aria-label="Toggle environments experimental setting"
+          />
+        </div>
+      </Card>
+
+      <Card className="block p-5">
+        <div className="flex items-start justify-between gap-4">
+          <div className="space-y-1.5">
+            <h2 className="text-sm font-semibold">Built-in Agents</h2>
+            <p className="max-w-2xl text-sm text-muted-foreground">
+              Show Paperclip-managed built-in agent surfaces, including built-in roster badges, the Built-in agents
+              tab, and built-in agent setup controls.
+            </p>
+          </div>
+          <ToggleSwitch
+            checked={enableBuiltInAgents}
+            onCheckedChange={() => toggleMutation.mutate({ enableBuiltInAgents: !enableBuiltInAgents })}
+            disabled={toggleMutation.isPending}
+            aria-label="Toggle built-in agents experimental setting"
           />
         </div>
       </Card>
@@ -459,6 +515,24 @@ export function InstanceExperimentalSettings() {
             onCheckedChange={() => toggleMutation.mutate({ enableExternalObjects: !enableExternalObjects })}
             disabled={toggleMutation.isPending}
             aria-label="Toggle external objects experimental setting"
+          />
+        </div>
+      </Card>
+
+      <Card className="block p-5">
+        <div className="flex items-start justify-between gap-4">
+          <div className="space-y-1.5">
+            <h2 className="text-sm font-semibold">Decisions</h2>
+            <p className="max-w-2xl text-sm text-muted-foreground">
+              Show the Decisions item in the main sidebar — the attention home that surfaces the tasks awaiting your
+              input — while the surface is still being evaluated.
+            </p>
+          </div>
+          <ToggleSwitch
+            checked={enableDecisions}
+            onCheckedChange={() => toggleMutation.mutate({ enableDecisions: !enableDecisions })}
+            disabled={toggleMutation.isPending}
+            aria-label="Toggle decisions experimental setting"
           />
         </div>
       </Card>
@@ -620,31 +694,6 @@ export function InstanceExperimentalSettings() {
             onCheckedChange={() => toggleMutation.mutate({ autoRestartDevServerWhenIdle: !autoRestartDevServerWhenIdle })}
             disabled={toggleMutation.isPending}
             aria-label="Toggle guarded dev-server auto-restart"
-          />
-        </div>
-      </Card>
-
-      <Card className="block p-5">
-        <div className="flex items-start justify-between gap-4">
-          <div className="space-y-1.5">
-            <h2 className="text-sm font-semibold">Auto-Clear Transient Agent Errors</h2>
-            <p className="max-w-2xl text-sm text-muted-foreground">
-              When an agent crashes on a transient failure (adapter process exit, upstream API hiccup, timeout) it is
-              parked in <code>error</code> and skipped by the scheduler until reset. With this on, the scheduler tick
-              returns such agents to a schedulable <code>idle</code> state after a bounded backoff (2m → 10m → 30m → 2h),
-              with a capped retry budget so a genuinely broken agent stops thrashing. Hard failures are never
-              auto-cleared and stay <code>error</code> for human attention.
-            </p>
-          </div>
-          <ToggleSwitch
-            checked={enableTransientAgentErrorAutoClear}
-            onCheckedChange={() =>
-              toggleMutation.mutate({
-                enableTransientAgentErrorAutoClear: !enableTransientAgentErrorAutoClear,
-              })
-            }
-            disabled={toggleMutation.isPending}
-            aria-label="Toggle transient agent error auto-clear"
           />
         </div>
       </Card>

@@ -14,8 +14,6 @@ import {
   executionWorkspaces,
   heartbeatRuns,
   instanceSettings,
-  issueComments,
-  issueDocuments,
   issueInboxArchives,
   issueReadStates,
   issues,
@@ -31,7 +29,6 @@ import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
-import { documentService } from "../services/documents.ts";
 import { issueService } from "../services/issues.ts";
 import { instanceSettingsService } from "../services/instance-settings.ts";
 import * as providerRegistry from "../secrets/provider-registry.ts";
@@ -77,10 +74,6 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
     await db.delete(companySecretVersions);
     await db.delete(companySecrets);
     await db.delete(heartbeatRuns);
-    await db.delete(issueDocuments);
-    await db.delete(issueComments);
-    await db.delete(documentRevisions);
-    await db.delete(documents);
     await db.delete(issues);
     await db.delete(executionWorkspaces);
     await db.delete(projectWorkspaces);
@@ -95,6 +88,7 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
   });
 
   async function seedFixture(opts?: {
+    runtimeEnv?: Record<string, string | undefined>;
     wakeup?: (
       agentId: string,
       wakeupOpts: {
@@ -154,6 +148,7 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
     });
 
     const svc = routineService(db, {
+      runtimeEnv: opts?.runtimeEnv,
       heartbeat: {
         wakeup: async (wakeupAgentId, wakeupOpts) => {
           wakeups.push({ agentId: wakeupAgentId, opts: wakeupOpts });
@@ -211,6 +206,38 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
     return { companyId, agentId, issueSvc, projectId, routine, svc, wakeups };
   }
 
+  async function armWorktreeExecution(cutoff: Date, instanceId = "worktree-routines-test") {
+    await db.insert(instanceSettings).values({
+      singletonKey: "default",
+      general: {},
+      experimental: {
+        enableWorktreeRunExecution: true,
+        worktreeRunExecutionActivatedAt: cutoff.toISOString(),
+        worktreeRunExecutionActivationInstanceId: instanceId,
+      },
+    });
+  }
+
+  async function insertDispatchedRun(input: {
+    companyId: string;
+    routineId: string;
+    triggeredAt: Date;
+    source?: "schedule" | "manual" | "api" | "webhook";
+  }) {
+    return db
+      .insert(routineRuns)
+      .values({
+        companyId: input.companyId,
+        routineId: input.routineId,
+        source: input.source ?? "schedule",
+        status: "completed",
+        triggeredAt: input.triggeredAt,
+        completedAt: input.triggeredAt,
+      })
+      .returning()
+      .then((rows) => rows[0]!);
+  }
+
   it("filters listed routines by project", async () => {
     const { companyId, agentId, projectId, routine, svc } = await seedFixture();
     const otherProjectId = randomUUID();
@@ -242,6 +269,223 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
 
     expect(projectRoutines.map((entry) => entry.id)).toEqual([routine.id]);
     expect(allRoutines.map((entry) => entry.id)).toEqual(expect.arrayContaining([routine.id, otherRoutine.id]));
+  });
+
+  it("defaults activity gates to always at company scope", async () => {
+    const { routine } = await seedFixture();
+
+    expect(routine.activityGatePolicy).toBe("always");
+    expect(routine.activityGateScope).toBe("company");
+  });
+
+  it("fires an activity gate for a routine that has never dispatched", async () => {
+    const { routine, svc } = await seedFixture();
+
+    await expect(svc.evaluateActivityGate(routine, new Date())).resolves.toEqual({
+      fire: true,
+      windowStart: null,
+      matchedActivity: null,
+    });
+  });
+
+  it("excludes activity from heartbeat runs executing the routine's own issue", async () => {
+    const { agentId, companyId, projectId, routine, svc } = await seedFixture();
+    const windowStart = new Date(Date.now() - 60_000);
+    const now = new Date();
+    await insertDispatchedRun({ companyId, routineId: routine.id, triggeredAt: windowStart });
+    const issueId = randomUUID();
+    const runId = randomUUID();
+    await db.insert(issues).values({
+      id: issueId,
+      companyId,
+      projectId,
+      title: "Routine execution",
+      originKind: "routine_execution",
+      originId: routine.id,
+    });
+    await db.insert(heartbeatRuns).values({
+      id: runId,
+      companyId,
+      agentId,
+      status: "completed",
+      contextSnapshot: { issueId },
+    });
+    await db.insert(activityLog).values({
+      companyId,
+      actorType: "agent",
+      actorId: agentId,
+      agentId,
+      runId,
+      action: "issue.comment_added",
+      entityType: "issue",
+      entityId: issueId,
+      createdAt: new Date(windowStart.getTime() + 1_000),
+    });
+
+    await expect(svc.evaluateActivityGate(routine, now)).resolves.toMatchObject({
+      fire: false,
+      windowStart,
+      matchedActivity: null,
+    });
+  });
+
+  it("fires for another agent running a child of the routine issue", async () => {
+    const { agentId, companyId, projectId, routine, svc } = await seedFixture();
+    const windowStart = new Date(Date.now() - 60_000);
+    const now = new Date();
+    await insertDispatchedRun({ companyId, routineId: routine.id, triggeredAt: windowStart });
+    const otherAgentId = randomUUID();
+    await db.insert(agents).values({
+      id: otherAgentId,
+      companyId,
+      name: "Worker",
+      role: "engineer",
+      status: "active",
+      adapterType: "codex_local",
+      adapterConfig: {},
+      runtimeConfig: {},
+      permissions: {},
+    });
+    const routineIssueId = randomUUID();
+    const childIssueId = randomUUID();
+    await db.insert(issues).values([
+      {
+        id: routineIssueId,
+        companyId,
+        projectId,
+        title: "Routine execution",
+        originKind: "routine_execution",
+        originId: routine.id,
+      },
+      {
+        id: childIssueId,
+        companyId,
+        projectId,
+        parentId: routineIssueId,
+        title: "Delegated child",
+      },
+    ]);
+    const childRunId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: childRunId,
+      companyId,
+      agentId: otherAgentId,
+      status: "running",
+      contextSnapshot: { issueId: childIssueId },
+    });
+    const [activity] = await db.insert(activityLog).values({
+      companyId,
+      actorType: "agent",
+      actorId: otherAgentId,
+      agentId: otherAgentId,
+      runId: childRunId,
+      action: "issue.checkout",
+      entityType: "issue",
+      entityId: childIssueId,
+      createdAt: new Date(windowStart.getTime() + 1_000),
+    }).returning();
+
+    await expect(svc.evaluateActivityGate(routine, now)).resolves.toMatchObject({
+      fire: true,
+      windowStart,
+      matchedActivity: { id: activity!.id },
+    });
+    expect(agentId).not.toBe(otherAgentId);
+  });
+
+  it("fires for a human comment and ignores pure-read activity", async () => {
+    const { companyId, projectId, routine, svc } = await seedFixture();
+    const windowStart = new Date(Date.now() - 60_000);
+    const now = new Date();
+    await insertDispatchedRun({ companyId, routineId: routine.id, triggeredAt: windowStart });
+    const issueId = randomUUID();
+    await db.insert(issues).values({ id: issueId, companyId, projectId, title: "Board task" });
+    await db.insert(activityLog).values([
+      {
+        companyId,
+        actorType: "user",
+        actorId: "user-1",
+        action: "issue.read_marked",
+        entityType: "issue",
+        entityId: issueId,
+        createdAt: new Date(windowStart.getTime() + 1_000),
+      },
+      {
+        companyId,
+        actorType: "user",
+        actorId: "user-1",
+        action: "issue.comment_added",
+        entityType: "issue",
+        entityId: issueId,
+        createdAt: new Date(windowStart.getTime() + 2_000),
+      },
+    ]);
+
+    await expect(svc.evaluateActivityGate(routine, now)).resolves.toMatchObject({
+      fire: true,
+      matchedActivity: { action: "issue.comment_added" },
+    });
+
+    await db.delete(activityLog);
+    await db.insert(activityLog).values([
+      {
+        companyId,
+        actorType: "user",
+        actorId: "user-1",
+        action: "issue.read_marked",
+        entityType: "issue",
+        entityId: issueId,
+        createdAt: new Date(windowStart.getTime() + 1_000),
+      },
+      {
+        companyId,
+        actorType: "user",
+        actorId: "user-1",
+        action: "issue.inbox_archived",
+        entityType: "issue",
+        entityId: issueId,
+        createdAt: new Date(windowStart.getTime() + 2_000),
+      },
+    ]);
+
+    await expect(svc.evaluateActivityGate(routine, now)).resolves.toMatchObject({ fire: false });
+  });
+
+  it("limits project-scoped gates to activity in the routine project", async () => {
+    const { companyId, projectId, routine, svc } = await seedFixture();
+    const otherProjectId = randomUUID();
+    await db.insert(projects).values({ id: otherProjectId, companyId, name: "Other", status: "in_progress" });
+    const windowStart = new Date(Date.now() - 60_000);
+    const now = new Date();
+    await insertDispatchedRun({ companyId, routineId: routine.id, triggeredAt: windowStart });
+    const [otherIssue, ownIssue] = [randomUUID(), randomUUID()];
+    await db.insert(issues).values([
+      { id: otherIssue, companyId, projectId: otherProjectId, title: "Other project" },
+      { id: ownIssue, companyId, projectId, title: "Routine project" },
+    ]);
+    const projectRoutine = { ...routine, activityGateScope: "project" };
+    await db.insert(activityLog).values({
+      companyId,
+      actorType: "user",
+      actorId: "user-1",
+      action: "issue.comment_added",
+      entityType: "issue",
+      entityId: otherIssue,
+      createdAt: new Date(windowStart.getTime() + 1_000),
+    });
+
+    await expect(svc.evaluateActivityGate(projectRoutine, now)).resolves.toMatchObject({ fire: false });
+
+    await db.insert(activityLog).values({
+      companyId,
+      actorType: "user",
+      actorId: "user-1",
+      action: "issue.comment_added",
+      entityType: "issue",
+      entityId: ownIssue,
+      createdAt: new Date(windowStart.getTime() + 2_000),
+    });
+    await expect(svc.evaluateActivityGate(projectRoutine, now)).resolves.toMatchObject({ fire: true });
   });
 
   it("creates a fresh execution issue when the previous routine issue is open but idle", async () => {
@@ -289,149 +533,6 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
     expect(routineIssues).toHaveLength(2);
     expect(routineIssues.map((issue) => issue.id)).toContain(previousIssue.id);
     expect(routineIssues.map((issue) => issue.id)).toContain(run.linkedIssueId);
-  });
-
-  // TWB-2930: watchdog for runs that finalized to `issue_created` but whose
-  // execution issue never had an agent dispatched (silent dispatch stall).
-  async function seedStaleIssueCreatedRun(opts: {
-    companyId: string;
-    issueSvc: ReturnType<typeof issueService>;
-    routine: Awaited<ReturnType<ReturnType<typeof routineService>["create"]>>;
-    runUpdatedAt: Date;
-    issueStatus?: string;
-  }) {
-    const runId = randomUUID();
-    const issue = await opts.issueSvc.create(opts.companyId, {
-      projectId: opts.routine.projectId,
-      title: opts.routine.title,
-      description: opts.routine.description,
-      status: opts.issueStatus ?? "todo",
-      priority: opts.routine.priority,
-      assigneeAgentId: opts.routine.assigneeAgentId,
-      originKind: "routine_execution",
-      originId: opts.routine.id,
-      originRunId: runId,
-    });
-    await db.insert(routineRuns).values({
-      id: runId,
-      companyId: opts.companyId,
-      routineId: opts.routine.id,
-      triggerId: null,
-      source: "schedule",
-      status: "issue_created",
-      triggeredAt: opts.runUpdatedAt,
-      linkedIssueId: issue.id,
-      updatedAt: opts.runUpdatedAt,
-    });
-    return { runId, issue };
-  }
-
-  it("re-dispatches a stale issue_created run, then is idempotent once a live run exists", async () => {
-    const { companyId, issueSvc, routine, svc, wakeups } = await seedFixture();
-    // 4 min old: past the 3-min re-dispatch threshold, under the 6-min escalate threshold.
-    const { runId } = await seedStaleIssueCreatedRun({
-      companyId,
-      issueSvc,
-      routine,
-      runUpdatedAt: new Date(Date.now() - 4 * 60 * 1000),
-    });
-
-    const first = await svc.sweepStaleIssueCreatedRuns();
-    expect(first.redispatched).toBe(1);
-    expect(first.escalated).toBe(0);
-    expect(wakeups).toHaveLength(1);
-    expect(wakeups[0]?.opts.reason).toBe("routine_execution_redispatch");
-
-    // The harness wakeup created a queued heartbeat run for the issue; the run is
-    // still issue_created (waiting for the agent to drive it), and a second sweep
-    // must NOT re-dispatch again because a live run now exists.
-    const runAfter = await db
-      .select({ status: routineRuns.status })
-      .from(routineRuns)
-      .where(eq(routineRuns.id, runId))
-      .then((rows) => rows[0]);
-    expect(runAfter?.status).toBe("issue_created");
-
-    const second = await svc.sweepStaleIssueCreatedRuns();
-    expect(second.redispatched).toBe(0);
-    expect(second.escalated).toBe(0);
-    expect(wakeups).toHaveLength(1);
-  });
-
-  it("escalates and fails a run stuck at issue_created with no agent ever dispatched", async () => {
-    const { companyId, issueSvc, routine, svc, wakeups } = await seedFixture();
-    // 7 min old: past the 6-min escalate threshold.
-    const { runId, issue } = await seedStaleIssueCreatedRun({
-      companyId,
-      issueSvc,
-      routine,
-      runUpdatedAt: new Date(Date.now() - 7 * 60 * 1000),
-    });
-
-    const result = await svc.sweepStaleIssueCreatedRuns();
-    expect(result.escalated).toBe(1);
-    expect(result.redispatched).toBe(0);
-    expect(wakeups).toHaveLength(0);
-
-    const runAfter = await db
-      .select({ status: routineRuns.status, failureReason: routineRuns.failureReason })
-      .from(routineRuns)
-      .where(eq(routineRuns.id, runId))
-      .then((rows) => rows[0]);
-    expect(runAfter?.status).toBe("failed");
-    expect(runAfter?.failureReason).toContain("no agent ever dispatched");
-
-    const comments = await issueSvc.listComments(issue.id);
-    const systemComment = comments.find((c) => c.body.includes("Routine execution watchdog"));
-    expect(systemComment).toBeTruthy();
-    expect(systemComment?.authorType).toBe("system");
-  });
-
-  it("reconciles a stale issue_created run whose issue already completed", async () => {
-    const { companyId, issueSvc, routine, svc } = await seedFixture();
-    const { runId } = await seedStaleIssueCreatedRun({
-      companyId,
-      issueSvc,
-      routine,
-      runUpdatedAt: new Date(Date.now() - 10 * 60 * 1000),
-      issueStatus: "done",
-    });
-
-    const result = await svc.sweepStaleIssueCreatedRuns();
-    expect(result.reconciled).toBe(1);
-    expect(result.escalated).toBe(0);
-
-    const runAfter = await db
-      .select({ status: routineRuns.status })
-      .from(routineRuns)
-      .where(eq(routineRuns.id, runId))
-      .then((rows) => rows[0]);
-    expect(runAfter?.status).toBe("completed");
-  });
-
-  it("leaves a stale run alone when an agent already engaged the issue", async () => {
-    const { agentId, companyId, issueSvc, routine, svc, wakeups } = await seedFixture();
-    const { runId, issue } = await seedStaleIssueCreatedRun({
-      companyId,
-      issueSvc,
-      routine,
-      runUpdatedAt: new Date(Date.now() - 7 * 60 * 1000),
-    });
-    // An agent posted a comment, so this is a stalled-agent case (owned by the
-    // heartbeat reconcilers), not a missed dispatch.
-    await issueSvc.addComment(issue.id, "working on it", { agentId });
-
-    const result = await svc.sweepStaleIssueCreatedRuns();
-    expect(result.escalated).toBe(0);
-    expect(result.redispatched).toBe(0);
-    expect(wakeups).toHaveLength(0);
-
-    const runAfter = await db
-      .select({ status: routineRuns.status })
-      .from(routineRuns)
-      .where(eq(routineRuns.id, runId))
-      .then((rows) => rows[0]);
-    expect(runAfter?.status).toBe("issue_created");
   });
 
   it("creates draft routines without a project or default assignee", async () => {
@@ -1896,121 +1997,78 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
     expect(run.status).toBe("issue_created");
   });
 
-  it("reads a run verdict back with the webhook secret: pending until a verdict document exists, then ready", async () => {
-    const { routine, svc } = await seedFixture();
-    const { trigger, secretMaterial } = await svc.createTrigger(
+  it("records suppressed automatic runs when worktree execution is disabled while allowing manual runs", async () => {
+    const runtimeEnv = { PAPERCLIP_IN_WORKTREE: "yes", PAPERCLIP_INSTANCE_ID: "worktree-routines-test" };
+    const { companyId, routine, svc } = await seedFixture({ runtimeEnv });
+    const { trigger: scheduleTrigger } = await svc.createTrigger(
       routine.id,
-      { kind: "webhook", signingMode: "github_hmac" },
+      { kind: "schedule", cronExpression: "0 0 * * *", timezone: "UTC" },
       {},
     );
+    const { trigger: webhookTrigger } = await svc.createTrigger(
+      routine.id,
+      { kind: "webhook", signingMode: "none" },
+      {},
+    );
+    const pastDue = new Date("2020-01-01T00:00:00.000Z");
+    await db.update(routineTriggers).set({ nextRunAt: pastDue }).where(eq(routineTriggers.id, scheduleTrigger.id));
 
-    const payload = { action: "opened", pull_request: { number: 7 } };
-    const rawBody = Buffer.from(JSON.stringify(payload));
-    const signature = `sha256=${createHmac("sha256", secretMaterial!.webhookSecret).update(rawBody).digest("hex")}`;
-    const run = await svc.firePublicTrigger(trigger.publicId!, {
-      hubSignatureHeader: signature,
-      rawBody,
-      payload,
-    });
-    expect(run.linkedIssueId).toBeTruthy();
+    expect(await svc.tickScheduledTriggers(new Date())).toEqual({ triggered: 0 });
+    const webhookRun = await svc.firePublicTrigger(webhookTrigger.publicId!, { payload: { event: "created" } });
+    expect(webhookRun).toMatchObject({ source: "webhook", status: "skipped", failureReason: "worktree_execution_cutoff" });
 
-    const authorizationHeader = `Bearer ${secretMaterial!.webhookSecret}`;
+    const manualRun = await svc.runRoutine(routine.id, { source: "manual" });
+    expect(manualRun.status).toBe("issue_created");
 
-    const pending = await svc.readPublicTriggerVerdict(trigger.publicId!, run.linkedIssueId!, {
-      authorizationHeader,
-    });
-    expect(pending).toEqual({ status: "pending", verdict: null, error: null });
-
-    await documentService(db).upsertIssueDocument({
-      issueId: run.linkedIssueId!,
-      key: "verdict",
-      format: "markdown",
-      body: "verdict: ✅ ship it\n\nNo blocking findings.",
-    });
-
-    const ready = await svc.readPublicTriggerVerdict(trigger.publicId!, run.linkedIssueId!, {
-      authorizationHeader,
-    });
-    expect(ready.status).toBe("ready");
-    expect(ready.verdict?.body).toContain("ship it");
-    expect(ready.error).toBeNull();
+    const automatedRuns = await db.select().from(routineRuns).where(eq(routineRuns.routineId, routine.id));
+    expect(automatedRuns.filter((run) => run.failureReason === "worktree_execution_cutoff")).toHaveLength(2);
+    expect(automatedRuns.filter((run) => run.linkedIssueId)).toHaveLength(1);
+    const scheduleAfter = await db.select().from(routineTriggers).where(eq(routineTriggers.id, scheduleTrigger.id)).then((rows) => rows[0]);
+    expect(scheduleAfter!.nextRunAt!.getTime()).toBeGreaterThan(pastDue.getTime());
+    expect((await db.select().from(issues).where(eq(issues.companyId, companyId))).filter((issue) => issue.originKind === "routine_execution")).toHaveLength(1);
   });
 
-  it("rejects the verdict endpoint when the webhook secret is wrong", async () => {
-    const { routine, svc } = await seedFixture();
-    const { trigger, secretMaterial } = await svc.createTrigger(
-      routine.id,
-      { kind: "webhook", signingMode: "github_hmac" },
-      {},
-    );
-
-    const payload = { ok: true };
-    const rawBody = Buffer.from(JSON.stringify(payload));
-    const signature = `sha256=${createHmac("sha256", secretMaterial!.webhookSecret).update(rawBody).digest("hex")}`;
-    const run = await svc.firePublicTrigger(trigger.publicId!, {
-      hubSignatureHeader: signature,
-      rawBody,
-      payload,
-    });
-
-    await expect(
-      svc.readPublicTriggerVerdict(trigger.publicId!, run.linkedIssueId!, {
-        authorizationHeader: "Bearer not-the-real-secret-value",
-      }),
-    ).rejects.toThrow();
-  });
-
-  it("404s the verdict endpoint for an issue belonging to a different routine", async () => {
-    const { companyId, agentId, issueSvc, routine, svc } = await seedFixture();
-    const { trigger, secretMaterial } = await svc.createTrigger(
-      routine.id,
-      { kind: "webhook", signingMode: "github_hmac" },
-      {},
-    );
-    const authorizationHeader = `Bearer ${secretMaterial!.webhookSecret}`;
-
-    const otherRoutine = await svc.create(
-      companyId,
-      {
-        projectId: routine.projectId,
-        goalId: null,
-        parentIssueId: null,
-        title: "other routine",
-        description: null,
-        assigneeAgentId: agentId,
-        priority: "medium",
-        status: "active",
-        concurrencyPolicy: "coalesce_if_active",
-        catchUpPolicy: "skip_missed",
-      },
-      {},
-    );
-    const foreignRunId = randomUUID();
-    const foreignIssue = await issueSvc.create(companyId, {
-      projectId: routine.projectId,
-      title: "foreign execution issue",
+  it("dispatches only post-cutoff scheduled routines in an armed worktree", async () => {
+    const runtimeEnv = { PAPERCLIP_IN_WORKTREE: "true", PAPERCLIP_INSTANCE_ID: "worktree-routines-test" };
+    const { companyId, agentId, projectId, routine: oldRoutine, svc } = await seedFixture({ runtimeEnv });
+    const cutoff = new Date("2025-01-01T00:00:00.000Z");
+    await armWorktreeExecution(cutoff);
+    const newRoutine = await svc.create(companyId, {
+      projectId,
+      goalId: null,
+      parentIssueId: null,
+      title: "new routine",
       description: null,
-      status: "todo",
-      priority: "medium",
       assigneeAgentId: agentId,
-      originKind: "routine_execution",
-      originId: otherRoutine.id,
-      originRunId: foreignRunId,
-    });
-    await db.insert(routineRuns).values({
-      id: foreignRunId,
-      companyId,
-      routineId: otherRoutine.id,
-      triggerId: null,
-      source: "manual",
-      status: "issue_created",
-      triggeredAt: new Date(),
-      linkedIssueId: foreignIssue.id,
-    });
+      priority: "medium",
+      status: "active",
+      concurrencyPolicy: "coalesce_if_active",
+      catchUpPolicy: "skip_missed",
+    }, {});
+    await db.update(routines).set({ createdAt: new Date("2024-12-31T23:59:59.000Z") }).where(eq(routines.id, oldRoutine.id));
+    await db.update(routines).set({ createdAt: new Date("2025-01-01T00:00:01.000Z") }).where(eq(routines.id, newRoutine.id));
+    const { trigger: oldTrigger } = await svc.createTrigger(oldRoutine.id, { kind: "schedule", cronExpression: "0 0 * * *", timezone: "UTC" }, {});
+    const { trigger: newTrigger } = await svc.createTrigger(newRoutine.id, { kind: "schedule", cronExpression: "0 0 * * *", timezone: "UTC" }, {});
+    await db.update(routineTriggers).set({ nextRunAt: new Date("2020-01-01T00:00:00.000Z") }).where(eq(routineTriggers.id, oldTrigger.id));
+    await db.update(routineTriggers).set({ nextRunAt: new Date("2020-01-01T00:00:00.000Z") }).where(eq(routineTriggers.id, newTrigger.id));
 
-    await expect(
-      svc.readPublicTriggerVerdict(trigger.publicId!, foreignIssue.id, { authorizationHeader }),
-    ).rejects.toThrow();
+    expect(await svc.tickScheduledTriggers(new Date())).toEqual({ triggered: 1 });
+    const oldRuns = await db.select().from(routineRuns).where(eq(routineRuns.routineId, oldRoutine.id));
+    expect(oldRuns).toMatchObject([{ status: "skipped", failureReason: "worktree_execution_cutoff", linkedIssueId: null }]);
+    const newRuns = await db.select().from(routineRuns).where(eq(routineRuns.routineId, newRoutine.id));
+    expect(newRuns).toMatchObject([{ status: "issue_created" }]);
+  });
+
+  it("applies the armed cutoff to webhook dispatch but not manual API runs", async () => {
+    const runtimeEnv = { PAPERCLIP_IN_WORKTREE: "true", PAPERCLIP_INSTANCE_ID: "worktree-routines-test" };
+    const { routine, svc } = await seedFixture({ runtimeEnv });
+    await armWorktreeExecution(new Date("2025-01-01T00:00:00.000Z"));
+    await db.update(routines).set({ createdAt: new Date("2024-12-31T23:59:59.000Z") }).where(eq(routines.id, routine.id));
+    const { trigger } = await svc.createTrigger(routine.id, { kind: "webhook", signingMode: "none" }, {});
+
+    const webhookRun = await svc.firePublicTrigger(trigger.publicId!, { payload: { event: "created" } });
+    expect(webhookRun).toMatchObject({ status: "skipped", failureReason: "worktree_execution_cutoff", linkedIssueId: null });
+    expect((await svc.runRoutine(routine.id, { source: "api" })).status).toBe("issue_created");
   });
 
   it("suppresses scheduled ticks while the routine project is paused, then resumes when unpaused", async () => {
@@ -2095,5 +2153,73 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
       .where(eq(routineRuns.routineId, routine.id));
     expect(runsAfterResume).toHaveLength(2);
     expect(runsAfterResume.some((run) => run.status === "issue_created")).toBe(true);
+  });
+
+  it("skips a gated scheduled tick when quiet without advancing the activity window", async () => {
+    const { companyId, routine, svc } = await seedFixture();
+    await db.update(routines).set({
+      activityGatePolicy: "require_external_activity",
+    }).where(eq(routines.id, routine.id));
+    const gatedRoutine = { ...routine, activityGatePolicy: "require_external_activity" };
+    const { trigger } = await svc.createTrigger(routine.id, {
+      kind: "schedule",
+      cronExpression: "* * * * *",
+      timezone: "UTC",
+    }, {});
+    const firstTick = new Date();
+    await db.update(routineTriggers).set({ nextRunAt: new Date(firstTick.getTime() - 1_000) }).where(eq(routineTriggers.id, trigger.id));
+
+    expect(await svc.tickScheduledTriggers(firstTick)).toEqual({ triggered: 1 });
+    const [firstRun] = await db.select().from(routineRuns).where(eq(routineRuns.routineId, routine.id));
+    expect(firstRun?.status).toBe("issue_created");
+
+    const quietTick = new Date(firstTick.getTime() + 60_000);
+    await db.update(routineTriggers).set({ nextRunAt: new Date(quietTick.getTime() - 1_000) }).where(eq(routineTriggers.id, trigger.id));
+    expect(await svc.tickScheduledTriggers(quietTick)).toEqual({ triggered: 0 });
+
+    const runsAfterQuietTick = await db.select().from(routineRuns).where(eq(routineRuns.routineId, routine.id));
+    const quietRun = runsAfterQuietTick.find((run) => run.failureReason === "no_external_activity");
+    expect(quietRun).toMatchObject({
+      status: "skipped",
+      source: "schedule",
+      linkedIssueId: null,
+      triggerPayload: {
+        activityGate: {
+          verdict: "quiet",
+          windowStart: firstRun!.triggeredAt.toISOString(),
+          matchedActivityId: null,
+        },
+      },
+    });
+
+    const activityAt = new Date(firstRun!.triggeredAt.getTime() + 30_000);
+    await db.insert(activityLog).values({
+      companyId,
+      actorType: "user",
+      actorId: "user-1",
+      action: "issue.comment_added",
+      entityType: "issue",
+      entityId: firstRun!.linkedIssueId!,
+      createdAt: activityAt,
+    });
+    await db.update(issues).set({ status: "done", completedAt: activityAt }).where(eq(issues.id, firstRun!.linkedIssueId!));
+    const resumedTick = new Date(quietTick.getTime() + 60_000);
+    await db.update(routineTriggers).set({ nextRunAt: new Date(resumedTick.getTime() - 1_000) }).where(eq(routineTriggers.id, trigger.id));
+
+    await expect(svc.evaluateActivityGate(gatedRoutine, resumedTick)).resolves.toMatchObject({
+      fire: true,
+      windowStart: firstRun!.triggeredAt,
+    });
+    expect(await svc.tickScheduledTriggers(resumedTick)).toEqual({ triggered: 1 });
+  });
+
+  it("bypasses the activity gate for webhook dispatches", async () => {
+    const { routine, svc } = await seedFixture();
+    await db.update(routines).set({ activityGatePolicy: "require_external_activity" }).where(eq(routines.id, routine.id));
+    const { trigger } = await svc.createTrigger(routine.id, { kind: "webhook", signingMode: "none" }, {});
+
+    const run = await svc.firePublicTrigger(trigger.publicId!, { payload: { source: "test" } });
+
+    expect(run).toMatchObject({ source: "webhook", status: "issue_created" });
   });
 });

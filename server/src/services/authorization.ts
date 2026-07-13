@@ -17,6 +17,7 @@ import type {
   CrossCompanyAgentGrantCapability,
   PermissionKey,
   PrincipalType,
+  SkillTestAgentKeyScope,
   TaskBridgeAgentKeyScope,
 } from "@paperclipai/shared";
 import { LOW_TRUST_REVIEW_PRESET, extractAgentMentionIds, isUuidLike, type LowTrustBoundary } from "@paperclipai/shared";
@@ -58,6 +59,7 @@ export type AuthorizationAction =
   | PermissionKey
   | "agent_config:read"
   | "agent_config:update"
+  | "skill_config:update"
   | "agent:read"
   | "agent:wake"
   | "company_scope:read"
@@ -97,6 +99,8 @@ export type AuthorizationDecision = {
     | "allow_instance_admin"
     | "allow_explicit_grant"
     | "allow_cross_company_grant"
+    | "allow_direct_change"
+    | "allow_consented_change"
     | "allow_legacy_agent_creator"
     | "allow_issue_mention_grant"
     | "allow_self"
@@ -109,6 +113,8 @@ export type AuthorizationDecision = {
     | "deny_company_boundary"
     | "deny_missing_membership"
     | "deny_missing_grant"
+    | "deny_missing_consent"
+    | "deny_no_grant"
     | "deny_policy_restricted"
     | "deny_low_trust_boundary"
     | "deny_scope"
@@ -137,7 +143,9 @@ function companyIdForResource(resource: AuthorizationResource) {
 }
 
 function permissionForAction(action: AuthorizationAction): PermissionKey | null {
-  if (action === "agent_config:read" || action === "agent_config:update") return "agents:create";
+  if (action === "agent_config:read" || action === "agent_config:update" || action === "skill_config:update") {
+    return null;
+  }
   if (
     action === "agent:read" ||
     action === "agent:wake" ||
@@ -153,22 +161,6 @@ function permissionForAction(action: AuthorizationAction): PermissionKey | null 
   return action;
 }
 
-/**
- * Read-only "view" actions that any active company member (board user) may
- * perform on companies they belong to — regardless of explicit grants or
- * membership role (owner/operator/viewer). These have no permission-key
- * mapping (see permissionForAction), so without this allowance a non
- * instance-admin board user would be denied on every dashboard list query.
- * Sensitive null-mapped actions (agent:wake, runtime:manage, secrets:read)
- * are deliberately excluded and keep requiring instance-admin / grants.
- */
-const MEMBER_READABLE_ACTIONS = new Set<AuthorizationAction>([
-  "agent:read",
-  "issue:read",
-  "project:read",
-  "company_scope:read",
-]);
-
 const CROSS_COMPANY_AGENT_READ_ACTIONS = new Set<AuthorizationAction>([
   "agent:read",
   "issue:read",
@@ -176,13 +168,14 @@ const CROSS_COMPANY_AGENT_READ_ACTIONS = new Set<AuthorizationAction>([
   "company_scope:read",
 ]);
 
-// Write actions a source-company agent may perform across the company boundary
-// when it holds an active "delegate" cross-company grant. This is intentionally
-// limited to creating a single bounded issue in the target company — it does
-// NOT widen reads, instruction edits, config, or arbitrary mutation.
-const CROSS_COMPANY_AGENT_DELEGATE_ACTIONS = new Set<AuthorizationAction>([
-  "issue:delegate",
+const MEMBER_READABLE_ACTIONS = new Set<AuthorizationAction>([
+  "agent:read",
+  "issue:read",
+  "project:read",
+  "company_scope:read",
 ]);
+
+const CROSS_COMPANY_AGENT_DELEGATE_ACTIONS = new Set<AuthorizationAction>(["issue:delegate"]);
 
 function canCreateAgentsLegacy(agent: { role: string; permissions: unknown }) {
   if (agent.role === "ceo") return true;
@@ -509,6 +502,10 @@ function activeResponsibleUserCanAuthorizeIssueAction(
   );
 }
 
+function scopeBoolean(scope: Record<string, unknown> | null | undefined, key: string) {
+  return scope?.[key] === true;
+}
+
 export function authorizationDeniedDetails(decision: AuthorizationDecision) {
   return {
     ...(decision.code ? { code: decision.code } : {}),
@@ -653,11 +650,6 @@ export function authorizationService(db: Db) {
     capability: CrossCompanyAgentGrantCapability,
     now: Date = new Date(),
   ) {
-    // A grant is only "active" for authorization when it is status=active AND
-    // within its lifetime window (expiresAt null or in the future) AND under its
-    // usage quota (maxUses null or usedCount < maxUses). Expired or exhausted
-    // grants are treated as inactive here so a compromised source-company agent
-    // cannot keep exercising a grant past its configured limits (TWX-1036).
     return db
       .select()
       .from(crossCompanyAgentGrants)
@@ -669,14 +661,8 @@ export function authorizationService(db: Db) {
           eq(crossCompanyAgentGrants.targetCompanyId, targetCompanyId),
           eq(crossCompanyAgentGrants.capability, capability),
           eq(crossCompanyAgentGrants.status, "active"),
-          or(
-            isNull(crossCompanyAgentGrants.expiresAt),
-            gt(crossCompanyAgentGrants.expiresAt, now),
-          ),
-          or(
-            isNull(crossCompanyAgentGrants.maxUses),
-            lt(crossCompanyAgentGrants.usedCount, crossCompanyAgentGrants.maxUses),
-          ),
+          or(isNull(crossCompanyAgentGrants.expiresAt), gt(crossCompanyAgentGrants.expiresAt, now)),
+          or(isNull(crossCompanyAgentGrants.maxUses), lt(crossCompanyAgentGrants.usedCount, crossCompanyAgentGrants.maxUses)),
         ),
       )
       .then((rows) => rows[0] ?? null);
@@ -786,9 +772,6 @@ export function authorizationService(db: Db) {
   }
 
   async function loadRunPolicy(runId: string | null | undefined, companyId: string, agentId: string) {
-    // Synthetic heartbeat run ids (e.g. "ceo-heartbeat") are not UUIDs and can never
-    // match the uuid heartbeat_runs.id PK. Skip the lookup rather than let Postgres
-    // throw "invalid input syntax for type uuid" (500 on GET /api/agents/me + issue writes).
     if (!runId || !isUuidLike(runId)) return null;
     const row = await db
       .select({
@@ -960,6 +943,9 @@ export function authorizationService(db: Db) {
 
     if (
       input.action === "company_scope:read" ||
+      input.action === "agent_config:read" ||
+      input.action === "agent_config:update" ||
+      input.action === "skill_config:update" ||
       input.action === "runtime:manage" ||
       input.action === "secrets:read"
     ) {
@@ -1012,8 +998,6 @@ export function authorizationService(db: Db) {
       return lowTrustDeny("Issue is outside this low-trust boundary.");
     }
 
-    // issue:delegate creates + assigns an issue, so it carries the same
-    // low-trust boundary risk as tasks:assign and must be gated identically.
     if (input.action === "tasks:assign" || input.action === "issue:delegate") {
       if (input.resource.type !== "issue") {
         return lowTrustDeny("Low-trust task assignment is missing an issue resource.");
@@ -1123,7 +1107,7 @@ export function authorizationService(db: Db) {
       return denyBridge("Task bridge keys cannot use company-wide, peer-agent, project, runtime, or secret APIs.");
     }
 
-    if (input.action === "tasks:assign") {
+    if (input.action === "tasks:assign" || input.action === "issue:delegate") {
       if (input.resource.type !== "issue") {
         return denyBridge("Task bridge assignment requires an issue resource.");
       }
@@ -1158,6 +1142,49 @@ export function authorizationService(db: Db) {
     }
 
     return denyBridge("Task bridge key cannot use this API action.");
+  }
+
+  function decideSkillTestAccess(input: {
+    action: AuthorizationAction;
+    resource: AuthorizationResource;
+    scope: SkillTestAgentKeyScope;
+  }): AuthorizationDecision | null {
+    const denySkillTest = (explanation: string) =>
+      deny({
+        action: input.action,
+        reason: "deny_scope",
+        explanation,
+      });
+    const allowSkillTest = (explanation: string) =>
+      allow({
+        action: input.action,
+        reason: "allow_explicit_grant",
+        explanation,
+      });
+
+    if (
+      input.action === "company_scope:read" ||
+      input.action === "agent:read" ||
+      input.action === "agent:wake" ||
+      input.action === "project:read" ||
+      input.action === "runtime:manage" ||
+      input.action === "secrets:read" ||
+      input.action === "tasks:assign" ||
+      input.action === "issue:delegate"
+    ) {
+      return denySkillTest("Skill-test run tokens cannot use company-wide, peer-agent, project, runtime, secret, or task-create APIs.");
+    }
+
+    if (input.action === "issue:read" || input.action === "issue:comment" || input.action === "issue:mutate") {
+      if (input.resource.type !== "issue") {
+        return denySkillTest("Skill-test issue access requires an issue resource.");
+      }
+      return input.resource.issueId === input.scope.issueId
+        ? allowSkillTest("Allowed for the scoped skill-test issue.")
+        : denySkillTest("Skill-test run token can only access its own harness issue.");
+    }
+
+    return denySkillTest("Skill-test run token cannot use this API action.");
   }
 
   async function assignmentTargetIsInCompany(resource: AuthorizationResource) {
@@ -1347,6 +1374,94 @@ export function authorizationService(db: Db) {
       return broadDecision;
     }
 
+    async function decideWithAgentConfigReadGrant(
+      principalType: PrincipalType,
+      principalId: string,
+    ): Promise<AuthorizationDecision> {
+      const configureDecision = await decidePrincipalGrant({
+        companyId,
+        principalType,
+        principalId,
+        action: input.action,
+        permissionKey: "agents:configure",
+        scope: input.scope,
+      });
+      if (configureDecision.allowed || configureDecision.reason === "deny_missing_membership") {
+        return configureDecision;
+      }
+
+      const suggestDecision = await decidePrincipalGrant({
+        companyId,
+        principalType,
+        principalId,
+        action: input.action,
+        permissionKey: "agents:suggest-changes",
+        scope: input.scope,
+      });
+      if (suggestDecision.allowed || suggestDecision.reason === "deny_missing_grant") {
+        return suggestDecision;
+      }
+      return configureDecision;
+    }
+
+    async function decideWithProtectedChangeGrants(
+      principalType: PrincipalType,
+      principalId: string,
+      keys: { direct: PermissionKey; suggest: PermissionKey },
+    ): Promise<AuthorizationDecision> {
+      const directDecision = await decidePrincipalGrant({
+        companyId,
+        principalType,
+        principalId,
+        action: input.action,
+        permissionKey: keys.direct,
+        scope: input.scope,
+      });
+      if (directDecision.allowed) {
+        return allow({
+          action: input.action,
+          reason: "allow_direct_change",
+          explanation: `Allowed by direct change permission ${keys.direct}.`,
+          grant: directDecision.grant,
+        });
+      }
+      if (directDecision.reason === "deny_missing_membership") return directDecision;
+
+      const suggestDecision = await decidePrincipalGrant({
+        companyId,
+        principalType,
+        principalId,
+        action: input.action,
+        permissionKey: keys.suggest,
+        scope: input.scope,
+      });
+      if (suggestDecision.allowed) {
+        if (scopeBoolean(input.scope, "consentedChange")) {
+          return allow({
+            action: input.action,
+            reason: "allow_consented_change",
+            explanation: `Allowed by suggest permission ${keys.suggest} after accepted change consent.`,
+            grant: suggestDecision.grant,
+          });
+        }
+        return deny({
+          action: input.action,
+          reason: "deny_missing_consent",
+          explanation: `Permission ${keys.suggest} requires accepted change consent before applying this mutation.`,
+          grant: suggestDecision.grant,
+        });
+      }
+      if (suggestDecision.reason === "deny_missing_membership") return suggestDecision;
+      if (directDecision.reason === "deny_scope") return directDecision;
+      if (suggestDecision.reason === "deny_scope") return suggestDecision;
+
+      return deny({
+        action: input.action,
+        reason: "deny_no_grant",
+        explanation: `Missing permission: ${keys.direct} or ${keys.suggest}.`,
+      });
+    }
+
     async function denyForAssignmentPolicyIfNeeded(
       policyEffect: AssignmentPolicyEffect,
     ): Promise<AuthorizationDecision | null> {
@@ -1439,7 +1554,22 @@ export function authorizationService(db: Db) {
           explanation: "Board user id is required.",
         });
       }
-      if (input.action === "tasks:assign") {
+      if (MEMBER_READABLE_ACTIONS.has(input.action)) {
+        const membership = await getActiveMembership(companyId, "user", input.actor.userId);
+        if (membership) {
+          return allow({
+            action: input.action,
+            reason: "allow_company_member_read",
+            explanation: "Allowed because the actor is an active company member with read access.",
+          });
+        }
+        return deny({
+          action: input.action,
+          reason: "deny_missing_membership",
+          explanation: `User ${input.actor.userId} is not an active member of company ${companyId}.`,
+        });
+      }
+      if (input.action === "tasks:assign" || input.action === "issue:delegate") {
         if (!(await assignmentTargetIsInCompany(input.resource))) {
           return deny({
             action: input.action,
@@ -1459,21 +1589,6 @@ export function authorizationService(db: Db) {
             explanation: "Allowed by simple mode company-wide task assignment default.",
           });
         }
-      }
-      if (MEMBER_READABLE_ACTIONS.has(input.action)) {
-        const membership = await getActiveMembership(companyId, "user", input.actor.userId);
-        if (membership) {
-          return allow({
-            action: input.action,
-            reason: "allow_company_member_read",
-            explanation: "Allowed because the actor is an active company member with read access.",
-          });
-        }
-        return deny({
-          action: input.action,
-          reason: "deny_missing_membership",
-          explanation: `User ${input.actor.userId} is not an active member of company ${companyId}.`,
-        });
       }
       if (!permissionKey) {
         if (
@@ -1515,12 +1630,27 @@ export function authorizationService(db: Db) {
           explanation: `No board permission mapping exists for ${input.action}.`,
         });
       }
-      if (input.action === "tasks:assign") {
+      if (input.action === "tasks:assign" || input.action === "issue:delegate") {
         const grantDecision = await decideWithTaskAssignmentGrants("user", input.actor.userId);
         if (grantDecision.allowed) return grantDecision;
         const policyEffect = taskAssignmentPolicyEffect ?? await assignmentPolicyEffect(input.resource);
         if (policyEffect.kind === "restricted") return denyRestrictedAssignmentPolicy(policyEffect);
         return grantDecision;
+      }
+      if (input.action === "agent_config:read") {
+        return decideWithAgentConfigReadGrant("user", input.actor.userId);
+      }
+      if (input.action === "agent_config:update") {
+        return decideWithProtectedChangeGrants("user", input.actor.userId, {
+          direct: "agents:configure",
+          suggest: "agents:suggest-changes",
+        });
+      }
+      if (input.action === "skill_config:update") {
+        return decideWithProtectedChangeGrants("user", input.actor.userId, {
+          direct: "skills:create",
+          suggest: "skills:suggest-changes",
+        });
       }
       return decidePrincipalGrant({
         companyId,
@@ -1540,7 +1670,6 @@ export function authorizationService(db: Db) {
         explanation: "Agent authentication required.",
       });
     }
-
     const actorCompanyId = input.actor.companyId ?? null;
     if (!actorCompanyId) {
       return deny({
@@ -1563,23 +1692,12 @@ export function authorizationService(db: Db) {
       const isCrossCompanyReadAction = CROSS_COMPANY_AGENT_READ_ACTIONS.has(input.action);
       const isCrossCompanyDelegateAction = CROSS_COMPANY_AGENT_DELEGATE_ACTIONS.has(input.action);
       if (!isCrossCompanyReadAction && !isCrossCompanyDelegateAction) {
-        return deny({
-          action: input.action,
-          reason: "deny_company_boundary",
-          explanation: "Agent key cannot access another company.",
-        });
+        return deny({ action: input.action, reason: "deny_company_boundary", explanation: "Agent key cannot access another company." });
       }
-      const requiredCapability: CrossCompanyAgentGrantCapability = isCrossCompanyDelegateAction
-        ? "delegate"
-        : "read";
+      const requiredCapability: CrossCompanyAgentGrantCapability = isCrossCompanyDelegateAction ? "delegate" : "read";
       if (!isAllowedCrossCompanyAgentSourceCompany(actorCompanyId)) {
-        return deny({
-          action: input.action,
-          reason: "deny_company_boundary",
-          explanation: "Only configured source-company agents can use cross-company delegation.",
-        });
+        return deny({ action: input.action, reason: "deny_company_boundary", explanation: "Only configured source-company agents can use cross-company delegation." });
       }
-
       const sourceTrust = await resolveActorTrust({
         actorAgent,
         actor: input.actor,
@@ -1590,38 +1708,16 @@ export function authorizationService(db: Db) {
         return deny({
           action: input.action,
           reason: "deny_policy_restricted",
-          explanation:
-            sourceTrust.kind === "denied"
-              ? sourceTrust.detail
-              : `${LOW_TRUST_REVIEW_PRESET} agents cannot use cross-company delegation.`,
+          explanation: sourceTrust.kind === "denied" ? sourceTrust.detail : `${LOW_TRUST_REVIEW_PRESET} agents cannot use cross-company delegation.`,
         });
       }
-
-      const crossCompanyGrant = await findActiveCrossCompanyGrant(
-        actorCompanyId,
-        actorAgentId,
-        companyId,
-        requiredCapability,
-      );
+      const crossCompanyGrant = await findActiveCrossCompanyGrant(actorCompanyId, actorAgentId, companyId, requiredCapability);
       if (!crossCompanyGrant) {
-        return deny({
-          action: input.action,
-          reason: "deny_missing_grant",
-          explanation: `Missing active cross-company ${requiredCapability} grant for the target company.`,
-        });
+        return deny({ action: input.action, reason: "deny_missing_grant", explanation: `Missing active cross-company ${requiredCapability} grant for the target company.` });
       }
-
-      // For delegation, the assignee must be an active agent inside the TARGET
-      // company — a delegate grant never lets work be assigned to an agent
-      // outside that company.
       if (isCrossCompanyDelegateAction && !(await assignmentTargetIsInCompany(input.resource))) {
-        return deny({
-          action: input.action,
-          reason: "deny_company_boundary",
-          explanation: "Delegated issue assignee is not an active agent in the target company.",
-        });
+        return deny({ action: input.action, reason: "deny_company_boundary", explanation: "Delegated issue assignee is not an active agent in the target company." });
       }
-
       return allow({
         action: input.action,
         reason: "allow_cross_company_grant",
@@ -1634,6 +1730,15 @@ export function authorizationService(db: Db) {
           capability: crossCompanyGrant.capability as CrossCompanyAgentGrantCapability,
         },
       });
+    }
+
+    if (input.actor.keyScope?.kind === "skill_test") {
+      const skillTestDecision = decideSkillTestAccess({
+        action: input.action,
+        resource: input.resource,
+        scope: input.actor.keyScope,
+      });
+      if (skillTestDecision) return skillTestDecision;
     }
 
     if (input.actor.source === "agent_key" && input.actor.keyScope?.kind === "task_bridge") {
@@ -1662,7 +1767,7 @@ export function authorizationService(db: Db) {
       resolution: await resolveActorTrust({
         actorAgent,
         actor: input.actor,
-        companyId: actorCompanyId,
+        companyId,
         resource: input.resource,
       }),
     });
@@ -1705,12 +1810,6 @@ export function authorizationService(db: Db) {
       });
     }
 
-    // issue:delegate (same-company use of the delegation endpoint) is authorized
-    // through the identical scoped path as tasks:assign — low-trust boundary
-    // (above), assignment-policy, and company-boundary checks all apply. This
-    // prevents the delegation endpoint from becoming a bypass around the normal
-    // assignment authorization. Cross-company use is gated earlier by the
-    // "delegate" grant.
     if (input.action === "tasks:assign" || input.action === "issue:delegate") {
       if (!isSimpleAssignableAgentStatus(actorAgent.status)) {
         return deny({
@@ -1774,12 +1873,38 @@ export function authorizationService(db: Db) {
     if (
       input.action === "agent_config:update" &&
       input.resource.type === "agent" &&
-      input.resource.agentId === actorAgentId
+      input.resource.agentId === actorAgentId &&
+      !scopeBoolean(input.scope, "requiresChangeGrant")
     ) {
       return allow({
         action: input.action,
         reason: "allow_self",
         explanation: "Allowed because the actor is updating its own agent configuration.",
+      });
+    }
+
+    if (input.action === "agent_config:read") {
+      if (input.resource.type === "agent" && input.resource.agentId === actorAgentId) {
+        return allow({
+          action: input.action,
+          reason: "allow_self",
+          explanation: "Allowed because the actor is reading its own agent configuration.",
+        });
+      }
+      return decideWithAgentConfigReadGrant("agent", actorAgentId);
+    }
+
+    if (input.action === "agent_config:update") {
+      return decideWithProtectedChangeGrants("agent", actorAgentId, {
+        direct: "agents:configure",
+        suggest: "agents:suggest-changes",
+      });
+    }
+
+    if (input.action === "skill_config:update") {
+      return decideWithProtectedChangeGrants("agent", actorAgentId, {
+        direct: "skills:create",
+        suggest: "skills:suggest-changes",
       });
     }
 
@@ -1797,8 +1922,6 @@ export function authorizationService(db: Db) {
 
     if (
       (input.action === "agents:create" ||
-        input.action === "agent_config:read" ||
-        input.action === "agent_config:update" ||
         input.action === "tasks:manage_active_checkouts") &&
       canCreateAgentsLegacy(actorAgent)
     ) {

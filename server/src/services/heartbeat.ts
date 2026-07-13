@@ -3,7 +3,7 @@ import path from "node:path";
 import { execFile as execFileCallback } from "node:child_process";
 import { promisify } from "node:util";
 import { createHash, randomUUID } from "node:crypto";
-import { and, asc, desc, eq, getTableColumns, gt, gte, inArray, isNull, lt, lte, ne, notInArray, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, getTableColumns, gt, gte, inArray, isNull, lt, lte, notInArray, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   AGENT_DEFAULT_MAX_CONCURRENT_RUNS,
@@ -23,6 +23,7 @@ import {
   type ModelProfileKey,
   type MasterRuntimeFailoverSettings,
   type MasterRuntimeKey,
+  type RequestConfirmationResult,
   type RoutineRevisionSnapshotV1,
   type RunLivenessState,
   type SourceTrustMetadata,
@@ -36,6 +37,8 @@ import {
   activityLog,
   approvals,
   companyMemberships,
+  companySkillTestRuns,
+  companySkillVersions,
   companySkills as companySkillsTable,
   companies,
   costEvents,
@@ -49,6 +52,7 @@ import {
   issueApprovals,
   issueComments,
   issuePlanDecompositions,
+  issueRecoveryActions,
   issueRelations,
   issueThreadInteractions,
   issues,
@@ -98,6 +102,14 @@ import {
   classifyRunLiveness,
   type RunLivenessClassificationInput,
 } from "./run-liveness.js";
+import {
+  ISSUE_NEW_INPUT_ACTIVITY_ACTIONS,
+  ISSUE_PROGRESS_ACTIVITY_ACTIONS,
+  ISSUE_REWAKE_LOOKBACK_MS,
+  ISSUE_REWAKE_RUN_SAMPLE_LIMIT,
+  evaluateIssueRewakeThrottle,
+  isThrottleCandidateIssueRewake,
+} from "./issue-rewake-throttle.js";
 import { logActivity, publishPluginDomainEvent, type LogActivityInput } from "./activity-log.js";
 import {
   buildWorkspaceReadyComment,
@@ -115,6 +127,7 @@ import {
   sanitizeRuntimeServiceBaseEnv,
 } from "./workspace-runtime.js";
 import { issueService } from "./issues.js";
+import { visibleIssueCondition } from "./issue-visibility.js";
 import {
   ISSUE_BLOCKERS_RESOLVED_WAKE_REASON,
 } from "./issue-dependency-wakeups.js";
@@ -159,7 +172,10 @@ import {
   WORKSPACE_WORKTREE_REQUIRES_PROJECT_MESSAGE,
   WORKSPACE_WORKTREE_REQUIRES_PROJECT_REMEDIATION,
 } from "./execution-workspace-policy.js";
-import { instanceSettingsService } from "./instance-settings.js";
+import {
+  instanceSettingsService,
+  resolveWorktreeRunExecutionActivation,
+} from "./instance-settings.js";
 import {
   evaluateExecutionAllowlist,
   isExecutionForcedToKubernetes,
@@ -169,7 +185,6 @@ import {
   FINISH_SUCCESSFUL_RUN_HANDOFF_REASON,
   SUCCESSFUL_RUN_MISSING_STATE_REASON,
   RUN_LIVENESS_CONTINUATION_REASON,
-  activeRoutineContinuationWhere,
   buildRunLivenessContinuationIdempotencyKey,
   buildFinishSuccessfulRunHandoffIdempotencyKey,
   buildSuccessfulRunHandoffRequiredNotice,
@@ -214,6 +229,8 @@ import {
 } from "@paperclipai/adapter-utils";
 import {
   readPaperclipSkillSyncPreference,
+  UNMANAGED_BACKGROUND_TASK_LIVENESS_REASON,
+  UNMANAGED_BACKGROUND_TASK_STOP_REASON,
   writePaperclipSkillSyncPreference,
 } from "@paperclipai/adapter-utils/server-utils";
 import { extractSkillMentionIds, isUuidLike } from "@paperclipai/shared";
@@ -266,22 +283,6 @@ const MAX_RUN_EVENT_PAYLOAD_DEPTH = 6;
 const HEARTBEAT_MAX_CONCURRENT_RUNS_DEFAULT = AGENT_DEFAULT_MAX_CONCURRENT_RUNS;
 const HEARTBEAT_MAX_CONCURRENT_RUNS_MIN = 1;
 const HEARTBEAT_MAX_CONCURRENT_RUNS_MAX = 50;
-// Host-global cap on concurrently-executing heartbeat runs across ALL agents and
-// companies (TUE-13 overload protection). Each running heartbeat run is one heavy
-// adapter CLI process (claude/gemini/codex) inside paperclip.service's cgroup; a
-// single 1M-context Claude run can use 10-12 GiB RSS, so an unbounded multi-company
-// wake-wave OOMs the 15 GiB host (TUE-12 forensics). The per-agent
-// heartbeat.maxConcurrentRuns does NOT bound cross-agent concurrency, so this is the
-// only true host-global bound. Sized to RAM via env. Unset / non-numeric / <= 0
-// => disabled (legacy unbounded behavior), so the default deploy changes nothing
-// until PAPERCLIP_MAX_CONCURRENT_RUNS is set in the instance environment.
-// Read at call time (not module load) so it does not depend on import order vs the
-// instance .env dotenv hydration.
-function resolveGlobalMaxConcurrentRuns(): number {
-  const raw = Number(process.env.PAPERCLIP_MAX_CONCURRENT_RUNS);
-  if (!Number.isFinite(raw) || raw <= 0) return Number.POSITIVE_INFINITY;
-  return Math.floor(raw);
-}
 const LIVENESS_BOOKKEEPING_ACTIVITY_ACTIONS = [
   "environment.lease_acquired",
   "environment.lease_released",
@@ -319,17 +320,10 @@ const BOUNDED_TRANSIENT_HEARTBEAT_RETRY_JITTER_RATIO = 0.25;
 const BOUNDED_TRANSIENT_HEARTBEAT_RETRY_REASON = "transient_failure";
 const BOUNDED_TRANSIENT_HEARTBEAT_RETRY_WAKE_REASON = "transient_failure_retry";
 const BOUNDED_TRANSIENT_HEARTBEAT_RETRY_MAX_ATTEMPTS = BOUNDED_TRANSIENT_HEARTBEAT_RETRY_DELAYS_MS.length;
-
-// TWB-305: classification + backoff for auto-clearing transient agent errors.
-// A failed/timed-out heartbeat sets the agent to `status: "error"`; without this
-// the agent stays stuck there until a manual board reset. These error codes mirror
-// the run-level continuation classifier in recovery/service.ts.
 const TRANSIENT_AGENT_ERROR_CODES = new Set<string>([
   "adapter_failed",
   "codex_transient_upstream",
   "claude_transient_upstream",
-  // Provider cooldowns expire on their own timestamp, so a double-limit is never
-  // a human-attention failure — leaving the agent in `error` strands it forever.
   "master_runtime_all_limited",
   "timeout",
 ]);
@@ -341,9 +335,11 @@ const HARD_AGENT_ERROR_CODES = new Set<string>([
   "issue_paused",
   "issue_dependencies_blocked",
 ]);
-// Reuse the same backoff ladder as the run-level transient retry (2m/10m/30m/2h).
 const TRANSIENT_AGENT_ERROR_AUTO_CLEAR_BACKOFF_MS = BOUNDED_TRANSIENT_HEARTBEAT_RETRY_DELAYS_MS;
-
+export const INTERACTION_CONTINUATION_INFRA_RETRY_REASON = "interaction_continuation_infra_retry";
+export const INTERACTION_CONTINUATION_INFRA_WAKE_REASON = "interaction_continuation_infra_retry";
+const INTERACTION_CONTINUATION_INFRA_MAX_ATTEMPTS = 3;
+const RESOLVED_INTERACTION_CONTINUATION_STATUSES = new Set(["accepted", "answered", "rejected"]);
 const WORKSPACE_VALIDATION_FAILURE_CODE = "workspace_validation_failed";
 const WORKSPACE_VALIDATION_RECOVERY_CAUSE = "workspace_validation_failed";
 const CONFIGURATION_INCOMPLETE_FAILURE_CODE = "configuration_incomplete";
@@ -371,22 +367,12 @@ const MAX_TURN_CONTINUATION_DEFAULT_MAX_ATTEMPTS = 2;
 const MAX_TURN_CONTINUATION_MAX_ATTEMPTS_CAP = 10;
 const MAX_TURN_CONTINUATION_DEFAULT_DELAY_MS = 1_000;
 const MAX_TURN_CONTINUATION_MAX_DELAY_MS = 5 * 60 * 1000;
-const SCHEDULED_RETRY_LIVE_RUN_STATUSES = ["scheduled_retry", "queued", "running"] as const;
-// TWX-1309: a double-limit (both master runtimes cooling down) carries its own
-// expiry, so instead of parking the issue `blocked` (which never auto-resumes
-// without a blocker relation) we queue a durable scheduled retry at the
-// earliest cooldown expiry. Escalation to a real `blocked` park happens only
-// when this bounded budget is exhausted.
+const MAX_TURN_CONTINUATION_LIVE_RUN_STATUSES = ["scheduled_retry", "queued", "running"] as const;
 export const MASTER_RUNTIME_ALL_LIMITED_RETRY_REASON = "master_runtime_all_limited_retry";
 const MASTER_RUNTIME_ALL_LIMITED_WAKE_REASON = "master_runtime_all_limited_retry";
 const MASTER_RUNTIME_ALL_LIMITED_RETRY_MAX_ATTEMPTS = 6;
-// A single wait is capped so week-long provider caps re-check periodically
-// instead of sleeping the full window on one attempt.
 const MASTER_RUNTIME_ALL_LIMITED_RETRY_MAX_WAIT_MS = 6 * 60 * 60 * 1000;
 const MASTER_RUNTIME_ALL_LIMITED_RETRY_FALLBACK_DELAY_MS = 5 * 60 * 1000;
-// Grace keeps the retry from firing a hair before the provider actually
-// resets; jitter spreads retries that all saw the same expiry instant so the
-// herd doesn't stampede the freshly reset runtime.
 const MASTER_RUNTIME_ALL_LIMITED_RETRY_GRACE_MS = 15_000;
 const MASTER_RUNTIME_ALL_LIMITED_RETRY_JITTER_MS = 120_000;
 type CodexTransientFallbackMode =
@@ -449,9 +435,6 @@ function readHeartbeatRunErrorFamily(
   return null;
 }
 
-// TWB-305: classify a terminal heartbeat run as a transient (auto-clearable) or
-// hard (human-attention) failure. Unknown/absent codes on a failed run are treated
-// as hard so we never auto-clear something we don't understand.
 function classifyAgentErrorRun(
   run: Pick<typeof heartbeatRuns.$inferSelect, "status" | "errorCode" | "resultJson">,
 ): "transient" | "hard" {
@@ -459,7 +442,6 @@ function classifyAgentErrorRun(
   const code = readNonEmptyString(run.errorCode);
   if (code && HARD_AGENT_ERROR_CODES.has(code)) return "hard";
   if (code && TRANSIENT_AGENT_ERROR_CODES.has(code)) return "transient";
-  // A timeout with no explicit code is an infra hiccup → transient.
   if (run.status === "timed_out") return "transient";
   return "hard";
 }
@@ -494,6 +476,45 @@ function readTransientRecoveryContractFromRun(
         retryNotBefore: readTransientRetryNotBeforeFromRun(run),
       }
     : null;
+}
+
+function isResolvedInteractionContinuationWakeContext(contextSnapshot: unknown) {
+  const context = parseObject(contextSnapshot);
+  const interactionId = readNonEmptyString(context.interactionId);
+  const interactionStatus = readNonEmptyString(context.interactionStatus);
+  if (!interactionId || !interactionStatus) return false;
+  if (!RESOLVED_INTERACTION_CONTINUATION_STATUSES.has(interactionStatus)) return false;
+
+  const mutation = readNonEmptyString(context.mutation);
+  const wakeReason = readNonEmptyString(context.wakeReason);
+  const retryReason = readNonEmptyString(context.retryReason);
+  return (
+    (mutation === "interaction" && wakeReason === "issue_commented") ||
+    wakeReason === INTERACTION_CONTINUATION_INFRA_WAKE_REASON ||
+    retryReason === INTERACTION_CONTINUATION_INFRA_RETRY_REASON
+  );
+}
+
+function isSpawnLikeFailureMessage(value: unknown) {
+  if (typeof value !== "string") return false;
+  return /failed to start command|spawn\b|\bENOENT\b/i.test(value);
+}
+
+function isRetryableInteractionContinuationInfrastructureFailure(
+  run: Pick<typeof heartbeatRuns.$inferSelect, "error" | "errorCode" | "resultJson">,
+) {
+  if (run.errorCode === WORKSPACE_VALIDATION_FAILURE_CODE || run.errorCode === "process_lost") {
+    return true;
+  }
+
+  if (run.errorCode !== "adapter_failed" && run.errorCode !== "setup_failed") return false;
+
+  const resultJson = parseObject(run.resultJson);
+  return (
+    isSpawnLikeFailureMessage(run.error) ||
+    isSpawnLikeFailureMessage(resultJson.errorMessage) ||
+    isSpawnLikeFailureMessage(resultJson.message)
+  );
 }
 
 function mergeAdapterRecoveryMetadata(input: {
@@ -1379,6 +1400,12 @@ function isWorkspaceValidationFailedRun(
   return run?.errorCode === WORKSPACE_VALIDATION_FAILURE_CODE;
 }
 
+function readWorkspaceValidationPayloadFromRun(
+  run: Pick<typeof heartbeatRuns.$inferSelect, "resultJson"> | null | undefined,
+) {
+  return parseObject(parseObject(run?.resultJson).workspaceValidation);
+}
+
 function stableStringifyForFingerprint(value: unknown): string {
   if (Array.isArray(value)) {
     return `[${value.map((entry) => stableStringifyForFingerprint(entry)).join(",")}]`;
@@ -2084,27 +2111,15 @@ function readNonEmptyString(value: unknown): string | null {
   return typeof value === "string" && value.trim().length > 0 ? value : null;
 }
 
-const MASTER_RUNTIME_ADAPTERS = {
-  claude: "claude_local",
-  codex: "codex_local",
-} as const;
+const MASTER_RUNTIME_ADAPTERS = { claude: "claude_local", codex: "codex_local" } as const;
 const MASTER_RUNTIME_LIMIT_DEFAULT_MS = 6 * 60 * 60 * 1000;
-// Every limited wake fails the run and would repost the identical "both master
-// runtimes limited" notice on the assigned issue; suppress reposts while a
-// recent copy is still on the thread so limit-exhaustion days don't spam it.
 const MASTER_RUNTIME_ALL_LIMITED_COMMENT_COOLDOWN_MS = 6 * 60 * 60 * 1000;
 const MASTER_RUNTIME_FAILOVER_RETRY_MAX_ATTEMPTS = 1;
 const MASTER_RUNTIME_HARD_LIMIT_RE =
   /(?:usage\s+limit|usage\s+cap|weekly\s+limit|5[-\s]?hour\s+limit|out\s+of\s+extra\s+usage|hit\s+your\s+usage\s+limit|try\s+again\s+at)/i;
 const MASTER_RUNTIME_SHARED_CONFIG_KEYS = [
-  "cwd",
-  "instructionsFilePath",
-  "promptTemplate",
-  "env",
-  "workspaceStrategy",
-  "workspaceRuntime",
-  "timeoutSec",
-  "graceSec",
+  "cwd", "instructionsFilePath", "promptTemplate", "env", "workspaceStrategy",
+  "workspaceRuntime", "timeoutSec", "graceSec",
 ] as const;
 
 function masterRuntimeForAdapter(adapterType: string): MasterRuntimeKey | null {
@@ -2124,8 +2139,7 @@ function oppositeMasterRuntime(runtime: MasterRuntimeKey): MasterRuntimeKey {
 function parseFutureInstant(value: string | null | undefined, now: Date): Date | null {
   if (!value) return null;
   const parsed = new Date(value);
-  if (Number.isNaN(parsed.getTime())) return null;
-  return parsed.getTime() > now.getTime() ? parsed : null;
+  return !Number.isNaN(parsed.getTime()) && parsed.getTime() > now.getTime() ? parsed : null;
 }
 
 export function normalizeMasterRuntimeFailoverSettings(
@@ -2135,16 +2149,15 @@ export function normalizeMasterRuntimeFailoverSettings(
   const settings = raw ?? DEFAULT_MASTER_RUNTIME_FAILOVER;
   const claudeLimitedUntil = parseFutureInstant(settings.claudeLimitedUntil, now)?.toISOString() ?? null;
   const codexLimitedUntil = parseFutureInstant(settings.codexLimitedUntil, now)?.toISOString() ?? null;
-  const activeRuntime =
-    settings.mode === "force_claude"
-      ? "claude"
-      : settings.mode === "force_codex"
+  const activeRuntime = settings.mode === "force_claude"
+    ? "claude"
+    : settings.mode === "force_codex"
+      ? "codex"
+      : claudeLimitedUntil && !codexLimitedUntil
         ? "codex"
-        : claudeLimitedUntil && !codexLimitedUntil
-          ? "codex"
-          : codexLimitedUntil && !claudeLimitedUntil
-            ? "claude"
-            : null;
+        : codexLimitedUntil && !claudeLimitedUntil
+          ? "claude"
+          : null;
   return {
     mode: settings.mode ?? "auto",
     claudeLimitedUntil,
@@ -2170,94 +2183,44 @@ export function computeMasterRuntimeAllLimitedRetryPlan(
 ): { delayMs: number; waitCapped: boolean } {
   const normalized = normalizeMasterRuntimeFailoverSettings(settings, now);
   const expiries = [normalized.claudeLimitedUntil, normalized.codexLimitedUntil]
-    .map((value) => (value ? new Date(value).getTime() : Number.NaN))
+    .map((value) => value ? new Date(value).getTime() : Number.NaN)
     .filter((time) => Number.isFinite(time));
-  // The earlier of the two cooldowns is when a master runtime becomes usable
-  // again (auto mode fails over to whichever side frees up first).
   const uncappedWaitMs = expiries.length
     ? Math.min(...expiries) - now.getTime()
     : MASTER_RUNTIME_ALL_LIMITED_RETRY_FALLBACK_DELAY_MS;
   const waitCapped = uncappedWaitMs > MASTER_RUNTIME_ALL_LIMITED_RETRY_MAX_WAIT_MS;
   const waitMs = Math.min(uncappedWaitMs, MASTER_RUNTIME_ALL_LIMITED_RETRY_MAX_WAIT_MS);
-  const jitter =
-    MASTER_RUNTIME_ALL_LIMITED_RETRY_GRACE_MS +
+  const jitter = MASTER_RUNTIME_ALL_LIMITED_RETRY_GRACE_MS +
     Math.floor(random() * MASTER_RUNTIME_ALL_LIMITED_RETRY_JITTER_MS);
   return { delayMs: waitMs + jitter, waitCapped };
 }
 
-function isMasterRuntimeLimited(
-  settings: MasterRuntimeFailoverSettings,
-  runtime: MasterRuntimeKey,
-  now: Date,
-) {
-  const value = runtime === "claude" ? settings.claudeLimitedUntil : settings.codexLimitedUntil;
-  return parseFutureInstant(value, now) !== null;
+function isMasterRuntimeLimited(settings: MasterRuntimeFailoverSettings, runtime: MasterRuntimeKey, now: Date) {
+  return parseFutureInstant(runtime === "claude" ? settings.claudeLimitedUntil : settings.codexLimitedUntil, now) !== null;
 }
 
 export function resolveMasterRuntimeAdapter(input: {
   adapterType: string;
   settings: MasterRuntimeFailoverSettings | null | undefined;
   now?: Date;
-}): {
-  sourceRuntime: MasterRuntimeKey | null;
-  adapterType: string;
-  targetRuntime: MasterRuntimeKey | null;
-  reason: string | null;
-  blocked: boolean;
-} {
+}) {
   const sourceRuntime = masterRuntimeForAdapter(input.adapterType);
-  if (!sourceRuntime) {
-    return {
-      sourceRuntime: null,
-      adapterType: input.adapterType,
-      targetRuntime: null,
-      reason: null,
-      blocked: false,
-    };
-  }
-
+  if (!sourceRuntime) return { sourceRuntime: null, adapterType: input.adapterType, targetRuntime: null, reason: null, blocked: false };
   const now = input.now ?? new Date();
   const settings = normalizeMasterRuntimeFailoverSettings(input.settings, now);
   if (settings.mode === "force_claude") {
-    return {
-      sourceRuntime,
-      targetRuntime: "claude",
-      adapterType: MASTER_RUNTIME_ADAPTERS.claude,
-      reason: sourceRuntime === "claude" ? "forced_claude" : "forced_claude_override",
-      blocked: false,
-    };
+    return { sourceRuntime, targetRuntime: "claude" as const, adapterType: MASTER_RUNTIME_ADAPTERS.claude, reason: sourceRuntime === "claude" ? "forced_claude" : "forced_claude_override", blocked: false };
   }
   if (settings.mode === "force_codex") {
-    return {
-      sourceRuntime,
-      targetRuntime: "codex",
-      adapterType: MASTER_RUNTIME_ADAPTERS.codex,
-      reason: sourceRuntime === "codex" ? "forced_codex" : "forced_codex_override",
-      blocked: false,
-    };
+    return { sourceRuntime, targetRuntime: "codex" as const, adapterType: MASTER_RUNTIME_ADAPTERS.codex, reason: sourceRuntime === "codex" ? "forced_codex" : "forced_codex_override", blocked: false };
   }
-
   if (!isMasterRuntimeLimited(settings, sourceRuntime, now)) {
-    return {
-      sourceRuntime,
-      targetRuntime: sourceRuntime,
-      adapterType: input.adapterType,
-      reason: null,
-      blocked: false,
-    };
+    return { sourceRuntime, targetRuntime: sourceRuntime, adapterType: input.adapterType, reason: null, blocked: false };
   }
-
   const fallbackRuntime = oppositeMasterRuntime(sourceRuntime);
   if (isMasterRuntimeLimited(settings, fallbackRuntime, now)) {
-    return {
-      sourceRuntime,
-      targetRuntime: null,
-      adapterType: input.adapterType,
-      reason: "both_master_runtimes_limited",
-      blocked: true,
-    };
+    return { sourceRuntime, targetRuntime: null, adapterType: input.adapterType, reason: "both_master_runtimes_limited", blocked: true };
   }
-
   return {
     sourceRuntime,
     targetRuntime: fallbackRuntime,
@@ -2267,11 +2230,6 @@ export function resolveMasterRuntimeAdapter(input: {
   };
 }
 
-// TWX: failover runs must not inherit the target adapter's built-in default
-// model — claude-local defaults to claude-fable-5 (flagship), so codex→claude
-// failover burned premium quota (2026-07-10 token-burn audit). Pin the cheap
-// lane of the target runtime instead. `model` is intentionally NOT a shared
-// key: source model ids are meaningless on the other runtime.
 const MASTER_RUNTIME_FALLBACK_MODEL_DEFAULTS: Record<string, Record<string, string>> = {
   [MASTER_RUNTIME_ADAPTERS.claude]: { model: "claude-sonnet-5", effort: "medium" },
   [MASTER_RUNTIME_ADAPTERS.codex]: { model: "gpt-5.6-terra", modelReasoningEffort: "medium" },
@@ -2285,33 +2243,28 @@ export function coerceMasterRuntimeFallbackConfig(input: {
   if (input.sourceAdapterType === input.targetAdapterType) return input.config;
   const config: Record<string, unknown> = {};
   for (const key of MASTER_RUNTIME_SHARED_CONFIG_KEYS) {
-    if (Object.prototype.hasOwnProperty.call(input.config, key)) {
-      config[key] = input.config[key];
-    }
+    if (Object.prototype.hasOwnProperty.call(input.config, key)) config[key] = input.config[key];
   }
-  const fallbackModelDefaults = MASTER_RUNTIME_FALLBACK_MODEL_DEFAULTS[input.targetAdapterType];
-  if (fallbackModelDefaults) Object.assign(config, fallbackModelDefaults);
+  Object.assign(config, MASTER_RUNTIME_FALLBACK_MODEL_DEFAULTS[input.targetAdapterType] ?? {});
   return config;
 }
 
 export function isHardMasterRuntimeLimitResult(adapterType: string, result: AdapterExecutionResult) {
   if (!masterRuntimeForAdapter(adapterType)) return false;
   if (readNonEmptyString(result.retryNotBefore)) return true;
-  const haystack = [
+  return MASTER_RUNTIME_HARD_LIMIT_RE.test([
     result.errorMessage ?? "",
     readNonEmptyString(result.errorCode) ?? "",
     JSON.stringify(parseObject(result.resultJson)),
-  ].join("\n");
-  return MASTER_RUNTIME_HARD_LIMIT_RE.test(haystack);
+  ].join("\n"));
 }
 
 function masterRuntimeLimitUntil(result: AdapterExecutionResult, now = new Date()) {
   const retryNotBefore = readNonEmptyString(result.retryNotBefore);
   const parsed = retryNotBefore ? new Date(retryNotBefore) : null;
-  if (parsed && !Number.isNaN(parsed.getTime()) && parsed.getTime() > now.getTime()) {
-    return parsed;
-  }
-  return new Date(now.getTime() + MASTER_RUNTIME_LIMIT_DEFAULT_MS);
+  return parsed && !Number.isNaN(parsed.getTime()) && parsed.getTime() > now.getTime()
+    ? parsed
+    : new Date(now.getTime() + MASTER_RUNTIME_LIMIT_DEFAULT_MS);
 }
 
 function readModelProfileKey(value: unknown): ModelProfileKey | null {
@@ -2944,6 +2897,8 @@ export function shouldResetTaskSessionForWake(
 function shouldRequireIssueCommentForWake(
   contextSnapshot: Record<string, unknown> | null | undefined,
 ) {
+  if (contextSnapshot?.skipIssueComment === true) return false;
+
   const wakeReason = readNonEmptyString(contextSnapshot?.wakeReason);
   return (
     wakeReason === "issue_assigned" ||
@@ -3710,11 +3665,6 @@ export function buildTaskSessionWorkspaceConfigFingerprintValue(input: {
   reusableExecutionWorkspaceConfig: unknown;
   existingExecutionWorkspace: unknown;
 }) {
-  // Issue/project `updatedAt` values describe broad task metadata churn, not
-  // workspace configuration. Including them here invalidates the saved task
-  // session after ordinary comments, status changes, or checkout bookkeeping.
-  // The concrete workspace policy/settings/config values below already carry
-  // every input that can affect execution and therefore session compatibility.
   return {
     requestedMode: input.requestedMode,
     effectiveMode: input.effectiveMode,
@@ -4065,15 +4015,18 @@ export function resolveTaskSessionConfigFreshness(input: {
   };
 }
 
-function shouldAutoCheckoutIssueForWake(input: {
+export function shouldAutoCheckoutIssueForWake(input: {
   contextSnapshot: Record<string, unknown> | null | undefined;
   issueStatus: string | null;
   issueAssigneeAgentId: string | null;
+  issueExecutionState?: unknown;
   isDependencyReady: boolean;
   agentId: string;
 }) {
   if (input.issueAssigneeAgentId !== input.agentId) return false;
   if (!input.isDependencyReady) return false;
+  const executionState = parseIssueExecutionState(input.issueExecutionState);
+  if (executionState?.status === "pending") return false;
 
   const issueStatus = readNonEmptyString(input.issueStatus);
   if (
@@ -4091,76 +4044,6 @@ function shouldAutoCheckoutIssueForWake(input: {
   if (wakeReason === "source_scoped_recovery_action") return false;
   if (wakeReason.startsWith("execution_")) return false;
 
-  return true;
-}
-
-/**
- * Wake reasons that carry a genuinely new human/board or dependency signal for a
- * blocked issue. These MUST always be allowed to check out and run so the
- * assignee can respond; the human-owned-blocker backoff never suppresses them.
- */
-const HUMAN_BLOCKED_BACKOFF_NEW_SIGNAL_WAKE_REASONS = new Set<string>([
-  "issue_commented",
-  "issue_comment_mentioned",
-  "issue_assigned",
-  "issue_checked_out",
-  "issue_blockers_resolved",
-  "source_scoped_recovery_action",
-]);
-
-/**
- * Decide whether the heartbeat should back off (skip re-checkout / re-triage)
- * for an issue that is `blocked` with no agent-actionable unblock path (a live
- * human-owned or manual/external block).
- *
- * Root cause this guards: a `blocked` issue whose unblock is owned by a human
- * (e.g. an `in_review` dependency awaiting a human, or a manual block with no
- * agent-actionable path) gets re-selected every timer heartbeat with no new
- * signal — checkout flips it `blocked → in_progress`, the agent re-discovers the
- * same wait, and disposition flips it back to `blocked`. ~1 wasted
- * block-oscillation per heartbeat.
- *
- * We back off ONLY when every guard holds:
- *   - the issue is `blocked`,
- *   - it is eligible for backoff (caller-computed: no agent-actionable unblock
- *     path — see `computeBlockedIssueBackoffEligibility`),
- *   - there is no new signal since the last triage: no fresh wake comment AND the
- *     wake reason is not a directed/new-signal reason.
- *
- * The wake reason + fresh comment id are the signal-freshness proxy: a new human
- * comment or blocker-state change on a blocked issue enqueues its own directed
- * wake (with a comment id / `issue_blockers_resolved` reason), which is exempted
- * here. Idle re-triage (timer/monitor/reconcile) carries no such signal.
- *
- * Preserved (returns false → normal checkout): fresh human/board comment wakes,
- * blocker-state-change wakes (`issue_blockers_resolved`), assignment/checkout
- * wakes, execution-state transitions, and any explicit interaction wake. Backoff
- * therefore resets automatically on any new signal.
- */
-export function shouldBackoffHumanOwnedBlockedIssueWake(input: {
-  issueStatus: string | null;
-  blockedIssueBackoffEligible: boolean;
-  wakeReason: string | null | undefined;
-  wakeCommentId: string | null | undefined;
-}): boolean {
-  if (readNonEmptyString(input.issueStatus) !== "blocked") return false;
-  if (!input.blockedIssueBackoffEligible) return false;
-  // A fresh comment attached to the wake is a new human/board signal — always
-  // let it through so the assignee can respond (blocked-issue comment contract).
-  if (readNonEmptyString(input.wakeCommentId)) return false;
-
-  const wakeReason = readNonEmptyString(input.wakeReason);
-  if (wakeReason) {
-    if (HUMAN_BLOCKED_BACKOFF_NEW_SIGNAL_WAKE_REASONS.has(wakeReason)) return false;
-    // Execution-state transitions and explicit issue interactions are directed,
-    // new-signal wakes; never suppress them.
-    if (wakeReason.startsWith("execution_")) return false;
-    if (wakeReason.startsWith("issue_interaction")) return false;
-  }
-
-  // Everything else (heartbeat_timer, issue_monitor_*, reconcile/continuation
-  // re-triage, generic scheduler wakes) is idle re-triage churn with no new
-  // signal since the last block — back off.
   return true;
 }
 
@@ -4299,6 +4182,8 @@ const INTERACTION_CONTINUATION_CONTEXT_KEYS = [
   "interactionStatus",
   "continuationPolicy",
   "checkboxSelection",
+  "itemVerdicts",
+  "newlyResolvedItemIds",
 ] as const;
 
 function isInteractionResolutionWakePayload(payload: Record<string, unknown> | null | undefined) {
@@ -4656,6 +4541,7 @@ export async function buildPaperclipWakePayload(input: {
       : [],
     executionStage: Object.keys(executionStage).length > 0 ? executionStage : null,
     taskWatchdog: (input.contextSnapshot.taskWatchdog ?? null) as unknown,
+    skillTest: (input.contextSnapshot.paperclipSkillTest ?? null) as unknown,
     continuationSummary: safeContinuationSummary
       ? {
           key: safeContinuationSummary.key,
@@ -5001,6 +4887,13 @@ export function buildPaperclipTaskMarkdown(input: {
         "Planning mode directive:",
         directive,
       );
+    } else if (issue.workMode === "skill_test") {
+      lines.push(
+        `- Work mode: ${quoteTaskScalar("skill_test")}`,
+        "",
+        "Skill test mode directive:",
+        "You are testing a pinned skill revision. Make no durable changes outside this issue. Do not push, publish, send external messages, or mutate other issues. Write your final output as issue document `output`, then finish by marking this issue done.",
+      );
     } else if (acceptedPlanContinuation) {
       lines.push(
         "",
@@ -5128,6 +5021,40 @@ export function normalizeSessionParams(params: Record<string, unknown> | null | 
 }
 
 type RunSessionOutcome = "succeeded" | "interrupted" | "failed" | "cancelled" | "timed_out";
+
+type SkillTestHeartbeatCompletion = {
+  outcome: "failed" | "cancelled";
+  error: string | null;
+  heartbeatOutcome: RunSessionOutcome;
+};
+
+export function resolveSkillTestRunCompletionForHeartbeatOutcome(
+  outcome: RunSessionOutcome,
+  error: string | null | undefined,
+): SkillTestHeartbeatCompletion | null {
+  if (outcome === "cancelled") {
+    return {
+      outcome: "cancelled",
+      error: error ?? "Harness run was cancelled",
+      heartbeatOutcome: outcome,
+    };
+  }
+  if (outcome === "timed_out") {
+    return {
+      outcome: "failed",
+      error: error ?? "Timed out",
+      heartbeatOutcome: outcome,
+    };
+  }
+  if (outcome === "failed") {
+    return {
+      outcome: "failed",
+      error: error ?? "Adapter failed",
+      heartbeatOutcome: outcome,
+    };
+  }
+  return null;
+}
 
 const HERMES_ADAPTER_TYPE = "hermes_local";
 const HERMES_SESSION_ID_REGEX = /^(?:\d{8}_\d{6}_[A-Za-z0-9_-]{4,}|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$/;
@@ -5300,8 +5227,9 @@ function isTruthyRuntimeEnvValue(value: string | undefined) {
 
 export function resolveHeartbeatSchedulingSuppression(
   env: Record<string, string | undefined> = process.env,
+  overrides: { allowWorktreeRunExecution?: boolean } = {},
 ): { suppressed: boolean; reason: "worktree_instance" | "database_restore_in_progress" | null } {
-  if (isTruthyRuntimeEnvValue(env.PAPERCLIP_IN_WORKTREE)) {
+  if (isTruthyRuntimeEnvValue(env.PAPERCLIP_IN_WORKTREE) && !overrides.allowWorktreeRunExecution) {
     return { suppressed: true, reason: "worktree_instance" };
   }
   if (
@@ -5319,7 +5247,52 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
     enabled: (await instanceSettings.getGeneral()).censorUsernameInLogs,
   });
   const runtimeEnv = options.runtimeEnv ?? process.env;
-  const getSchedulingSuppression = () => resolveHeartbeatSchedulingSuppression(runtimeEnv);
+  const inWorktreeRuntime = isTruthyRuntimeEnvValue(runtimeEnv.PAPERCLIP_IN_WORKTREE);
+  // Preview worktree instances suppress the run engine by default. Users can lift
+  // that per-worktree via the `enableWorktreeRunExecution` experimental setting
+  // (worktree instances have their own isolated DB, so it can't affect the parent).
+  // Only worktree runtimes ever read the setting; a short TTL keeps the hot-path
+  // suppression checks off the DB, and a read failure falls back to prior/default
+  // (fail closed to suppression).
+  let cachedWorktreeRunExecutionOverride: { allowed: boolean; cutoff: Date | null; at: number } = {
+    allowed: false,
+    cutoff: null,
+    at: 0,
+  };
+  const WORKTREE_RUN_EXECUTION_OVERRIDE_TTL_MS = 3_000;
+  const resolveWorktreeRunExecutionOverride = async () => {
+    if (!inWorktreeRuntime) return { allowed: false, cutoff: null };
+    const now = Date.now();
+    if (now - cachedWorktreeRunExecutionOverride.at < WORKTREE_RUN_EXECUTION_OVERRIDE_TTL_MS) {
+      return cachedWorktreeRunExecutionOverride;
+    }
+    try {
+      const activation = resolveWorktreeRunExecutionActivation(
+        await instanceSettings.getExperimental(),
+        runtimeEnv.PAPERCLIP_INSTANCE_ID?.trim() || null,
+      );
+      const cutoff = activation.armed ? new Date(activation.cutoff) : null;
+      cachedWorktreeRunExecutionOverride = {
+        allowed: Boolean(activation.armed && cutoff && !Number.isNaN(cutoff.getTime())),
+        cutoff: cutoff && !Number.isNaN(cutoff.getTime()) ? cutoff : null,
+        at: now,
+      };
+    } catch {
+      // Keep the prior (default-false) value so a settings read failure fails
+      // closed to the safe suppressed state.
+    }
+    return cachedWorktreeRunExecutionOverride;
+  };
+  const getSchedulingSuppression = async () => {
+    const override = await resolveWorktreeRunExecutionOverride();
+    return resolveHeartbeatSchedulingSuppression(runtimeEnv, {
+      allowWorktreeRunExecution: override.allowed,
+    });
+  };
+  const getWorktreeExecutionCutoff = async () => {
+    const override = await resolveWorktreeRunExecutionOverride();
+    return override.allowed ? override.cutoff : null;
+  };
 
   const runLogStore = getRunLogStore();
   const secretsSvc = secretService(db);
@@ -5346,9 +5319,294 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
   };
   const budgets = budgetService(db, budgetHooks);
   const recovery = recoveryService(db, { enqueueWakeup });
+
+  function isPlanApprovalConfirmationPayload(payload: unknown) {
+    const target = parseObject(parseObject(payload).target);
+    return readNonEmptyString(target.type) === "issue_document" &&
+      readNonEmptyString(target.key) === "plan";
+  }
+
+  async function getAcceptedPlanApprovalInteractionForRun(
+    run: typeof heartbeatRuns.$inferSelect,
+    issueId: string | null,
+  ) {
+    const context = parseObject(run.contextSnapshot);
+    const interactionId = readNonEmptyString(context.interactionId);
+    if (!issueId || !interactionId) return null;
+
+    const interaction = await db
+      .select({
+        id: issueThreadInteractions.id,
+        kind: issueThreadInteractions.kind,
+        status: issueThreadInteractions.status,
+        payload: issueThreadInteractions.payload,
+        result: issueThreadInteractions.result,
+      })
+      .from(issueThreadInteractions)
+      .where(
+        and(
+          eq(issueThreadInteractions.companyId, run.companyId),
+          eq(issueThreadInteractions.issueId, issueId),
+          eq(issueThreadInteractions.id, interactionId),
+        ),
+      )
+      .then((rows) => rows[0] ?? null);
+
+    if (!interaction) return null;
+    if (interaction.kind !== "request_confirmation" || interaction.status !== "accepted") return null;
+    return isPlanApprovalConfirmationPayload(interaction.payload) ? interaction : null;
+  }
+
+  function planApprovalResumeFailureErrorCode(run: typeof heartbeatRuns.$inferSelect) {
+    return readNonEmptyString(run.errorCode) ?? "unknown_error";
+  }
+
+  function buildPlanApprovalResumeFailureComment(input: {
+    run: typeof heartbeatRuns.$inferSelect;
+    status: "retrying" | "needs_attention";
+    attempt: number;
+    maxAttempts: number;
+  }) {
+    const errorCode = planApprovalResumeFailureErrorCode(input.run);
+    if (input.status === "retrying") {
+      return `Agent failed to resume after approval: \`${errorCode}\` — retrying (attempt ${input.attempt}/${input.maxAttempts})`;
+    }
+    return `Agent failed to resume after approval: \`${errorCode}\` — needs attention`;
+  }
+
+  function buildPlanApprovalResumeFailureResult(input: {
+    run: typeof heartbeatRuns.$inferSelect;
+    status: "retrying" | "needs_attention";
+    attempt: number;
+    maxAttempts: number;
+    retryRunId?: string | null;
+    recoveryActionId?: string | null;
+  }): NonNullable<RequestConfirmationResult["resumeFailure"]> {
+    return {
+      status: input.status,
+      errorCode: planApprovalResumeFailureErrorCode(input.run),
+      attempt: input.attempt,
+      maxAttempts: input.maxAttempts,
+      runId: input.run.id,
+      retryRunId: input.retryRunId ?? null,
+      recoveryActionId: input.recoveryActionId ?? null,
+      updatedAt: new Date().toISOString(),
+    };
+  }
+
+  async function updatePlanApprovalInteractionResumeFailure(input: {
+    interaction: NonNullable<Awaited<ReturnType<typeof getAcceptedPlanApprovalInteractionForRun>>>;
+    failure: NonNullable<RequestConfirmationResult["resumeFailure"]>;
+  }) {
+    const result = parseObject(input.interaction.result);
+    const nextResult = {
+      ...result,
+      version: 1 as const,
+      outcome: "accepted" as const,
+      resumeFailure: input.failure,
+    } satisfies RequestConfirmationResult;
+
+    await db
+      .update(issueThreadInteractions)
+      .set({
+        result: nextResult,
+        updatedAt: new Date(),
+      })
+      .where(eq(issueThreadInteractions.id, input.interaction.id));
+  }
+
+  async function addPlanApprovalResumeFailureCommentOnce(input: {
+    issueId: string;
+    run: typeof heartbeatRuns.$inferSelect;
+    body: string;
+  }) {
+    const existing = await db
+      .select({ id: issueComments.id })
+      .from(issueComments)
+      .where(
+        and(
+          eq(issueComments.companyId, input.run.companyId),
+          eq(issueComments.issueId, input.issueId),
+          or(
+            eq(issueComments.body, input.body),
+            sql`${issueComments.body} like ${`${input.body}\n%`}`,
+          ),
+        ),
+      )
+      .limit(1)
+      .then((rows) => rows[0] ?? null);
+    if (existing) return null;
+    return issuesSvc.addComment(input.issueId, input.body, { runId: input.run.id }, { authorType: "system" });
+  }
+
+  async function getActiveRecoveryActionId(companyId: string, sourceIssueId: string) {
+    return db
+      .select({ id: issueRecoveryActions.id })
+      .from(issueRecoveryActions)
+      .where(
+        and(
+          eq(issueRecoveryActions.companyId, companyId),
+          eq(issueRecoveryActions.sourceIssueId, sourceIssueId),
+          inArray(issueRecoveryActions.status, ["active", "escalated"]),
+        ),
+      )
+      .orderBy(desc(issueRecoveryActions.updatedAt))
+      .limit(1)
+      .then((rows) => rows[0]?.id ?? null);
+  }
+
+  async function recordPlanApprovalResumeFailureRetry(input: {
+    run: typeof heartbeatRuns.$inferSelect;
+    issueId: string | null;
+    retryRunId: string | null;
+    attempt: number;
+    maxAttempts: number;
+  }) {
+    const interaction = await getAcceptedPlanApprovalInteractionForRun(input.run, input.issueId);
+    if (!interaction || !input.issueId) return null;
+
+    const body = buildPlanApprovalResumeFailureComment({
+      run: input.run,
+      status: "retrying",
+      attempt: input.attempt,
+      maxAttempts: input.maxAttempts,
+    });
+    await addPlanApprovalResumeFailureCommentOnce({
+      issueId: input.issueId,
+      run: input.run,
+      body,
+    });
+    await updatePlanApprovalInteractionResumeFailure({
+      interaction,
+      failure: buildPlanApprovalResumeFailureResult({
+        run: input.run,
+        status: "retrying",
+        attempt: input.attempt,
+        maxAttempts: input.maxAttempts,
+        retryRunId: input.retryRunId,
+      }),
+    });
+    return interaction.id;
+  }
+
+  async function escalatePlanApprovalResumeFailureNeedsAttention(input: {
+    run: typeof heartbeatRuns.$inferSelect;
+    issueId: string | null;
+    attempt: number;
+    maxAttempts: number;
+  }) {
+    const interaction = await getAcceptedPlanApprovalInteractionForRun(input.run, input.issueId);
+    if (!interaction || !input.issueId) return null;
+
+    const issue = await db
+      .select()
+      .from(issues)
+      .where(and(eq(issues.companyId, input.run.companyId), eq(issues.id, input.issueId)))
+      .then((rows) => rows[0] ?? null);
+    if (!issue) return null;
+    if (issue.status !== "todo" && issue.status !== "in_progress" && issue.status !== "in_review") return null;
+
+    const body = buildPlanApprovalResumeFailureComment({
+      run: input.run,
+      status: "needs_attention",
+      attempt: input.attempt,
+      maxAttempts: input.maxAttempts,
+    });
+    await recovery.escalateStrandedAssignedIssue({
+      issue,
+      previousStatus: issue.status,
+      latestRun: input.run,
+      comment: body,
+    });
+    await addPlanApprovalResumeFailureCommentOnce({
+      issueId: issue.id,
+      run: input.run,
+      body,
+    });
+
+    const recoveryActionId = await getActiveRecoveryActionId(issue.companyId, issue.id);
+    await updatePlanApprovalInteractionResumeFailure({
+      interaction,
+      failure: buildPlanApprovalResumeFailureResult({
+        run: input.run,
+        status: "needs_attention",
+        attempt: input.attempt,
+        maxAttempts: input.maxAttempts,
+        recoveryActionId,
+      }),
+    });
+    return interaction.id;
+  }
+
   const productivityReviews = productivityReviewService(db, { enqueueWakeup });
   const taskWatchdogs = taskWatchdogService(db, { enqueueWakeup });
   let unsafeTextProjectionPromise: Promise<boolean> | null = null;
+
+  async function completeSkillTestRunForHeartbeatOutcome(input: {
+    run: typeof heartbeatRuns.$inferSelect;
+    issueId: string | null;
+    issueWorkMode?: string | null;
+    outcome: RunSessionOutcome;
+    error: string | null;
+  }) {
+    const completion = resolveSkillTestRunCompletionForHeartbeatOutcome(input.outcome, input.error);
+    if (!completion || !input.issueId) return null;
+
+    let isSkillTestIssue = input.issueWorkMode === "skill_test";
+    if (!isSkillTestIssue && input.issueWorkMode === undefined) {
+      const issueRow = await db
+        .select({
+          workMode: issues.workMode,
+          harnessKind: issues.harnessKind,
+        })
+        .from(issues)
+        .where(and(eq(issues.companyId, input.run.companyId), eq(issues.id, input.issueId)))
+        .then((rows) => rows[0] ?? null);
+      isSkillTestIssue = issueRow?.workMode === "skill_test" || issueRow?.harnessKind === "skill_test";
+    }
+    if (!isSkillTestIssue) return null;
+
+    const existingRun = await db
+      .select({
+        id: companySkillTestRuns.id,
+        status: companySkillTestRuns.status,
+      })
+      .from(companySkillTestRuns)
+      .where(and(
+        eq(companySkillTestRuns.companyId, input.run.companyId),
+        eq(companySkillTestRuns.issueId, input.issueId),
+      ))
+      .then((rows) => rows[0] ?? null);
+    if (!existingRun || ["succeeded", "failed", "cancelled"].includes(existingRun.status)) return null;
+
+    const completedRun = await companySkills.completeTestRunForIssue({
+      companyId: input.run.companyId,
+      issueId: input.issueId,
+      outcome: completion.outcome,
+      error: completion.error,
+    });
+    if (!completedRun) return null;
+
+    await logActivity(db, {
+      companyId: input.run.companyId,
+      actorType: "system",
+      actorId: "heartbeat_finalize",
+      agentId: input.run.agentId,
+      runId: input.run.id,
+      action: "company.skill_test_run_completed",
+      entityType: "company_skill_test_run",
+      entityId: completedRun.id,
+      details: {
+        issueId: input.issueId,
+        status: completedRun.status,
+        outputDocumentKey: completedRun.outputDocumentKey,
+        heartbeatOutcome: completion.heartbeatOutcome,
+        source: "heartbeat.run_finalized",
+      },
+    });
+
+    return completedRun;
+  }
 
   async function releaseEnvironmentLeasesForRun(input: {
     runId: string;
@@ -5501,6 +5759,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
         assigneeAgentId: issues.assigneeAgentId,
         assigneeAdapterOverrides: issues.assigneeAdapterOverrides,
         executionPolicy: issues.executionPolicy,
+        executionState: issues.executionState,
         executionWorkspaceSettings: issues.executionWorkspaceSettings,
         parentId: issues.parentId,
         createdByUserId: issues.createdByUserId,
@@ -5513,6 +5772,54 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
       .from(issues)
       .where(and(eq(issues.id, issueId), eq(issues.companyId, companyId)))
       .then((rows) => rows[0] ?? null);
+  }
+
+  async function getPinnedSkillTestContext(companyId: string, issueId: string) {
+    const row = await db
+      .select({
+        testRunId: companySkillTestRuns.id,
+        skillId: companySkillTestRuns.skillId,
+        inputId: companySkillTestRuns.inputId,
+        skillVersionId: companySkillTestRuns.skillVersionId,
+        outputDocumentKey: companySkillTestRuns.outputDocumentKey,
+        fileInventory: companySkillVersions.fileInventory,
+        revisionNumber: companySkillVersions.revisionNumber,
+        label: companySkillVersions.label,
+      })
+      .from(companySkillTestRuns)
+      .innerJoin(
+        companySkillVersions,
+        and(
+          eq(companySkillVersions.id, companySkillTestRuns.skillVersionId),
+          eq(companySkillVersions.companyId, companySkillTestRuns.companyId),
+        ),
+      )
+      .where(and(eq(companySkillTestRuns.companyId, companyId), eq(companySkillTestRuns.issueId, issueId)))
+      .then((rows) => rows[0] ?? null);
+    if (!row) return null;
+    const fileInventory = Array.isArray(row.fileInventory)
+      ? row.fileInventory.flatMap((entry) => {
+        if (!entry || typeof entry !== "object" || Array.isArray(entry)) return [];
+        const record = entry as unknown as Record<string, unknown>;
+        const path = typeof record.path === "string" ? record.path : "";
+        if (!path) return [];
+        return [{
+          path,
+          kind: typeof record.kind === "string" ? record.kind : "other",
+          content: typeof record.content === "string" ? record.content : "",
+        }];
+      })
+      : [];
+    return {
+      testRunId: row.testRunId,
+      skillId: row.skillId,
+      inputId: row.inputId ?? null,
+      skillVersionId: row.skillVersionId,
+      revisionNumber: row.revisionNumber,
+      label: row.label ?? null,
+      outputDocumentKey: row.outputDocumentKey,
+      fileInventory,
+    };
   }
 
   async function getRoutineEnvForExecutionIssue(
@@ -5912,7 +6219,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
           eq(issues.companyId, claimed.companyId),
           eq(issues.originKind, RECOVERY_ORIGIN_KINDS.strandedIssueRecovery),
           eq(issues.originId, claimed.id),
-          isNull(issues.hiddenAt),
+          visibleIssueCondition(),
           notInArray(issues.status, ["done", "cancelled"]),
         ),
       )
@@ -6484,9 +6791,13 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
     runId: string;
     sessionId: string | null;
     rawUsage: UsageTotals | null;
+    usageBasis?: "per_run" | "session_cumulative" | null;
   }) {
-    const { agentId, runId, sessionId, rawUsage } = input;
-    if (!sessionId || !rawUsage) {
+    const { agentId, runId, sessionId, rawUsage, usageBasis } = input;
+    // Adapters that declare per-run usage (e.g. the ACPX lane reports each
+    // turn's tokens, not session totals) must not be session-delta'd, or
+    // consecutive runs would be undercounted.
+    if (!sessionId || !rawUsage || usageBasis === "per_run") {
       return {
         normalizedUsage: rawUsage,
         previousRawUsage: null as UsageTotals | null,
@@ -7338,9 +7649,24 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
     return `[${label}](/${prefix}/issues/${label})`;
   }
 
+  function hasUnmanagedBackgroundTaskEvidence(resultJson: Record<string, unknown> | null | undefined) {
+    const evidence = parseObject(resultJson?.unmanagedBackgroundTask);
+    return evidence.stopped === true &&
+      (evidence.stopReason === UNMANAGED_BACKGROUND_TASK_STOP_REASON ||
+        evidence.reason === UNMANAGED_BACKGROUND_TASK_LIVENESS_REASON);
+  }
+
+  function withUnmanagedBackgroundTaskStopReason(resultJson: Record<string, unknown> | null | undefined) {
+    return {
+      ...(resultJson ?? {}),
+      stopReason: UNMANAGED_BACKGROUND_TASK_STOP_REASON,
+    };
+  }
+
   async function buildDetectedSuccessfulRunProgressSummary(run: typeof heartbeatRuns.$inferSelect) {
     const resultJson = parseObject(run.resultJson);
     const candidates = [
+      hasUnmanagedBackgroundTaskEvidence(resultJson) ? UNMANAGED_BACKGROUND_TASK_LIVENESS_REASON : null,
       readNonEmptyString(run.nextAction) ? `Next action noted: ${readNonEmptyString(run.nextAction)}` : null,
       readNonEmptyString(run.livenessReason),
       readNonEmptyString(resultJson.summary),
@@ -7404,9 +7730,8 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
         assigneeAgentId: issues.assigneeAgentId,
         assigneeUserId: issues.assigneeUserId,
         executionState: issues.executionState,
+        monitorNextCheckAt: issues.monitorNextCheckAt,
         projectId: issues.projectId,
-        originKind: issues.originKind,
-        originId: issues.originId,
       })
       .from(issues)
       .where(and(eq(issues.id, issueId), eq(issues.companyId, run.companyId)))
@@ -7534,7 +7859,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
                 RECOVERY_ORIGIN_KINDS.issueGraphLivenessEscalation,
               ]),
               eq(issues.originId, issue.id),
-              isNull(issues.hiddenAt),
+              visibleIssueCondition(),
               notInArray(issues.status, ["done", "cancelled"]),
             ),
           )
@@ -7561,12 +7886,11 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
           .select({ id: routines.id })
           .from(routines)
           .where(
-            activeRoutineContinuationWhere({
-              companyId: issue.companyId,
-              issueId: issue.id,
-              originKind: issue.originKind,
-              originId: issue.originId,
-            }),
+            and(
+              eq(routines.companyId, issue.companyId),
+              eq(routines.parentIssueId, issue.id),
+              eq(routines.status, "active"),
+            ),
           )
           .limit(1)
           .then((rows) => rows[0] ?? null)
@@ -7583,6 +7907,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
       hasActiveExecutionPath: Boolean(activeExecutionPath),
       hasQueuedWake: Boolean(queuedWake),
       hasPendingInteractionOrApproval: Boolean(pendingInteraction || pendingApproval),
+      hasPersistedMonitor: Boolean(issue?.monitorNextCheckAt),
       hasExplicitBlockerPath: Boolean(explicitBlocker),
       hasOpenRecoveryIssue: Boolean(openRecoveryIssue),
       hasPauseHold: Boolean(pauseHold),
@@ -7592,6 +7917,17 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
     });
 
     if (decision.kind !== "enqueue" || !issue) return;
+
+    if (hasUnmanagedBackgroundTaskEvidence(parseObject(run.resultJson))) {
+      await db
+        .update(heartbeatRuns)
+        .set({
+          livenessReason: UNMANAGED_BACKGROUND_TASK_LIVENESS_REASON,
+          resultJson: withUnmanagedBackgroundTaskStopReason(parseObject(run.resultJson)),
+          updatedAt: new Date(),
+        })
+        .where(eq(heartbeatRuns.id, run.id));
+    }
 
     const handoffRun = await enqueueWakeup(run.agentId, {
       source: "automation",
@@ -8704,16 +9040,12 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
     const retryReason = opts?.retryReason ?? BOUNDED_TRANSIENT_HEARTBEAT_RETRY_REASON;
     const wakeReason = opts?.wakeReason ?? BOUNDED_TRANSIENT_HEARTBEAT_RETRY_WAKE_REASON;
     const maxAttempts = Math.max(0, Math.floor(opts?.maxAttempts ?? BOUNDED_TRANSIENT_HEARTBEAT_RETRY_MAX_ATTEMPTS));
-    // Promoted scheduled retries keep their row, including retry metadata.
-    // Only inherit an attempt counter when it belongs to this retry reason;
-    // otherwise one recovery chain can dilute or exhaust another chain's budget.
     const priorAttempt = run.scheduledRetryReason === retryReason
       ? (run.scheduledRetryAttempt ?? 0)
       : 0;
     const nextAttempt = priorAttempt + (opts?.preserveRetryAttempt ? 0 : 1);
-    const hasAttemptBudget = maxAttempts > 0 && nextAttempt <= maxAttempts;
-    const baseSchedule = opts?.delayMs != null
-      ? hasAttemptBudget
+    const computedBaseSchedule = opts?.delayMs != null
+      ? nextAttempt <= maxAttempts
         ? {
             attempt: nextAttempt,
             baseDelayMs: Math.max(0, Math.floor(opts.delayMs)),
@@ -8722,9 +9054,10 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
             maxAttempts,
           }
         : null
-      : hasAttemptBudget
+      : nextAttempt <= maxAttempts
         ? computeBoundedTransientHeartbeatRetrySchedule(nextAttempt, now, opts?.random)
         : null;
+    const baseSchedule = computedBaseSchedule ? { ...computedBaseSchedule, maxAttempts } : null;
     const transientRecovery =
       retryReason === BOUNDED_TRANSIENT_HEARTBEAT_RETRY_REASON
         ? readTransientRecoveryContractFromRun(run)
@@ -8734,19 +9067,34 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
         ? resolveCodexTransientFallbackMode(nextAttempt)
         : null;
     const transientRetryNotBefore = transientRecovery?.retryNotBefore ?? null;
+    const contextSnapshot = parseObject(run.contextSnapshot);
+    const issueId = readNonEmptyString(contextSnapshot.issueId);
 
     if (!baseSchedule) {
       await appendRunEvent(run, await nextRunEventSeq(run.id), {
         eventType: "lifecycle",
         stream: "system",
         level: "warn",
-        message: `Bounded retry exhausted after ${priorAttempt} scheduled attempts; no further automatic retry will be queued`,
+        message: `Bounded retry exhausted after ${run.scheduledRetryAttempt ?? 0} scheduled attempts; no further automatic retry will be queued`,
         payload: {
           retryReason,
-          scheduledRetryAttempt: priorAttempt,
+          scheduledRetryAttempt: run.scheduledRetryAttempt ?? 0,
           maxAttempts,
         },
       });
+      if (retryReason === INTERACTION_CONTINUATION_INFRA_RETRY_REASON) {
+        await escalatePlanApprovalResumeFailureNeedsAttention({
+          run,
+          issueId,
+          attempt: Math.min(run.scheduledRetryAttempt ?? maxAttempts, maxAttempts),
+          maxAttempts,
+        }).catch((error) => {
+          logger.warn(
+            { err: error, runId: run.id, issueId },
+            "failed to escalate exhausted plan-approval resume failure",
+          );
+        });
+      }
       return {
         outcome: "retry_exhausted" as const,
         attempt: nextAttempt,
@@ -8757,8 +9105,6 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
     if (retryReason !== MAX_TURN_CONTINUATION_RETRY_REASON) {
       const invokability = await getAgentInvokability(agent);
       if (!invokability.invokable) {
-        const contextSnapshot = parseObject(run.contextSnapshot);
-        const issueId = readNonEmptyString(contextSnapshot.issueId);
         await appendRunEvent(run, await nextRunEventSeq(run.id), {
           eventType: "lifecycle",
           stream: "system",
@@ -8791,10 +9137,17 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
           }
         : baseSchedule;
 
-    const contextSnapshot = parseObject(run.contextSnapshot);
-    const issueId = readNonEmptyString(contextSnapshot.issueId);
-    if (retryReason === MAX_TURN_CONTINUATION_RETRY_REASON) {
-      const gate = await evaluateScheduledRetryGate({ run, agent, contextSnapshot, retryReason });
+    const requiresIssueGate =
+      retryReason === MAX_TURN_CONTINUATION_RETRY_REASON ||
+      retryReason === INTERACTION_CONTINUATION_INFRA_RETRY_REASON;
+    if (requiresIssueGate) {
+      const gate = await evaluateScheduledRetryGate({
+        run,
+        agent,
+        contextSnapshot,
+        retryReason,
+        enforceIssueExecutionLock: retryReason === MAX_TURN_CONTINUATION_RETRY_REASON,
+      });
       if (!gate.allowed) {
         await appendRunEvent(run, await nextRunEventSeq(run.id), {
           eventType: "lifecycle",
@@ -8818,11 +9171,38 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
     }
     const taskKey = deriveTaskKeyWithHeartbeatFallback(contextSnapshot, null);
     const sessionBefore = await resolveSessionBeforeForWakeup(agent, taskKey);
+    const interactionContinuationPayload = retryReason === INTERACTION_CONTINUATION_INFRA_RETRY_REASON
+      ? {
+          mutation: "interaction",
+          interactionId: readNonEmptyString(contextSnapshot.interactionId),
+          interactionKind: readNonEmptyString(contextSnapshot.interactionKind),
+          interactionStatus: readNonEmptyString(contextSnapshot.interactionStatus),
+          continuationPolicy: readNonEmptyString(contextSnapshot.continuationPolicy),
+        }
+      : {};
+    const workspaceValidationRetryPayload =
+      retryReason === INTERACTION_CONTINUATION_INFRA_RETRY_REASON && isWorkspaceValidationFailedRun(run)
+        ? readWorkspaceValidationPayloadFromRun(run)
+        : null;
+    const shouldQuarantineWorkspaceForRetry =
+      workspaceValidationRetryPayload !== null &&
+      Object.keys(workspaceValidationRetryPayload).length > 0;
     const retryContextSnapshot: Record<string, unknown> = withRecoveryModelProfileHint({
       ...contextSnapshot,
       retryOfRunId: run.id,
       wakeReason,
       retryReason,
+      ...(shouldQuarantineWorkspaceForRetry
+        ? {
+            workspaceValidationRecovery: {
+              strategy: "quarantine_failed_workspace_and_retry_clean",
+              sourceRunId: run.id,
+              reason: readNonEmptyString(workspaceValidationRetryPayload?.reason) ?? WORKSPACE_VALIDATION_FAILURE_CODE,
+              fingerprint: readNonEmptyString(workspaceValidationRetryPayload?.fingerprint),
+              failedExecutionWorkspaceId: readNonEmptyString(workspaceValidationRetryPayload?.executionWorkspaceId),
+            },
+          }
+        : {}),
       ...(transientRecovery ? { errorFamily: transientRecovery.errorFamily } : {}),
       scheduledRetryAttempt: schedule.attempt,
       scheduledRetryAt: schedule.dueAt.toISOString(),
@@ -8833,9 +9213,11 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
       ...(codexTransientFallbackMode ? { codexTransientFallbackMode } : {}),
     }, "normal_model");
     const responsibleUserId = await resolveResponsibleUserIdForRunContext(run, retryContextSnapshot);
-    const maxTurnContinuationIdempotencyKey = retryReason === MAX_TURN_CONTINUATION_RETRY_REASON
+    const continuationRetryIdempotencyKey = retryReason === MAX_TURN_CONTINUATION_RETRY_REASON
       ? `max-turn-continuation:${run.companyId}:${issueId ?? "no-issue"}:${run.id}:${schedule.attempt}`
-      : null;
+      : retryReason === INTERACTION_CONTINUATION_INFRA_RETRY_REASON
+        ? `interaction-continuation:${run.companyId}:${issueId ?? "no-issue"}:${run.id}:${schedule.attempt}`
+        : null;
 
     type ScheduledRetryTransactionResult =
       | {
@@ -8857,19 +9239,8 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
           details: Record<string, unknown>;
         };
 
-    // Cooldown retries dedupe by issue rather than by failing run: two runs on
-    // the same issue can hit a double-limit milliseconds apart (they raced for
-    // the checkout), and per-run dedupe would still queue one retry each. The
-    // FOR UPDATE row lock below serializes the twins so exactly one live retry
-    // survives per issue.
-    const issueScopedRetryDedupe = retryReason === MASTER_RUNTIME_ALL_LIMITED_RETRY_REASON;
-    const guardedRetryReason =
-      retryReason === MAX_TURN_CONTINUATION_RETRY_REASON || issueScopedRetryDedupe;
-    const suppressionLabel = issueScopedRetryDedupe
-      ? "master-runtime cooldown retry"
-      : "max-turn continuation";
     const scheduleResult = await db.transaction(async (tx): Promise<ScheduledRetryTransactionResult> => {
-      if (guardedRetryReason) {
+      if (retryReason === INTERACTION_CONTINUATION_INFRA_RETRY_REASON) {
         if (issueId) {
           await tx.execute(
             sql`select id from issues where company_id = ${run.companyId} and id = ${issueId} for update`,
@@ -8886,27 +9257,68 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
           .where(
             and(
               eq(heartbeatRuns.companyId, run.companyId),
+              eq(heartbeatRuns.retryOfRunId, run.id),
               eq(heartbeatRuns.scheduledRetryReason, retryReason),
-              inArray(heartbeatRuns.status, [...SCHEDULED_RETRY_LIVE_RUN_STATUSES]),
-              ne(heartbeatRuns.id, run.id),
-              issueScopedRetryDedupe && issueId
-                ? and(
-                    // Scope to the same agent so a stale retry left over from a
-                    // previous assignee cannot satisfy the dedupe for the new
-                    // assignee's run — it would be cancelled as issue_reassigned
-                    // at promotion, leaving no live cooldown retry at all.
-                    eq(heartbeatRuns.agentId, run.agentId),
-                    sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}`,
-                  )
-                : and(
-                    eq(heartbeatRuns.retryOfRunId, run.id),
-                    ...(issueScopedRetryDedupe
-                      ? []
-                      : [eq(heartbeatRuns.scheduledRetryAttempt, schedule.attempt)]),
-                    issueId
-                      ? sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}`
-                      : sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' is null`,
-                  ),
+              eq(heartbeatRuns.scheduledRetryAttempt, schedule.attempt),
+              inArray(heartbeatRuns.status, [...MAX_TURN_CONTINUATION_LIVE_RUN_STATUSES]),
+              issueId
+                ? sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}`
+                : sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' is null`,
+            ),
+          )
+          .orderBy(asc(heartbeatRuns.createdAt), asc(heartbeatRuns.id))
+          .limit(1)
+          .then((rows) => rows[0] ?? null);
+
+        if (existingContinuation) {
+          if (existingContinuation.wakeupRequestId) {
+            const existingWakeup = await tx
+              .select({ coalescedCount: agentWakeupRequests.coalescedCount })
+              .from(agentWakeupRequests)
+              .where(eq(agentWakeupRequests.id, existingContinuation.wakeupRequestId))
+              .then((rows) => rows[0] ?? null);
+
+            await tx
+              .update(agentWakeupRequests)
+              .set({
+                coalescedCount: (existingWakeup?.coalescedCount ?? 0) + 1,
+                updatedAt: now,
+              })
+              .where(eq(agentWakeupRequests.id, existingContinuation.wakeupRequestId));
+          }
+
+          return {
+            outcome: "scheduled",
+            run: existingContinuation,
+            reusedExisting: true,
+          };
+        }
+      }
+
+      if (retryReason === MAX_TURN_CONTINUATION_RETRY_REASON) {
+        if (issueId) {
+          await tx.execute(
+            sql`select id from issues where company_id = ${run.companyId} and id = ${issueId} for update`,
+          );
+        } else {
+          await tx.execute(
+            sql`select id from heartbeat_runs where company_id = ${run.companyId} and id = ${run.id} for update`,
+          );
+        }
+
+        const existingContinuation = await tx
+          .select()
+          .from(heartbeatRuns)
+          .where(
+            and(
+              eq(heartbeatRuns.companyId, run.companyId),
+              eq(heartbeatRuns.retryOfRunId, run.id),
+              eq(heartbeatRuns.scheduledRetryReason, retryReason),
+              eq(heartbeatRuns.scheduledRetryAttempt, schedule.attempt),
+              inArray(heartbeatRuns.status, [...MAX_TURN_CONTINUATION_LIVE_RUN_STATUSES]),
+              issueId
+                ? sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}`
+                : sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' is null`,
             ),
           )
           .orderBy(asc(heartbeatRuns.createdAt), asc(heartbeatRuns.id))
@@ -8952,7 +9364,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
           if (!lockedIssue) {
             return {
               outcome: "not_scheduled",
-              reason: `Scheduled ${suppressionLabel} suppressed because the target issue no longer exists`,
+              reason: "Scheduled max-turn continuation suppressed because the target issue no longer exists",
               errorCode: "issue_not_found",
               issueId,
               details: { issueId },
@@ -8962,7 +9374,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
           if (lockedIssue.assigneeAgentId !== run.agentId) {
             return {
               outcome: "not_scheduled",
-              reason: `Scheduled ${suppressionLabel} suppressed because issue ownership changed`,
+              reason: "Scheduled max-turn continuation suppressed because issue ownership changed",
               errorCode: "issue_reassigned",
               issueId,
               details: {
@@ -8976,39 +9388,28 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
           if (lockedIssue.status === "cancelled" || lockedIssue.status === "done") {
             return {
               outcome: "not_scheduled",
-              reason: `Scheduled ${suppressionLabel} suppressed because issue reached terminal status (${lockedIssue.status})`,
+              reason: `Scheduled max-turn continuation suppressed because issue reached terminal status (${lockedIssue.status})`,
               errorCode: lockedIssue.status === "cancelled" ? "issue_cancelled" : "issue_terminal_status",
               issueId,
               details: { issueId, currentStatus: lockedIssue.status },
             };
           }
 
-          // A cooldown retry only needs the issue to still be workable by this
-          // agent: it may legitimately sit in `in_review`/`todo` when the failed
-          // run was a comment wake rather than a checkout. Max-turn
-          // continuations, by contrast, resume a specific in-flight execution.
-          if (retryReason === MAX_TURN_CONTINUATION_RETRY_REASON && lockedIssue.status !== "in_progress") {
+          if (lockedIssue.status !== "in_progress") {
             return {
               outcome: "not_scheduled",
-              reason: `Scheduled ${suppressionLabel} suppressed because issue is no longer in_progress (current status: ${lockedIssue.status})`,
+              reason: `Scheduled max-turn continuation suppressed because issue is no longer in_progress (current status: ${lockedIssue.status})`,
               errorCode: "issue_not_in_progress",
               issueId,
               details: { issueId, currentStatus: lockedIssue.status, requiredStatus: "in_progress" },
             };
           }
 
-          // Cooldown retries tolerate an unlocked issue (the retry checks out on
-          // dispatch) but must not shadow a lock held by another live run — that
-          // run owns recovery for the issue.
-          const executionLockConflict =
-            retryReason === MAX_TURN_CONTINUATION_RETRY_REASON
-              ? lockedIssue.executionRunId !== run.id
-              : lockedIssue.executionRunId != null && lockedIssue.executionRunId !== run.id;
-          if (executionLockConflict) {
+          if (lockedIssue.executionRunId !== run.id) {
             return {
               outcome: "not_scheduled",
               reason:
-                `Scheduled ${suppressionLabel} suppressed because the issue execution lock belongs to a different run`,
+                "Scheduled max-turn continuation suppressed because the issue execution lock belongs to a different run",
               errorCode: "issue_execution_lock_changed",
               issueId,
               details: {
@@ -9032,6 +9433,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
           payload: withRecoveryModelProfileHint({
             ...(issueId ? { issueId } : {}),
             retryOfRunId: run.id,
+            ...interactionContinuationPayload,
             retryReason,
             ...(transientRecovery ? { errorFamily: transientRecovery.errorFamily } : {}),
             scheduledRetryAttempt: schedule.attempt,
@@ -9045,7 +9447,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
           status: "queued",
           requestedByActorType: "system",
           requestedByActorId: null,
-          idempotencyKey: maxTurnContinuationIdempotencyKey,
+          idempotencyKey: continuationRetryIdempotencyKey,
           updatedAt: now,
         })
         .returning()
@@ -9081,6 +9483,94 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
         })
         .where(eq(agentWakeupRequests.id, wakeupRequest.id));
 
+      let detachWorkspaceFromIssue = false;
+      if (issueId && shouldQuarantineWorkspaceForRetry) {
+        const issueWorkspace = await tx
+          .select({
+            id: issues.id,
+            companyId: issues.companyId,
+            executionWorkspaceId: issues.executionWorkspaceId,
+          })
+          .from(issues)
+          .where(and(eq(issues.id, issueId), eq(issues.companyId, run.companyId)))
+          .for("update")
+          .then((rows) => rows[0] ?? null);
+        const failedExecutionWorkspaceId =
+          readNonEmptyString(workspaceValidationRetryPayload?.executionWorkspaceId) ??
+          readNonEmptyString(issueWorkspace?.executionWorkspaceId);
+
+        if (issueWorkspace && failedExecutionWorkspaceId) {
+          const failedWorkspace = await tx
+            .select({
+              id: executionWorkspaces.id,
+              companyId: executionWorkspaces.companyId,
+              sourceIssueId: executionWorkspaces.sourceIssueId,
+              status: executionWorkspaces.status,
+              metadata: executionWorkspaces.metadata,
+            })
+            .from(executionWorkspaces)
+            .where(and(
+              eq(executionWorkspaces.id, failedExecutionWorkspaceId),
+              eq(executionWorkspaces.companyId, run.companyId),
+            ))
+            .for("update")
+            .then((rows) => rows[0] ?? null);
+
+          const workspaceBelongsToIssue =
+            failedWorkspace
+              ? failedWorkspace.sourceIssueId === issueId
+              : false;
+
+          if (
+            failedWorkspace &&
+            workspaceBelongsToIssue &&
+            issueWorkspace.executionWorkspaceId === failedExecutionWorkspaceId
+          ) {
+            const existingMetadata = parseObject(failedWorkspace.metadata);
+            const quarantine = {
+              reason: WORKSPACE_VALIDATION_FAILURE_CODE,
+              retryReason,
+              sourceRunId: run.id,
+              retryRunId: scheduledRun.id,
+              issueId,
+              sourceIssueId: failedWorkspace.sourceIssueId ?? null,
+              quarantinedAt: now.toISOString(),
+              workspaceValidation: workspaceValidationRetryPayload ?? {},
+            };
+            await tx
+              .update(executionWorkspaces)
+              .set({
+                status: "archived",
+                closedAt: now,
+                cleanupEligibleAt: null,
+                cleanupReason: WORKSPACE_VALIDATION_FAILURE_CODE,
+                metadata: {
+                  ...existingMetadata,
+                  workspaceValidationQuarantine: quarantine,
+                },
+                updatedAt: now,
+              })
+              .where(and(
+                eq(executionWorkspaces.id, failedWorkspace.id),
+                eq(executionWorkspaces.companyId, run.companyId),
+              ));
+
+            await logActivity(tx as unknown as Db, {
+              companyId: run.companyId,
+              actorType: "system",
+              actorId: "heartbeat",
+              agentId: run.agentId,
+              runId: run.id,
+              action: "execution_workspace.workspace_validation_quarantined",
+              entityType: "execution_workspace",
+              entityId: failedWorkspace.id,
+              details: quarantine,
+            });
+            detachWorkspaceFromIssue = issueWorkspace.executionWorkspaceId === failedExecutionWorkspaceId;
+          }
+        }
+      }
+
       if (issueId) {
         await tx
           .update(issues)
@@ -9088,6 +9578,12 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
             executionRunId: scheduledRun.id,
             executionAgentNameKey: normalizeAgentNameKey(agent.name),
             executionLockedAt: now,
+            ...(detachWorkspaceFromIssue
+              ? {
+                  executionWorkspaceId: null,
+                  executionWorkspacePreference: null,
+                }
+              : {}),
             updatedAt: now,
           })
           .where(and(eq(issues.id, issueId), eq(issues.companyId, run.companyId), eq(issues.executionRunId, run.id)));
@@ -9129,11 +9625,11 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
         eventType: "lifecycle",
         stream: "system",
         level: "info",
-        message: `Reused existing ${suppressionLabel} ${retryRun.scheduledRetryAttempt}/${schedule.maxAttempts}`,
+        message: `Reused existing continuation retry ${retryRun.scheduledRetryAttempt}/${schedule.maxAttempts}`,
         payload: {
           retryRunId: retryRun.id,
           retryReason,
-          idempotencyKey: maxTurnContinuationIdempotencyKey,
+          idempotencyKey: continuationRetryIdempotencyKey,
           scheduledRetryAttempt: retryRun.scheduledRetryAttempt,
           scheduledRetryAt: dueAt.toISOString(),
         },
@@ -9170,6 +9666,21 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
       },
     });
 
+    if (retryReason === INTERACTION_CONTINUATION_INFRA_RETRY_REASON) {
+      await recordPlanApprovalResumeFailureRetry({
+        run,
+        issueId,
+        retryRunId: retryRun.id,
+        attempt: schedule.attempt,
+        maxAttempts: schedule.maxAttempts,
+      }).catch((error) => {
+        logger.warn(
+          { err: error, runId: run.id, issueId, retryRunId: retryRun.id },
+          "failed to record plan-approval resume retry failure",
+        );
+      });
+    }
+
     return {
       outcome: "scheduled" as const,
       run: retryRun,
@@ -9179,9 +9690,36 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
     };
   }
 
-  // Terminal escalation for a double-limited master runtime: only reached when
-  // the bounded cooldown-retry budget is exhausted (or force mode disables
-  // fallback), so a human decision is genuinely required.
+  async function scheduleInteractionContinuationInfrastructureRetryIfEligible(
+    run: typeof heartbeatRuns.$inferSelect,
+    agent: typeof agents.$inferSelect,
+  ) {
+    if (!run.wakeupRequestId) return null;
+    if (!isResolvedInteractionContinuationWakeContext(run.contextSnapshot)) return null;
+    if (!isRetryableInteractionContinuationInfrastructureFailure(run)) {
+      const context = parseObject(run.contextSnapshot);
+      const issueId = readNonEmptyString(context.issueId);
+      await escalatePlanApprovalResumeFailureNeedsAttention({
+        run,
+        issueId,
+        attempt: Math.min(run.scheduledRetryAttempt ?? INTERACTION_CONTINUATION_INFRA_MAX_ATTEMPTS, INTERACTION_CONTINUATION_INFRA_MAX_ATTEMPTS),
+        maxAttempts: INTERACTION_CONTINUATION_INFRA_MAX_ATTEMPTS,
+      }).catch((error) => {
+        logger.warn(
+          { err: error, runId: run.id, issueId },
+          "failed to escalate non-retryable plan-approval resume failure",
+        );
+      });
+      return null;
+    }
+
+    return scheduleBoundedRetryForRun(run, agent, {
+      retryReason: INTERACTION_CONTINUATION_INFRA_RETRY_REASON,
+      wakeReason: INTERACTION_CONTINUATION_INFRA_WAKE_REASON,
+      maxAttempts: INTERACTION_CONTINUATION_INFRA_MAX_ATTEMPTS,
+    });
+  }
+
   async function parkIssueBlockedForMasterRuntimeExhaustion(input: {
     companyId: string;
     issueId: string;
@@ -9194,19 +9732,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
       .from(issues)
       .where(and(eq(issues.companyId, input.companyId), eq(issues.id, input.issueId)))
       .then((rows) => rows[0] ?? null);
-    if (!issueOwner || issueOwner.assigneeAgentId !== input.agentId) {
-      logger.info(
-        {
-          issueId: input.issueId,
-          runId: input.runId,
-          expectedAssigneeAgentId: input.agentId,
-          currentAssigneeAgentId: issueOwner?.assigneeAgentId ?? null,
-        },
-        "skipping master runtime exhaustion park because issue ownership changed",
-      );
-      return;
-    }
-
+    if (!issueOwner || issueOwner.assigneeAgentId !== input.agentId) return;
     const recentLimitedNotice = await db
       .select({ id: issueComments.id })
       .from(issueComments)
@@ -9219,37 +9745,17 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
       ))
       .limit(1)
       .then((rows) => rows[0] ?? null)
-      .catch((err) => {
-        logger.warn(
-          { err, issueId: input.issueId, runId: input.runId },
-          "failed to check for recent master runtime blocked comment",
-        );
-        return null;
-      });
+      .catch(() => null);
     if (!recentLimitedNotice) {
-      await issuesSvc
-        .addComment(input.issueId, input.message, { agentId: input.agentId, runId: input.runId })
-        .catch((err) => {
-          logger.warn(
-            { err, issueId: input.issueId, runId: input.runId },
-            "failed to post master runtime blocked comment",
-          );
-        });
+      await issuesSvc.addComment(input.issueId, input.message, {
+        agentId: input.agentId,
+        runId: input.runId,
+      }).catch((err) => logger.warn({ err, issueId: input.issueId }, "failed to post master runtime blocked comment"));
     }
-    await issuesSvc
-      .update(input.issueId, {
-        status: "blocked",
-        actorAgentId: input.agentId,
-        // Runtime-exhaustion parking is a system decision without a blocker issue;
-        // it is exempt from the agent blocked-disposition guard.
-        allowAgentBlockedWithoutLivePath: true,
-      })
-      .catch((err) => {
-        logger.warn(
-          { err, issueId: input.issueId, runId: input.runId },
-          "failed to mark issue blocked after master runtime exhaustion",
-        );
-      });
+    await db.update(issues)
+      .set({ status: "blocked", updatedAt: new Date() })
+      .where(and(eq(issues.companyId, input.companyId), eq(issues.id, input.issueId)))
+      .catch((err) => logger.warn({ err, issueId: input.issueId }, "failed to park master-runtime exhausted issue"));
   }
 
   async function recordMasterRuntimeLimit(input: {
@@ -9270,18 +9776,14 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
       ...current,
       claudeLimitedUntil: input.runtime === "claude" ? limitedUntil : current.claudeLimitedUntil,
       codexLimitedUntil: input.runtime === "codex" ? limitedUntil : current.codexLimitedUntil,
-      activeRuntime:
-        current.mode === "force_claude"
-          ? "claude"
-          : current.mode === "force_codex"
-            ? "codex"
-            : fallbackLimited
-              ? null
-              : fallbackRuntime,
+      activeRuntime: current.mode === "force_claude"
+        ? "claude"
+        : current.mode === "force_codex"
+          ? "codex"
+          : fallbackLimited ? null : fallbackRuntime,
       reason: `${input.runtime}_hard_limit`,
       updatedAt: now.toISOString(),
     };
-
     await instanceSettings.updateExperimental({ masterRuntimeFailover: next });
     await appendRunEvent(input.run, await nextRunEventSeq(input.run.id), {
       eventType: "lifecycle",
@@ -9290,16 +9792,8 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
       message: fallbackLimited
         ? "master runtime limit recorded; opposite master is also limited"
         : "master runtime limit recorded",
-      payload: {
-        runtime: input.runtime,
-        fallbackRuntime,
-        limitedUntil,
-        fallbackLimited,
-        mode: current.mode,
-        activeRuntime: next.activeRuntime,
-      },
+      payload: { runtime: input.runtime, fallbackRuntime, limitedUntil, fallbackLimited },
     });
-
     return {
       settings: next,
       limitedUntil,
@@ -9310,6 +9804,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
   }
 
   async function promoteDueScheduledRetries(now = new Date()) {
+    const cutoff = await getWorktreeExecutionCutoff();
     const dueRuns = await db
       .select()
       .from(heartbeatRuns)
@@ -9317,6 +9812,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
         and(
           eq(heartbeatRuns.status, "scheduled_retry"),
           lte(heartbeatRuns.scheduledRetryAt, now),
+          cutoff ? gte(heartbeatRuns.createdAt, cutoff) : undefined,
         ),
       )
       .orderBy(asc(heartbeatRuns.scheduledRetryAt), asc(heartbeatRuns.createdAt), asc(heartbeatRuns.id))
@@ -9737,17 +10233,6 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
     return Number(count ?? 0);
   }
 
-  // Host-global running-run count across ALL agents/companies (TUE-13). One running
-  // run == one live adapter CLI process in the paperclip.service cgroup, so this is
-  // the proxy the host-global memory guardrail bounds.
-  async function countAllRunningRuns() {
-    const [{ count }] = await db
-      .select({ count: sql<number>`count(*)` })
-      .from(heartbeatRuns)
-      .where(eq(heartbeatRuns.status, "running"));
-    return Number(count ?? 0);
-  }
-
   async function claimQueuedRun(run: typeof heartbeatRuns.$inferSelect, companyAgents?: AgentOrgRow[]) {
     if (run.status !== "queued") return run;
     const agent = await getAgent(run.agentId);
@@ -9882,135 +10367,27 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
     const claimedWakeReason = readNonEmptyString(claimedContext.wakeReason);
     if (claimedIssueId && claimedWakeReason !== "source_scoped_recovery_action") {
       const claimedAgent = await getAgent(claimed.agentId);
-      try {
-        await db
-          .update(issues)
-          .set({
-            executionRunId: claimed.id,
-            executionAgentNameKey: normalizeAgentNameKey(claimedAgent?.name),
-            executionLockedAt: claimedAt,
-            updatedAt: claimedAt,
-          })
-          .where(
-            and(
-              eq(issues.id, claimedIssueId),
-              eq(issues.companyId, claimed.companyId),
-              // Mention/context runs can touch an issue, but only the current assignee
-              // owns the issue execution lock shown as the active run.
-              eq(issues.assigneeAgentId, claimed.agentId),
-              or(isNull(issues.executionRunId), eq(issues.executionRunId, claimed.id)),
-            ),
-          );
-      } catch (error) {
-        // TWB-748: `always_enqueue` routines deliberately create a NEW routine_execution
-        // issue per fire even for an identical dispatch fingerprint. With lazy locking each
-        // is created with execution_run_id = NULL, so issue creation does not trip the
-        // `issues_open_routine_execution_uq` partial unique index. But the first claim to
-        // stamp execution_run_id for that fingerprint wins, and any later same-fingerprint
-        // claim's lazy-lock UPDATE then violates the index (23505). Previously the throw
-        // failed the run with no verdict and cascaded — which red-checked the GitHub
-        // ai-review check (see TWB-745). Treat the conflict as "another run already owns the
-        // execution lock for this fingerprint" and degrade gracefully: cancel this run and
-        // its duplicate issue instead of failing the run.
-        if (isOpenRoutineExecutionLockConflict(error)) {
-          logger.info(
-            { runId: claimed.id, issueId: claimedIssueId },
-            "claimQueuedRun: duplicate routine-execution fingerprint already owns the lock; cancelling run as duplicate",
-          );
-          await cancelClaimedRunForDuplicateRoutineExecution(claimed, claimedIssueId);
-          return null;
-        }
-        throw error;
-      }
+      await db
+        .update(issues)
+        .set({
+          executionRunId: claimed.id,
+          executionAgentNameKey: normalizeAgentNameKey(claimedAgent?.name),
+          executionLockedAt: claimedAt,
+          updatedAt: claimedAt,
+        })
+        .where(
+          and(
+            eq(issues.id, claimedIssueId),
+            eq(issues.companyId, claimed.companyId),
+            // Mention/context runs can touch an issue, but only the current assignee
+            // owns the issue execution lock shown as the active run.
+            eq(issues.assigneeAgentId, claimed.agentId),
+            or(isNull(issues.executionRunId), eq(issues.executionRunId, claimed.id)),
+          ),
+        );
     }
 
     return claimed;
-  }
-
-  function isOpenRoutineExecutionLockConflict(error: unknown): boolean {
-    // Drizzle wraps driver errors, so the Postgres fields live on `.cause`. The
-    // `postgres` driver also exposes the constraint name as `constraint_name` (not
-    // `constraint`), so check both. Walk the cause chain to be safe.
-    let current: unknown = error;
-    for (let depth = 0; current && typeof current === "object" && depth < 5; depth += 1) {
-      const candidate = current as { code?: string; constraint?: string; constraint_name?: string };
-      const constraint = candidate.constraint ?? candidate.constraint_name;
-      if (candidate.code === "23505" && constraint === "issues_open_routine_execution_uq") {
-        return true;
-      }
-      current = (current as { cause?: unknown }).cause;
-    }
-    return false;
-  }
-
-  // TWB-748: graceful-degrade path when a claimed run's lazy-lock UPDATE collides with the
-  // `issues_open_routine_execution_uq` index because another same-fingerprint routine_execution
-  // issue already owns the lock. Cancels the run cleanly (no failure / no red-check) and cancels
-  // the duplicate routine-execution issue so it does not orphan as actionable work that would
-  // re-run the identical dispatch on the next heartbeat.
-  async function cancelClaimedRunForDuplicateRoutineExecution(
-    run: typeof heartbeatRuns.$inferSelect,
-    issueId: string,
-  ) {
-    const now = new Date();
-    const reason =
-      "Cancelled because another run already owns the routine-execution lock for this dispatch fingerprint (duplicate fire)";
-    const cancelled = await setRunStatus(run.id, "cancelled", {
-      finishedAt: now,
-      error: reason,
-      errorCode: "routine_execution_lock_conflict",
-      resultJson: {
-        ...parseObject(run.resultJson),
-        stopReason: "routine_execution_lock_conflict",
-        effectiveTimeoutSec: 0,
-        timeoutConfigured: false,
-        timeoutSource: "routine_execution_lock_gate",
-        timeoutFired: false,
-      },
-    });
-    if (!cancelled) return null;
-
-    await setWakeupStatus(run.wakeupRequestId, "skipped", {
-      finishedAt: now,
-      error: reason,
-    });
-
-    // Defensive: ensure this duplicate issue does not retain/contend for the execution lock.
-    // (The lazy-lock UPDATE threw before stamping, so this is normally a no-op.)
-    await db
-      .update(issues)
-      .set({
-        executionRunId: null,
-        executionAgentNameKey: null,
-        executionLockedAt: null,
-        updatedAt: now,
-      })
-      .where(
-        and(
-          eq(issues.companyId, run.companyId),
-          eq(issues.id, issueId),
-          eq(issues.executionRunId, run.id),
-        ),
-      );
-
-    await issuesSvc
-      .update(issueId, { status: "cancelled", actorAgentId: run.agentId })
-      .catch((err) => {
-        logger.warn(
-          { err, issueId, runId: run.id },
-          "failed to cancel duplicate routine-execution issue after lock conflict",
-        );
-      });
-
-    await appendRunEvent(cancelled, await nextRunEventSeq(cancelled.id), {
-      eventType: "lifecycle",
-      stream: "system",
-      level: "warn",
-      message: reason,
-      payload: { issueId },
-    });
-
-    return cancelled;
   }
 
   async function cancelQueuedRunForBlockedDependencies(
@@ -10271,167 +10648,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
       payload: staleness.details,
     });
 
-    // The cancellation message above promises "the new owner will be woken
-    // instead" — make that true. The mutation route that reassigned the issue
-    // is supposed to enqueue the new assignee's wake, but it can be missed
-    // (e.g. an executionStage wake shadowed the assignment wake, or the wake
-    // got dropped by a guard). When that happens the new owner is never woken
-    // and, if it has heartbeat disabled + wakeOnDemand enabled, the issue idles
-    // forever (TWX-1047). Reconcile here: wake the current assignee, or log an
-    // explicit assignmentWakeSkipped reason so the gap is observable.
-    if (staleness.errorCode === "issue_assignee_changed") {
-      await wakeReassignedAssigneeAfterStaleCancel(cancelled, issueId);
-    }
-
     return cancelled;
-  }
-
-  // TWX-1047: ensure a reassigned, non-terminal, unblocked issue's new agent
-  // assignee is actually woken after its predecessor's stale queued run is
-  // cancelled. Idempotent and self-contained: it never double-wakes when the
-  // mutation route already enqueued a wake, and it never throws into the
-  // cancellation path.
-  async function wakeReassignedAssigneeAfterStaleCancel(
-    cancelledRun: typeof heartbeatRuns.$inferSelect,
-    issueId: string,
-  ) {
-    const logAssignmentWakeSkipped = async (
-      reason: string,
-      details: Record<string, unknown> = {},
-    ) => {
-      await logActivity(db, {
-        companyId: cancelledRun.companyId,
-        actorType: "system",
-        actorId: "system",
-        agentId: cancelledRun.agentId,
-        runId: cancelledRun.id,
-        action: "issue.reassignment_wake_skipped",
-        entityType: "issue",
-        entityId: issueId,
-        details: {
-          assignmentWakeSkipped: true,
-          assignmentWakeSkipReason: reason,
-          cancelledRunId: cancelledRun.id,
-          previousAssigneeAgentId: cancelledRun.agentId,
-          ...details,
-        },
-      });
-    };
-
-    try {
-      const issue = await db
-        .select({
-          id: issues.id,
-          status: issues.status,
-          assigneeAgentId: issues.assigneeAgentId,
-        })
-        .from(issues)
-        .where(and(eq(issues.id, issueId), eq(issues.companyId, cancelledRun.companyId)))
-        .then((rows) => rows[0] ?? null);
-
-      if (!issue) {
-        await logAssignmentWakeSkipped("issue_not_found");
-        return;
-      }
-      const newAssigneeAgentId = issue.assigneeAgentId;
-      if (!newAssigneeAgentId) {
-        await logAssignmentWakeSkipped("no_agent_assignee", { status: issue.status });
-        return;
-      }
-      if (newAssigneeAgentId === cancelledRun.agentId) {
-        // Assignee flipped back before we got here — nothing to reconcile.
-        await logAssignmentWakeSkipped("assignee_unchanged", { status: issue.status });
-        return;
-      }
-      // Only todo/in_progress issues are actionable for a fresh assignment wake.
-      // Terminal/backlog/in_review issues have their own lifecycle paths.
-      if (issue.status !== "todo" && issue.status !== "in_progress") {
-        await logAssignmentWakeSkipped(`status_${issue.status}`, { status: issue.status });
-        return;
-      }
-
-      // Don't double-wake: if the new assignee already has an open run or a
-      // pending/deferred wake for this issue (e.g. the mutation route enqueued
-      // one), leave it alone — that path will run it.
-      const existingOpenRun = await db
-        .select({ id: heartbeatRuns.id })
-        .from(heartbeatRuns)
-        .where(
-          and(
-            eq(heartbeatRuns.companyId, cancelledRun.companyId),
-            eq(heartbeatRuns.agentId, newAssigneeAgentId),
-            inArray(heartbeatRuns.status, [...EXECUTION_PATH_HEARTBEAT_RUN_STATUSES]),
-            sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}`,
-          ),
-        )
-        .limit(1)
-        .then((rows) => rows[0] ?? null);
-      if (existingOpenRun) {
-        await logAssignmentWakeSkipped("wake_already_pending", { existingRunId: existingOpenRun.id });
-        return;
-      }
-      const existingPendingWake = await db
-        .select({ id: agentWakeupRequests.id })
-        .from(agentWakeupRequests)
-        .where(
-          and(
-            eq(agentWakeupRequests.companyId, cancelledRun.companyId),
-            eq(agentWakeupRequests.agentId, newAssigneeAgentId),
-            inArray(agentWakeupRequests.status, ["queued", "deferred_issue_execution", "claimed"]),
-            sql`${agentWakeupRequests.payload} ->> 'issueId' = ${issueId}`,
-          ),
-        )
-        .limit(1)
-        .then((rows) => rows[0] ?? null);
-      if (existingPendingWake) {
-        await logAssignmentWakeSkipped("wake_already_pending", { existingWakeupRequestId: existingPendingWake.id });
-        return;
-      }
-
-      // enqueueWakeup applies the remaining guards (blockers, budget,
-      // invokability, execution lock). It returns null / writes a skipped
-      // request for those — that's the explicit skip the issue asks for.
-      await enqueueWakeup(newAssigneeAgentId, {
-        source: "automation",
-        triggerDetail: "system",
-        reason: "issue_reassigned_wake",
-        idempotencyKey: `reassignment-wake:${issueId}:${newAssigneeAgentId}:${cancelledRun.id}`,
-        payload: {
-          issueId,
-          mutation: "reassignment",
-          previousAssigneeAgentId: cancelledRun.agentId,
-        },
-        requestedByActorType: "system",
-        requestedByActorId: "system",
-        contextSnapshot: {
-          issueId,
-          source: "issue.reassignment_stale_cancel",
-          wakeReason: "issue_reassigned",
-          previousAssigneeAgentId: cancelledRun.agentId,
-        },
-      });
-
-      await logActivity(db, {
-        companyId: cancelledRun.companyId,
-        actorType: "system",
-        actorId: "system",
-        agentId: newAssigneeAgentId,
-        runId: null,
-        action: "issue.reassignment_wake_enqueued",
-        entityType: "issue",
-        entityId: issueId,
-        details: {
-          previousAssigneeAgentId: cancelledRun.agentId,
-          cancelledRunId: cancelledRun.id,
-          status: issue.status,
-        },
-      });
-    } catch (err) {
-      logger.warn(
-        { err, issueId, previousAssigneeAgentId: cancelledRun.agentId },
-        "failed to wake reassigned assignee after stale-cancel",
-      );
-    }
   }
 
   function truncateAgentErrorReason(reason: string | null | undefined): string | null {
@@ -10500,37 +10717,21 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
     }
   }
 
-  // TWB-305: durable self-recovery for crashed agents. `finalizeAgentStatus` parks
-  // an agent in `status: "error"` on any failed/timed-out heartbeat with no
-  // transient-vs-hard distinction; engineers run with heartbeats off, so nothing
-  // ever returns them to a schedulable state without a manual board reset. This
-  // reconciler — run from the scheduler tick — auto-clears transient errors back to
-  // `idle` after a bounded backoff, while leaving hard failures (and agents that
-  // have exhausted the bounded retry budget) in `error` for human attention.
   async function reconcileTransientAgentErrors(now: Date = new Date()) {
     const experimental = await instanceSettings.getExperimental();
     if (!experimental.enableTransientAgentErrorAutoClear) {
       return { scanned: 0, cleared: 0, retained: 0 };
     }
     const maxAttempts = experimental.transientAgentErrorAutoClearMaxAttempts;
-
-    const erroredAgents = await db
-      .select()
-      .from(agents)
-      .where(eq(agents.status, "error"));
-
+    const erroredAgents = await db.select().from(agents).where(eq(agents.status, "error"));
     let cleared = 0;
     let retained = 0;
 
     for (const agent of erroredAgents) {
-      // A concurrently-running run owns the agent's status; let finalize handle it.
       if ((await countRunningRunsForAgent(agent.id)) > 0) {
         retained += 1;
         continue;
       }
-
-      // Pull recent terminal runs (newest first) — enough to measure the
-      // consecutive-failure streak against the bounded budget.
       const recentRuns = await db
         .select({
           id: heartbeatRuns.id,
@@ -10540,34 +10741,20 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
           finishedAt: heartbeatRuns.finishedAt,
         })
         .from(heartbeatRuns)
-        .where(
-          and(
-            eq(heartbeatRuns.agentId, agent.id),
-            inArray(heartbeatRuns.status, [...HEARTBEAT_RUN_TERMINAL_STATUSES]),
-          ),
-        )
+        .where(and(
+          eq(heartbeatRuns.agentId, agent.id),
+          inArray(heartbeatRuns.status, [...HEARTBEAT_RUN_TERMINAL_STATUSES]),
+        ))
         .orderBy(desc(heartbeatRuns.finishedAt))
         .limit(maxAttempts + 2);
-
       const latest = recentRuns[0];
-      const latestIsUnsuccessful =
-        latest &&
-        UNSUCCESSFUL_HEARTBEAT_RUN_TERMINAL_STATUSES.includes(
-          latest.status as (typeof UNSUCCESSFUL_HEARTBEAT_RUN_TERMINAL_STATUSES)[number],
-        );
-      if (!latest || !latestIsUnsuccessful) {
-        // No failure evidence (or the latest terminal run succeeded). Don't touch
-        // it — something other than this heartbeat path set the error status.
+      const latestIsUnsuccessful = latest && UNSUCCESSFUL_HEARTBEAT_RUN_TERMINAL_STATUSES.includes(
+        latest.status as (typeof UNSUCCESSFUL_HEARTBEAT_RUN_TERMINAL_STATUSES)[number],
+      );
+      if (!latest || !latestIsUnsuccessful || classifyAgentErrorRun(latest) === "hard") {
         retained += 1;
         continue;
       }
-
-      if (classifyAgentErrorRun(latest) === "hard") {
-        retained += 1;
-        continue;
-      }
-
-      // Count the consecutive run of transient unsuccessful terminal failures.
       let consecutive = 0;
       for (const run of recentRuns) {
         const unsuccessful = UNSUCCESSFUL_HEARTBEAT_RUN_TERMINAL_STATUSES.includes(
@@ -10576,40 +10763,17 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
         if (!unsuccessful || classifyAgentErrorRun(run) !== "transient") break;
         consecutive += 1;
       }
-
-      // Bounded retry budget — a genuinely broken agent stops thrashing and is left
-      // for a human after `maxAttempts` consecutive transient failures.
       if (consecutive > maxAttempts) {
         retained += 1;
-        logger.warn(
-          {
-            agentId: agent.id,
-            companyId: agent.companyId,
-            consecutiveTransientFailures: consecutive,
-            maxAttempts,
-            lastErrorCode: latest.errorCode,
-          },
-          "TWB-305: transient agent error retained in error status (retry budget exhausted)",
-        );
         continue;
       }
-
-      // Backoff from the last failure before re-arming the agent.
-      const ladderIndex = Math.min(
-        Math.max(consecutive - 1, 0),
-        TRANSIENT_AGENT_ERROR_AUTO_CLEAR_BACKOFF_MS.length - 1,
-      );
+      const ladderIndex = Math.min(Math.max(consecutive - 1, 0), TRANSIENT_AGENT_ERROR_AUTO_CLEAR_BACKOFF_MS.length - 1);
       const backoffMs = TRANSIENT_AGENT_ERROR_AUTO_CLEAR_BACKOFF_MS[ladderIndex];
-      const finishedAtMs = latest.finishedAt
-        ? new Date(latest.finishedAt).getTime()
-        : now.getTime();
+      const finishedAtMs = latest.finishedAt ? new Date(latest.finishedAt).getTime() : now.getTime();
       if (now.getTime() < finishedAtMs + backoffMs) {
         retained += 1;
         continue;
       }
-
-      // Re-arm: error → idle (schedulable). Guard on status to avoid clobbering a
-      // run that started since we read the agent.
       const updated = await db
         .update(agents)
         .set({ status: "idle", updatedAt: now })
@@ -10620,19 +10784,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
         retained += 1;
         continue;
       }
-
       cleared += 1;
-      logger.info(
-        {
-          agentId: updated.id,
-          companyId: updated.companyId,
-          consecutiveTransientFailures: consecutive,
-          backoffMs,
-          lastErrorCode: latest.errorCode,
-          lastFailedRunId: latest.id,
-        },
-        "TWB-305: auto-cleared transient agent error → idle (agent returned to schedulable state)",
-      );
       publishLiveEvent({
         companyId: updated.companyId,
         type: "agent.status",
@@ -10645,7 +10797,6 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
         },
       });
     }
-
     return { scanned: erroredAgents.length, cleared, retained };
   }
 
@@ -10884,7 +11035,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
     const reaped: string[] = [];
 
     for (const { run, adapterType, adapterConfig } of activeRuns) {
-      const hasInMemoryHandle = runningProcesses.has(run.id) || activeRunExecutions.has(run.id);
+      if (runningProcesses.has(run.id) || activeRunExecutions.has(run.id)) continue;
 
       // Apply staleness threshold to avoid false positives
       if (staleThresholdMs > 0) {
@@ -10895,34 +11046,6 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
       const tracksLocalChild = isTrackedLocalChildProcessAdapter(adapterType);
       const processPidAlive = tracksLocalChild && run.processPid && isProcessAlive(run.processPid);
       const processGroupAlive = tracksLocalChild && run.processGroupId && isProcessGroupAlive(run.processGroupId);
-
-      if (hasInMemoryHandle) {
-        // The reaper used to treat the *presence* of an in-memory handle (runningProcesses /
-        // activeRunExecutions) as proof of liveness and skip the run outright. That left runs
-        // stuck `running` forever when the child pid was dead but a descendant (e.g. an
-        // ssh/docker child) held the child's stdout pipe open, so the reader's `'close'` never
-        // fired, the execute() promise hung, and the handle was never released. Only the silence
-        // monitor saw such runs, and it just stormed the board with "Review silent active run"
-        // issues (TWB-904..914 from one orphan). Root cause of TWB-934 (durable fix for TWB-915).
-        //
-        // Keep trusting the handle only when we cannot disprove liveness:
-        //  - non-local-child adapters expose no probeable pid, so the handle is our only signal;
-        //  - a run with neither pid nor process group recorded has nothing to probe;
-        //  - a confirmed-alive pid or process group means the handle is legitimate.
-        const canProbeLiveness = tracksLocalChild && (!!run.processPid || !!run.processGroupId);
-        if (!canProbeLiveness || processPidAlive || processGroupAlive) continue;
-
-        // Stale handle + pid AND process group both confirmed dead → the run is orphaned.
-        // Drop the dead handle so the reap path below finalizes it as `process_lost`
-        // (and abort any pending executor entry) instead of skipping it indefinitely.
-        runningProcesses.delete(run.id);
-        activeRunExecutions.delete(run.id);
-        logger.warn(
-          { runId: run.id, processPid: run.processPid, processGroupId: run.processGroupId },
-          "dropping stale in-memory handle for dead-pid running run before reap",
-        );
-      }
-
       if (processPidAlive) {
         if (run.errorCode !== DETACHED_PROCESS_ERROR_CODE) {
           const detachedMessage = `Lost in-memory process handle, but child pid ${run.processPid} is still alive`;
@@ -10956,20 +11079,39 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
 
       const shouldRetry = tracksLocalChild && (!!run.processPid || !!run.processGroupId) && (run.processLossRetryCount ?? 0) < 1;
       const baseMessage = buildProcessLossMessage(run, descendantOnlyCleanup ? { descendantOnly: true } : undefined);
+      const unmanagedBackgroundTaskEvidence = descendantOnlyCleanup
+        ? {
+          kind: "orphaned_process_group_cleanup",
+          stopped: true,
+          stopReason: UNMANAGED_BACKGROUND_TASK_STOP_REASON,
+          reason: UNMANAGED_BACKGROUND_TASK_LIVENESS_REASON,
+          processPid: run.processPid ?? null,
+          processGroupId: run.processGroupId ?? null,
+        }
+        : null;
 
       let finalizedRun = await setRunStatus(run.id, "failed", {
         error: shouldRetry ? `${baseMessage}; retrying once` : baseMessage,
         errorCode: "process_lost",
         finishedAt: now,
-        resultJson: mergeRunStopMetadataForAgent(
-          { adapterType, adapterConfig },
-          "failed",
-          {
-            resultJson: parseObject(run.resultJson),
-            errorCode: "process_lost",
-            errorMessage: shouldRetry ? `${baseMessage}; retrying once` : baseMessage,
-          },
-        ),
+        resultJson: (() => {
+          const result = mergeRunStopMetadataForAgent(
+            { adapterType, adapterConfig },
+            "failed",
+            {
+              resultJson: parseObject(run.resultJson),
+              errorCode: "process_lost",
+              errorMessage: shouldRetry ? `${baseMessage}; retrying once` : baseMessage,
+            },
+          );
+          return unmanagedBackgroundTaskEvidence
+            ? {
+              ...result,
+              stopReason: UNMANAGED_BACKGROUND_TASK_STOP_REASON,
+              unmanagedBackgroundTask: unmanagedBackgroundTaskEvidence,
+            }
+            : result;
+        })(),
       });
       await setWakeupStatus(run.wakeupRequestId, "failed", {
         finishedAt: now,
@@ -10987,12 +11129,17 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
       });
 
       let retriedRun: typeof heartbeatRuns.$inferSelect | null = null;
+      const retryAgent = await getAgent(run.agentId);
       if (shouldRetry) {
-        const agent = await getAgent(run.agentId);
-        if (agent) {
-          retriedRun = await enqueueProcessLossRetry(finalizedRun, agent, now);
+        if (retryAgent) {
+          retriedRun = await enqueueProcessLossRetry(finalizedRun, retryAgent, now);
         }
-      } else {
+      } else if (retryAgent) {
+        const scheduled = await scheduleInteractionContinuationInfrastructureRetryIfEligible(finalizedRun, retryAgent);
+        retriedRun = scheduled?.outcome === "scheduled" ? scheduled.run : null;
+      }
+
+      if (!retriedRun) {
         await releaseIssueExecutionAndPromote(finalizedRun);
       }
 
@@ -11024,7 +11171,8 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
   }
 
   async function resumeQueuedRuns() {
-    if (getSchedulingSuppression().suppressed) return;
+    if ((await getSchedulingSuppression()).suppressed) return;
+    const cutoff = await getWorktreeExecutionCutoff();
 
     const queuedRuns = await db
       .select({ agentId: heartbeatRuns.agentId })
@@ -11033,6 +11181,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
       .where(and(
         eq(heartbeatRuns.status, "queued"),
         eq(companies.status, "active"),
+        cutoff ? gte(heartbeatRuns.createdAt, cutoff) : undefined,
       ));
 
     const agentIds = [...new Set(queuedRuns.map((r) => r.agentId))];
@@ -11042,7 +11191,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
   }
 
   async function reconcileStrandedAssignedIssues() {
-    return recovery.reconcileStrandedAssignedIssues();
+    return recovery.reconcileStrandedAssignedIssues({ issueCreatedAtGte: await getWorktreeExecutionCutoff() });
   }
 
   async function sweepStaleIssueLocks() {
@@ -11063,15 +11212,15 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
   }
 
   async function scanSilentActiveRuns(opts?: { now?: Date; companyId?: string }) {
-    return recovery.scanSilentActiveRuns(opts);
+    return recovery.scanSilentActiveRuns({ ...opts, issueCreatedAtGte: await getWorktreeExecutionCutoff() });
   }
 
   async function reconcileProductivityReviews(opts?: { now?: Date; companyId?: string }) {
-    return productivityReviews.reconcileProductivityReviews(opts);
+    return productivityReviews.reconcileProductivityReviews({ ...opts, issueCreatedAtGte: await getWorktreeExecutionCutoff() });
   }
 
   async function reconcileTaskWatchdogs(opts?: { companyId?: string | null; runId?: string | null }) {
-    return taskWatchdogs.reconcileTaskWatchdogs(opts);
+    return taskWatchdogs.reconcileTaskWatchdogs({ ...opts, issueCreatedAtGte: await getWorktreeExecutionCutoff() });
   }
 
   async function buildRunOutputSilence(
@@ -11093,7 +11242,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
     force?: boolean;
     lookbackHours?: number;
   }) {
-    return recovery.reconcileIssueGraphLiveness(opts);
+    return recovery.reconcileIssueGraphLiveness({ ...opts, issueCreatedAtGte: await getWorktreeExecutionCutoff() });
   }
 
   async function updateRuntimeState(
@@ -11152,7 +11301,8 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
   }
 
   async function startNextQueuedRunForAgent(agentId: string) {
-    if (getSchedulingSuppression().suppressed) return [];
+    if ((await getSchedulingSuppression()).suppressed) return [];
+    const cutoff = await getWorktreeExecutionCutoff();
 
     return withAgentStartLock(agentId, async () => {
       const agent = await getAgent(agentId);
@@ -11166,28 +11316,17 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
       }
       const policy = parseHeartbeatPolicy(agent);
       const runningCount = await countRunningRunsForAgent(agentId);
-      let availableSlots = Math.max(0, policy.maxConcurrentRuns - runningCount);
+      const availableSlots = Math.max(0, policy.maxConcurrentRuns - runningCount);
       if (availableSlots <= 0) return [];
-
-      // Host-global concurrency cap (TUE-13): bound TOTAL concurrent runs across all
-      // agents/companies so a multi-company wake-wave cannot OOM the 15 GiB host.
-      // Leaving over-cap runs queued is starvation-safe: resumeQueuedRuns() re-drives
-      // every agent's queued work on each ~30s scheduler tick once a slot frees.
-      // Soft cap by design — withAgentStartLock is per-agent, not global, so two
-      // different agents may each claim a slot in the same instant and transiently
-      // overshoot by 1-2; the MemoryHigh cgroup throttle backs this margin.
-      const globalCap = resolveGlobalMaxConcurrentRuns();
-      if (Number.isFinite(globalCap)) {
-        const globalRunning = await countAllRunningRuns();
-        const globalAvailable = Math.max(0, globalCap - globalRunning);
-        if (globalAvailable <= 0) return [];
-        availableSlots = Math.min(availableSlots, globalAvailable);
-      }
 
       const queuedRuns = await db
         .select()
         .from(heartbeatRuns)
-        .where(and(eq(heartbeatRuns.agentId, agentId), eq(heartbeatRuns.status, "queued")))
+        .where(and(
+          eq(heartbeatRuns.agentId, agentId),
+          eq(heartbeatRuns.status, "queued"),
+          cutoff ? gte(heartbeatRuns.createdAt, cutoff) : undefined,
+        ))
         .orderBy(asc(heartbeatRuns.createdAt));
       if (queuedRuns.length === 0) return [];
 
@@ -11247,7 +11386,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
   }
 
   async function executeRun(runId: string) {
-    if (getSchedulingSuppression().suppressed) return;
+    if ((await getSchedulingSuppression()).suppressed) return;
 
     let run = await getRun(runId);
     if (!run) return;
@@ -11290,6 +11429,18 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
       adapterType: agent.adapterType,
       settings: experimentalSettings.masterRuntimeFailover,
     });
+    const sourceAdapterType = agent.adapterType;
+    const executionAdapterType = masterRuntimeResolution.adapterType;
+    const executionConfig = coerceMasterRuntimeFallbackConfig({
+      config: parseObject(agent.adapterConfig),
+      sourceAdapterType,
+      targetAdapterType: executionAdapterType,
+    });
+    const executionAgent = executionAdapterType === sourceAdapterType
+      ? agent
+      : { ...agent, adapterType: executionAdapterType, adapterConfig: executionConfig };
+    const runtime = await ensureRuntimeState(executionAgent);
+    const sessionCodec = getAdapterSessionCodec(executionAdapterType);
     let issueContext = issueId ? await getIssueExecutionContext(agent.companyId, issueId) : null;
     const issueDependencyReadiness = issueId
       ? await issuesSvc.listDependencyReadiness(agent.companyId, [issueId]).then((rows) => rows.get(issueId) ?? null)
@@ -11301,54 +11452,19 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
         contextSnapshot: context,
         issueStatus: issueContext.status,
         issueAssigneeAgentId: issueContext.assigneeAgentId,
+        issueExecutionState: issueContext.executionState,
         isDependencyReady: issueDependencyReadiness?.isDependencyReady ?? true,
         agentId: agent.id,
       })
     ) {
-      // Back off idle re-checkout of a `blocked` issue that has no
-      // agent-actionable unblock path (human-owned / manual-external block) when
-      // this wake carries no new human/board or blocker-state signal.
-      // New-signal wakes are exempted, so backoff self-resets.
-      const backoffEligibility =
-        readNonEmptyString(issueContext.status) === "blocked"
-          ? await issuesSvc.getBlockedIssueBackoffEligibility(agent.companyId, issueId)
-          : null;
-      const humanBlockedBackoff = shouldBackoffHumanOwnedBlockedIssueWake({
-        issueStatus: issueContext.status,
-        blockedIssueBackoffEligible: backoffEligibility?.eligibleForBackoff ?? false,
-        wakeReason: readNonEmptyString(context.wakeReason),
-        wakeCommentId: deriveCommentId(context, null),
-      });
-      if (humanBlockedBackoff) {
+      try {
+        await issuesSvc.checkout(issueId, agent.id, ["todo", "backlog", "blocked"], run.id);
+        context[PAPERCLIP_HARNESS_CHECKOUT_KEY] = true;
+      } catch (error) {
+        if (!isCheckoutConflictError(error)) throw error;
         context[PAPERCLIP_HARNESS_CHECKOUT_KEY] = false;
-        await logActivity(db, {
-          companyId: agent.companyId,
-          actorType: "system",
-          actorId: "system",
-          agentId: agent.id,
-          runId: run.id,
-          action: "issue.human_blocked_backoff",
-          entityType: "issue",
-          entityId: issueId,
-          details: {
-            reason: "blocked_no_new_signal_human_owned",
-            wakeReason: readNonEmptyString(context.wakeReason),
-            humanOwnedBlockerIssueIds: backoffEligibility?.humanOwnedBlockerIssueIds ?? [],
-            sampleBlockerIdentifier: backoffEligibility?.sampleBlockerIdentifier ?? null,
-          },
-        }).catch((err) => {
-          logger.warn({ err, issueId, runId: run.id }, "failed to log human-blocked backoff");
-        });
-      } else {
-        try {
-          await issuesSvc.checkout(issueId, agent.id, ["todo", "backlog", "blocked"], run.id);
-          context[PAPERCLIP_HARNESS_CHECKOUT_KEY] = true;
-        } catch (error) {
-          if (!isCheckoutConflictError(error)) throw error;
-          context[PAPERCLIP_HARNESS_CHECKOUT_KEY] = false;
-        }
-        issueContext = await getIssueExecutionContext(agent.companyId, issueId);
       }
+      issueContext = await getIssueExecutionContext(agent.companyId, issueId);
     }
     const wakeCommentId = deriveCommentId(context, null);
     const wakeCommentContext =
@@ -11411,11 +11527,6 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
         finishedAt: new Date(),
         error: message,
       });
-      // TWX-1309: a double-limit is a transient cooldown with a known expiry,
-      // not a human-attention failure. Queue a durable scheduled retry at the
-      // earliest cooldown expiry (before releasing the execution lock, so the
-      // retry can inherit it atomically) and park the issue `blocked` only once
-      // the bounded retry budget is exhausted.
       let retryOutcome: Awaited<ReturnType<typeof scheduleBoundedRetryForRun>> | null = null;
       if (failedRun) {
         const retryPlan = computeMasterRuntimeAllLimitedRetryPlan(
@@ -11426,21 +11537,10 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
           wakeReason: MASTER_RUNTIME_ALL_LIMITED_WAKE_REASON,
           maxAttempts: MASTER_RUNTIME_ALL_LIMITED_RETRY_MAX_ATTEMPTS,
           delayMs: retryPlan.delayMs,
-          // A capped sleep is only a periodic re-check, not another failed
-          // recovery attempt. Once the remaining wait is uncapped, each
-          // same-reason recheck must spend budget so exhaustion stays reachable.
           preserveRetryAttempt: retryPlan.waitCapped,
         });
       }
-      // Park before releasing: a `blocked` issue is not eligible for the
-      // release path's immediate-recovery queueing, so exhaustion cannot spawn
-      // a fresh recovery run for an issue we just decided needs a human.
-      if (
-        retryOutcome?.outcome === "retry_exhausted" &&
-        issueId &&
-        issueContext &&
-        issueContext.assigneeAgentId === agent.id
-      ) {
+      if (retryOutcome?.outcome === "retry_exhausted" && issueId) {
         await parkIssueBlockedForMasterRuntimeExhaustion({
           companyId: agent.companyId,
           issueId,
@@ -11449,31 +11549,10 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
           message: `${message} Automatic cooldown retries are exhausted; parking the issue as blocked.`,
         });
       }
-      if (failedRun) {
-        await releaseIssueExecutionAndPromote(failedRun);
-      }
+      if (failedRun) await releaseIssueExecutionAndPromote(failedRun);
       await finalizeAgentStatus(agent.id, "failed");
       return;
     }
-    const sourceAdapterType = agent.adapterType;
-    const executionAdapterType = masterRuntimeResolution.adapterType;
-    const sourceConfig = parseObject(agent.adapterConfig);
-    const executionConfig = coerceMasterRuntimeFallbackConfig({
-      config: sourceConfig,
-      sourceAdapterType,
-      targetAdapterType: executionAdapterType,
-    });
-    const executionAgent =
-      executionAdapterType === sourceAdapterType
-        ? agent
-        : ({
-            ...agent,
-            adapterType: executionAdapterType,
-            adapterConfig: executionConfig,
-          } as typeof agent);
-    const runtime = await ensureRuntimeState(executionAgent);
-    const sessionCodec = getAdapterSessionCodec(executionAdapterType);
-
     if (masterRuntimeResolution.reason) {
       context.paperclipMasterRuntime = {
         mode: experimentalSettings.masterRuntimeFailover.mode,
@@ -11486,7 +11565,6 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
     } else {
       delete context.paperclipMasterRuntime;
     }
-
     const isolatedWorkspacesEnabled = experimentalSettings.enableIsolatedWorkspaces;
     const issueExecutionWorkspaceSettings = isolatedWorkspacesEnabled
       ? parseIssueExecutionWorkspaceSettings(issueContext?.executionWorkspaceSettings)
@@ -11582,20 +11660,13 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
           }
         : null,
     });
-    // TWX-336: adapter config comes from the failover-resolved executionAgent, not the
-    // original agent, so master-runtime failover still picks up the failover adapter.
-    const config = parseObject(executionAgent.adapterConfig);
+    const config = executionConfig;
     const taskSession = taskKey
       ? await getTaskSession(agent.companyId, agent.id, executionAdapterType, taskKey)
       : null;
-    // TWX: config freshness must read the RAW persisted session params. Adapter
-    // session codecs whitelist adapter-owned keys and strip the __paperclip*
-    // fingerprint metadata, so decoding first made every run report
-    // "effective run configuration fingerprint metadata is missing" and start a
-    // fresh session (re-ingesting the full context; 2026-07-10 token-burn
-    // audit). The codec-decoded shape is still used for the actual adapter
-    // resume via previousSessionParams below.
-    const taskSessionRawParams = normalizeSessionParams(taskSession?.sessionParamsJson ?? null);
+    const taskSessionDecodedParams = normalizeSessionParams(
+      sessionCodec.deserialize(taskSession?.sessionParamsJson ?? null),
+    );
     const explicitResumeSessionParams = normalizeResumeParamsForAdapter(
       executionAdapterType,
       sessionCodec.deserialize(parseObject(context.resumeSessionParams)),
@@ -11654,6 +11725,18 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
       };
     } else {
       delete context.paperclipContinuationSummary;
+    }
+    const pinnedSkillTestContext =
+      issueRef?.workMode === "skill_test"
+        ? await getPinnedSkillTestContext(agent.companyId, issueRef.id)
+        : null;
+    if (pinnedSkillTestContext) {
+      context.paperclipSkillTest = {
+        ...pinnedSkillTestContext,
+        directive: "Use this pinned file inventory as the exact skill revision under test, regardless of synced runtime skills.",
+      };
+    } else {
+      delete context.paperclipSkillTest;
     }
     const paperclipWakePayload = await buildPaperclipWakePayload({
       db,
@@ -11739,43 +11822,9 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
       agentDefaultEnvironmentId: agent.defaultEnvironmentId,
       instanceDefaultEnvironmentId: resolvedInstanceSettings.defaultEnvironmentId ?? null,
       localDefaultEnvironmentId: localEnvironment.id,
-      workspaceConfig: requestedReusableExecutionWorkspaceConfig,
     });
-    // PAPA-380 / PAPA-431: when the resolver refuses silent reuse of the
-    // persisted workspace environment, also force a fresh workspace
-    // realization on the assignee's intended env. Reusing the on-disk
-    // workspace while swapping the env underneath it would mismatch the cwd's
-    // runtime expectations (e.g. an SSH-targeted worktree running on the
-    // local default driver).
-    if (environmentResolution.conflict) {
-      logger.warn(
-        {
-          runId: run.id,
-          issueId,
-          agentId: agent.id,
-          adapterType: executionAdapterType,
-          existingExecutionWorkspaceId: existingExecutionWorkspace?.id ?? null,
-          workspaceEnvironmentId: environmentResolution.conflict.workspaceEnvironmentId,
-          assigneeIntendedEnvironmentId:
-            environmentResolution.conflict.assigneeIntendedEnvironmentId,
-          assigneeIntendedSource: environmentResolution.conflict.assigneeIntendedSource,
-        },
-        "Refusing silent reuse of execution workspace whose environment does not match the assignee's intended environment; forcing fresh realization",
-      );
-    }
-    const shouldReuseExisting = requestedShouldReuseExisting && !environmentResolution.conflict;
-    const reusableExecutionWorkspaceConfig = shouldReuseExisting
-      ? requestedReusableExecutionWorkspaceConfig
-      : null;
-    const persistedExecutionWorkspaceMode = shouldReuseExisting && existingExecutionWorkspace
-      ? issueExecutionWorkspaceModeForPersistedWorkspace(existingExecutionWorkspace.mode)
-      : null;
     const effectiveExecutionWorkspaceMode: ReturnType<typeof resolveExecutionWorkspaceMode> =
-      persistedExecutionWorkspaceMode === "isolated_workspace" ||
-      persistedExecutionWorkspaceMode === "operator_branch" ||
-      persistedExecutionWorkspaceMode === "agent_default"
-        ? persistedExecutionWorkspaceMode
-        : requestedExecutionWorkspaceMode;
+      requestedExecutionWorkspaceMode;
     const executionPolicy = { executionMode: (await instanceSettings.getGeneral()).executionMode };
     let selectedEnvironmentId = environmentResolution.environmentId;
     if (isExecutionForcedToKubernetes(executionPolicy)) {
@@ -11842,19 +11891,12 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
       }
       selectedEnvironmentId = kubernetesEnvironment.id;
     }
-    const workspaceManagedConfig = shouldReuseExisting
-      ? { ...config }
-      : buildExecutionWorkspaceAdapterConfig({
-          agentConfig: config,
-          projectPolicy: projectExecutionWorkspacePolicy,
-          issueSettings: issueExecutionWorkspaceSettings,
-          mode: requestedExecutionWorkspaceMode,
-          legacyUseProjectWorkspace: issueAssigneeOverrides?.useProjectWorkspace ?? null,
-        });
-    const persistedWorkspaceManagedConfig = applyPersistedExecutionWorkspaceConfig({
-      config: workspaceManagedConfig,
-      workspaceConfig: reusableExecutionWorkspaceConfig,
-      mode: effectiveExecutionWorkspaceMode,
+    const workspaceManagedConfig = buildExecutionWorkspaceAdapterConfig({
+      agentConfig: config,
+      projectPolicy: projectExecutionWorkspacePolicy,
+      issueSettings: issueExecutionWorkspaceSettings,
+      mode: requestedExecutionWorkspaceMode,
+      legacyUseProjectWorkspace: issueAssigneeOverrides?.useProjectWorkspace ?? null,
     });
     let adapterModelProfiles: AdapterModelProfileDefinition[] = [];
     let profileResolutionFallbackReason: string | null = null;
@@ -11888,8 +11930,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
       delete context.paperclipModelProfile;
     }
     const mergedConfig = mergeModelProfileAdapterConfig({
-      // Fork: persisted/reused workspace config is the base (applyPersistedExecutionWorkspaceConfig).
-      baseConfig: persistedWorkspaceManagedConfig,
+      baseConfig: workspaceManagedConfig,
       modelProfile: modelProfileApplication,
       issueAdapterConfig: issueAssigneeOverrides?.adapterConfig ?? null,
     });
@@ -11906,14 +11947,14 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
       issueId,
     });
     const pushCapabilityPreflightRequired = requiresPushCapabilityPreflight({
-      adapterType: agent.adapterType,
+      adapterType: executionAdapterType,
       issueId,
       explicitRunScopedSkillKeys: runScopedMentionedSkillKeys,
     });
     const { resolvedConfig, secretKeys, secretManifest } = await resolveExecutionRunAdapterConfig({
       companyId: agent.companyId,
       agentId: agent.id,
-      adapterType: agent.adapterType,
+      adapterType: executionAdapterType,
       issueId,
       heartbeatRunId: run.id,
       environmentId: selectedEnvironmentForConfig?.id ?? null,
@@ -11957,22 +11998,22 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
     };
     const latestAgentConfigRevision = await getLatestAgentConfigRevision(agent.companyId, agent.id);
     const sessionConfigMetadata = await buildEffectiveRunSessionConfigMetadata({
-      adapterType: agent.adapterType,
+      adapterType: executionAdapterType,
       effectiveAdapterConfig: runtimeConfig,
       agentRuntimeConfig: agent.runtimeConfig,
       modelProfile: modelProfileMetadata,
       issueOverrides: issueAssigneeOverrides,
-      workspaceConfig: buildTaskSessionWorkspaceConfigFingerprintValue({
+      workspaceConfig: {
         requestedMode: requestedExecutionWorkspaceMode,
         effectiveMode: effectiveExecutionWorkspaceMode,
-        projectId: issueContext?.projectId ?? projectContext?.id ?? null,
-        projectWorkspaceId: issueContext?.projectWorkspaceId ?? null,
-        executionWorkspaceId: issueContext?.executionWorkspaceId ?? null,
+        issueConfigRevisionAt: issueContext?.updatedAt instanceof Date
+          ? issueContext.updatedAt.toISOString()
+          : issueContext?.updatedAt ?? null,
+        projectConfigRevisionAt: projectContext?.updatedAt instanceof Date
+          ? projectContext.updatedAt.toISOString()
+          : projectContext?.updatedAt ?? null,
         projectPolicy: projectExecutionWorkspacePolicy,
-        issueWorkMode: issueContext?.workMode ?? null,
-        issueExecutionPolicy: issueContext?.executionPolicy ?? null,
         issueSettings: issueExecutionWorkspaceSettings,
-        trustPreset,
         reusableExecutionWorkspaceConfig: requestedReusableExecutionWorkspaceConfig,
         existingExecutionWorkspace: reusableExistingExecutionWorkspace
           ? {
@@ -11984,9 +12025,9 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
               baseRef: reusableExistingExecutionWorkspace.baseRef,
               branchName: reusableExistingExecutionWorkspace.branchName,
               config: reusableExistingExecutionWorkspace.config,
-          }
+            }
           : null,
-      }),
+      },
       environment: {
         selectionSource: environmentResolution.source,
         selectedEnvironmentId,
@@ -12020,7 +12061,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
     const sessionConfigFreshness = resolveTaskSessionConfigFreshness({
       hasTaskSession: taskSession != null,
       configuredModel,
-      taskSessionParams: taskSessionRawParams,
+      taskSessionParams: taskSessionDecodedParams,
       configMetadata: sessionConfigMetadata,
       wakeResetReason: wakeSessionResetReason,
       preserveLegacySessionWithoutConfigMetadata: acceptedPlanContinuationWake && !acceptedPlanWakeRoutingDecision,
@@ -12030,7 +12071,6 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
     const taskSessionForRun = resetTaskSession ? null : taskSession;
     const previousSessionParams =
       explicitResumeSessionParams ??
-      // TWX-336: resolve session resume against the failover-resolved execution adapter.
       (isCanonicalSessionIdForAdapter(executionAdapterType, explicitResumeSessionDisplayId)
         ? { sessionId: explicitResumeSessionDisplayId }
         : null) ??
@@ -12065,7 +12105,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
       },
       resolveWorkspace: () =>
         resolveWorkspaceForRun(
-          executionAgent,
+          agent,
           context,
           previousSessionParams,
           { useProjectWorkspace: requestedExecutionWorkspaceMode !== "agent_default" },
@@ -12212,6 +12252,8 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
               heartbeatRunId: run.id,
               enableWorkspaceBranchReconcileForward:
                 resolvedInstanceSettings.experimental.enableWorkspaceBranchReconcileForward,
+              enableWorkspaceDirtyQuarantineRepair:
+                resolvedInstanceSettings.experimental.enableWorkspaceDirtyQuarantineRepair,
               recorder: workspaceOperationRecorder,
             })
           : null,
@@ -12228,6 +12270,8 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
           heartbeatRunId: run.id,
           enableWorkspaceBranchReconcileForward:
             resolvedInstanceSettings.experimental.enableWorkspaceBranchReconcileForward,
+          enableWorkspaceDirtyQuarantineRepair:
+            resolvedInstanceSettings.experimental.enableWorkspaceDirtyQuarantineRepair,
           recorder: workspaceOperationRecorder,
         }),
       });
@@ -12571,6 +12615,16 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
       })(),
     };
     context.paperclipWorkspaces = resolvedWorkspace.workspaceHints;
+    // The wake payload is built before the execution workspace is resolved, so
+    // attach the branch pin here; the shared wake-prompt renderer surfaces it as
+    // a one-time "stay on this branch" hint on non-resumed sessions.
+    if (executionWorkspace.branchName) {
+      const wakePayloadForWorkspace = parseObject(context[PAPERCLIP_WAKE_PAYLOAD_KEY]);
+      context[PAPERCLIP_WAKE_PAYLOAD_KEY] = {
+        ...wakePayloadForWorkspace,
+        executionWorkspace: { branchName: executionWorkspace.branchName },
+      };
+    }
     const runtimeServiceIntents = (() => {
       const runtimeConfig = parseObject(hostExecutionWorkspaceConfig.workspaceRuntime);
       return Array.isArray(runtimeConfig.services)
@@ -12617,7 +12671,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
     );
 
     const sessionCompaction = await evaluateSessionCompaction({
-      agent: executionAgent,
+      agent,
       sessionId: previousSessionDisplayId ?? runtimeSessionIdForAdapter,
       issueId,
       continuationSummaryBody: continuationSummary?.body ?? null,
@@ -12806,19 +12860,21 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
         if (stream === "stderr") stderrExcerpt = appendExcerpt(stderrExcerpt, sanitizedChunk);
         const ts = new Date().toISOString();
 
+        outputSeq += 1;
+        const chunkSeq = outputSeq;
         let appendedBytes = 0;
         if (handle) {
           appendedBytes = await runLogStore.append(handle, {
             stream,
             chunk: sanitizedChunk,
             ts,
+            seq: chunkSeq,
           });
           persistedLogBytes += appendedBytes;
         }
-        outputSeq += 1;
         outputProgressState.pending = {
           at: new Date(ts),
-          seq: outputSeq,
+          seq: chunkSeq,
           stream,
           bytes: persistedLogBytes,
         };
@@ -12859,6 +12915,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
             agentId: run.agentId,
             issueId,
             ts,
+            seq: chunkSeq,
             stream,
             chunk: payloadChunk,
             truncated: payloadChunk.length !== sanitizedChunk.length,
@@ -12871,31 +12928,12 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
           `[paperclip] Enabled run-scoped skills from issue mentions: ${runScopedMentionedSkillKeys.join(", ")}\n`,
         );
       }
-      if (executionAdapterType !== sourceAdapterType) {
-        await onLog(
-          "stdout",
-          `[paperclip] Master runtime failover: routing ${sourceAdapterType} run through ${executionAdapterType} (${masterRuntimeResolution.reason ?? "policy"}).\n`,
-        );
-        await appendRunEvent(currentRun, seq++, {
-          eventType: "lifecycle",
-          stream: "system",
-          level: "warn",
-          message: "master runtime failover selected",
-          payload: {
-            sourceAdapterType,
-            executionAdapterType,
-            sourceRuntime: masterRuntimeResolution.sourceRuntime,
-            targetRuntime: masterRuntimeResolution.targetRuntime,
-            reason: masterRuntimeResolution.reason,
-          },
-        });
-      }
       for (const warning of runtimeWorkspaceWarnings) {
         const logEntry = formatRuntimeWorkspaceWarningLog(warning);
         await onLog(logEntry.stream, logEntry.chunk);
       }
       await assertGitSensitiveAdapterWorkspaceValid({
-        adapterType: agent.adapterType,
+        adapterType: executionAdapterType,
         agentId: agent.id,
         issue: issueRef
           ? {
@@ -12991,8 +13029,19 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
       };
 
       const adapter = getServerAdapter(executionAdapterType);
+      const localAgentJwtScope =
+        issueRef?.workMode === "skill_test"
+          ? { kind: "skill_test" as const, issueId: issueRef.id }
+          : { kind: "standard" as const };
       const authToken = adapter.supportsLocalAgentJwt
-        ? createLocalAgentJwt(agent.id, agent.companyId, executionAdapterType, run.id, run.responsibleUserId)
+        ? createLocalAgentJwt(
+          agent.id,
+          agent.companyId,
+          executionAdapterType,
+          run.id,
+          run.responsibleUserId,
+          localAgentJwtScope,
+        )
         : null;
       if (adapter.supportsLocalAgentJwt && !authToken) {
         logger.warn(
@@ -13061,6 +13110,8 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
                   heartbeatRunId: run.id,
                   enableWorkspaceBranchReconcileForward:
                     resolvedInstanceSettings.experimental.enableWorkspaceBranchReconcileForward,
+                  enableWorkspaceDirtyQuarantineRepair:
+                    resolvedInstanceSettings.experimental.enableWorkspaceDirtyQuarantineRepair,
                   persistForwardReconcile: false,
                   reconcileOperationPhase: "workspace_finalize",
                   recorder: workspaceOperationRecorder,
@@ -13086,7 +13137,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
                   phase: "workspace_finalize",
                   cwd: executionWorkspace.cwd,
                   metadata: {
-                    adapterType: agent.adapterType,
+                    adapterType: executionAdapterType,
                     executionTargetKind: executionTarget?.kind ?? "local",
                     ...metadata,
                     managedGitWorktreeBranch: finalizeBranchMetadata,
@@ -13133,7 +13184,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
                 phase: "workspace_finalize",
                 cwd: executionWorkspace.cwd,
                 metadata: {
-                  adapterType: agent.adapterType,
+                  adapterType: executionAdapterType,
                   executionTargetKind: executionTarget?.kind ?? "local",
                   ...metadata,
                   managedGitWorktreeBranch: finalizeBranchMetadata,
@@ -13151,7 +13202,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
                   workspaceValidation: {
                     reason: "git_worktree_branch_incoherence",
                     fingerprint: workspaceValidationFingerprint,
-                    adapterType: agent.adapterType,
+                    adapterType: executionAdapterType,
                     issueId: issueRef?.id ?? null,
                     issueIdentifier: issueRef?.identifier ?? null,
                     persistedExecutionWorkspaceId: branchInspection.workspaceRecord.id,
@@ -13239,7 +13290,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
       const adapterManagedRuntimeServices = adapterResult.runtimeServices
         ? await persistAdapterManagedRuntimeServices({
             db,
-            adapterType: executionAdapterType,
+            adapterType: agent.adapterType,
             runId: run.id,
             agent: {
               id: agent.id,
@@ -13297,7 +13348,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
       }
 
       const nextSessionState = resolveNextSessionState({
-        adapterType: executionAdapterType,
+        adapterType: agent.adapterType,
         codec: sessionCodec,
         adapterResult,
         outcome,
@@ -13311,6 +13362,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
         runId: run.id,
         sessionId: nextSessionState.displayId ?? nextSessionState.legacySessionId,
         rawUsage,
+        usageBasis: adapterResult.usageBasis ?? null,
       });
       const normalizedUsage = sessionUsageResolution.normalizedUsage;
       const runErrorMessage =
@@ -13361,7 +13413,11 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
                 rawCachedInputTokens: rawUsage.cachedInputTokens,
                 rawOutputTokens: rawUsage.outputTokens,
               } : {}),
-              ...(sessionUsageResolution.derivedFromSessionTotals ? { usageSource: "session_delta" } : {}),
+              ...(sessionUsageResolution.derivedFromSessionTotals
+                ? { usageSource: "session_delta" }
+                : adapterResult.usageBasis === "per_run"
+                  ? { usageSource: "per_run" }
+                  : {}),
               ...((nextSessionState.displayId ?? nextSessionState.legacySessionId)
                 ? { persistedSessionId: nextSessionState.displayId ?? nextSessionState.legacySessionId }
                 : {}),
@@ -13380,7 +13436,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
           : null;
 
       const persistedResultJson = mergeHeartbeatRunResultJson(
-        mergeRunStopMetadataForAgent(executionAgent, outcome, {
+        mergeRunStopMetadataForAgent(agent, outcome, {
           resultJson: mergeModelProfileRunMetadata(
             mergeAdapterRecoveryMetadata({
               resultJson: {
@@ -13447,6 +13503,24 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
             exitCode: adapterResult.exitCode,
           },
         });
+        try {
+          await completeSkillTestRunForHeartbeatOutcome({
+            run: finalizedRun,
+            issueId,
+            issueWorkMode: issueRef?.workMode ?? null,
+            outcome,
+            error: runErrorMessage,
+          });
+        } catch (err) {
+          logger.warn(
+            { err, runId: finalizedRun.id, issueId },
+            "failed to complete skill test run after heartbeat finalization",
+          );
+          await onLog(
+            "stderr",
+            `[paperclip] Failed to complete skill test run: ${err instanceof Error ? err.message : String(err)}\n`,
+          );
+        }
         const livenessRun = finalizedRun;
         await refreshContinuationSummaryForRun(livenessRun, agent);
         const skipRunIssueComment = parseObject(livenessRun.contextSnapshot).skipIssueComment === true;
@@ -13503,17 +13577,12 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
                 delayMs: 0,
               });
             } else if (limitRecord.fallbackLimited && limitRecord.settings.mode === "auto") {
-              // TWX-1309: both masters cooling down — queue a durable retry at
-              // cooldown expiry instead of parking `blocked`; escalate only
-              // when the bounded budget is exhausted.
               const retryPlan = computeMasterRuntimeAllLimitedRetryPlan(limitRecord.settings);
               const cooldownRetry = await scheduleBoundedRetryForRun(livenessRun, executionAgent, {
                 retryReason: MASTER_RUNTIME_ALL_LIMITED_RETRY_REASON,
                 wakeReason: MASTER_RUNTIME_ALL_LIMITED_WAKE_REASON,
                 maxAttempts: MASTER_RUNTIME_ALL_LIMITED_RETRY_MAX_ATTEMPTS,
                 delayMs: retryPlan.delayMs,
-                // Long provider cooldowns are re-checked in bounded sleep
-                // segments without spending the actual failure budget.
                 preserveRetryAttempt: retryPlan.waitCapped,
               });
               if (cooldownRetry.outcome === "retry_exhausted" && issueId) {
@@ -13526,20 +13595,10 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
                     "Both Claude and Codex master runtimes are currently limited and automatic cooldown retries are exhausted. Paperclip stopped this work instead of routing it to a non-master adapter.",
                 });
               }
-            } else if (issueId) {
-              await parkIssueBlockedForMasterRuntimeExhaustion({
-                companyId: agent.companyId,
-                issueId,
-                agentId: agent.id,
-                runId: livenessRun.id,
-                message: limitRecord.fallbackLimited
-                  ? "Both Claude and Codex master runtimes are currently limited. Paperclip stopped this work instead of routing it to a non-master adapter."
-                  : `The ${limitedRuntime} master runtime is limited and instance failover mode is ${limitRecord.settings.mode}; no automatic fallback retry was queued.`,
-              });
             }
           }
         } else if (outcome === "failed" && readTransientRecoveryContractFromRun(livenessRun)) {
-          await scheduleBoundedRetryForRun(livenessRun, executionAgent);
+          await scheduleBoundedRetryForRun(livenessRun, agent);
         }
         const issueCommentPolicyResult = await finalizeIssueCommentPolicy(livenessRun, agent);
         await releaseIssueExecutionAndPromote(livenessRun);
@@ -13591,13 +13650,13 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
           if (adapterResult.clearSession || (!nextSessionState.params && !nextSessionState.displayId)) {
             await clearTaskSessions(agent.companyId, agent.id, {
               taskKey,
-              adapterType: executionAdapterType,
+              adapterType: agent.adapterType,
             });
           } else {
             await upsertTaskSession({
               companyId: agent.companyId,
               agentId: agent.id,
-              adapterType: executionAdapterType,
+              adapterType: agent.adapterType,
               taskKey,
               sessionParamsJson: attachPaperclipSessionMetadataToSessionParams(
                 nextSessionState.params,
@@ -13657,7 +13716,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
         error: message,
         errorCode: failureErrorCode,
         finishedAt: new Date(),
-        resultJson: mergeRunStopMetadataForAgent(executionAgent, "failed", {
+        resultJson: mergeRunStopMetadataForAgent(agent, "failed", {
           errorCode: failureErrorCode,
           errorMessage: message,
           resultJson: workspaceValidationFailure?.resultJson ?? configurationIncompleteFailure?.resultJson ?? null,
@@ -13694,13 +13753,28 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
           message,
         });
         const livenessRun = await classifyAndPersistRunLiveness(failedRun) ?? failedRun;
+        try {
+          await completeSkillTestRunForHeartbeatOutcome({
+            run: livenessRun,
+            issueId,
+            issueWorkMode: issueRef?.workMode ?? null,
+            outcome: "failed",
+            error: message,
+          });
+        } catch (err) {
+          logger.warn(
+            { err, runId: livenessRun.id, issueId },
+            "failed to complete skill test run after heartbeat adapter failure",
+          );
+        }
         await refreshContinuationSummaryForRun(livenessRun, agent);
         if (!isWorkspaceValidationFailedRun(livenessRun) && !isConfigurationIncompleteFailedRun(livenessRun)) {
           await finalizeIssueCommentPolicy(livenessRun, agent);
         }
+        await scheduleInteractionContinuationInfrastructureRetryIfEligible(livenessRun, agent);
         await releaseIssueExecutionAndPromote(livenessRun);
 
-        await updateRuntimeState(executionAgent, livenessRun, {
+        await updateRuntimeState(agent, livenessRun, {
           exitCode: null,
           signal: null,
           timedOut: false,
@@ -13713,7 +13787,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
           await upsertTaskSession({
             companyId: agent.companyId,
             agentId: agent.id,
-            adapterType: executionAdapterType,
+            adapterType: agent.adapterType,
             taskKey,
             sessionParamsJson: attachPaperclipSessionMetadataToSessionParams(
               previousSessionParams,
@@ -13789,12 +13863,32 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
               message,
             }).catch(() => undefined);
             const livenessRun = await classifyAndPersistRunLiveness(failedRun).catch(() => failedRun);
+            const setupFailureIssueId = readNonEmptyString(parseObject(livenessRun.contextSnapshot).issueId);
+            if (setupFailureIssueId) {
+              await completeSkillTestRunForHeartbeatOutcome({
+                run: livenessRun,
+                issueId: setupFailureIssueId,
+                outcome: "failed",
+                error: message,
+              }).catch((completionErr) => {
+                logger.warn(
+                  { err: completionErr, runId: livenessRun.id, issueId: setupFailureIssueId },
+                  "failed to complete skill test run after heartbeat setup failure",
+                );
+              });
+            }
             const failedAgent = setupFailureAgent ?? await getAgent(run.agentId).catch(() => null);
             if (failedAgent) {
               await refreshContinuationSummaryForRun(livenessRun, failedAgent).catch(() => undefined);
               if (!isWorkspaceValidationFailedRun(livenessRun) && !isConfigurationIncompleteFailedRun(livenessRun)) {
                 await finalizeIssueCommentPolicy(livenessRun, failedAgent).catch(() => undefined);
               }
+              await scheduleInteractionContinuationInfrastructureRetryIfEligible(livenessRun, failedAgent).catch((retryError) => {
+                logger.warn(
+                  { err: retryError, runId: livenessRun.id },
+                  "failed to schedule interaction continuation retry after setup failure",
+                );
+              });
             }
             await releaseIssueExecutionAndPromote(livenessRun).catch((releaseError) => {
               logger.error(
@@ -14349,9 +14443,24 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
           .limit(1)
           .then((rows) => rows[0] ?? null);
 
-      const issueHasScheduledMonitor =
-        issue.monitorNextCheckAt instanceof Date &&
-        issue.monitorNextCheckAt.getTime() > Date.now();
+      const issueHasPersistedMonitor = Boolean(issue.monitorNextCheckAt);
+      const findExplicitBlockerPath = () =>
+        tx
+          .select({ id: issueRelations.issueId })
+          .from(issueRelations)
+          .innerJoin(issues, eq(issueRelations.issueId, issues.id))
+          .where(
+            and(
+              eq(issueRelations.companyId, issue.companyId),
+              eq(issueRelations.relatedIssueId, issue.id),
+              eq(issueRelations.type, "blocks"),
+              eq(issues.companyId, issue.companyId),
+              notInArray(issues.status, ["done", "cancelled"]),
+              isNull(issues.hiddenAt),
+            ),
+          )
+          .limit(1)
+          .then((rows) => rows[0] ?? null);
       const executionState = parseIssueExecutionState(issue.executionState);
       const currentParticipant = executionState?.status === "pending"
         ? executionState.currentParticipant
@@ -14371,7 +14480,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
         if (
           options.suppressImmediateRecovery ||
           existingReviewParticipantExecutionPath ||
-          issueHasScheduledMonitor ||
+          issueHasPersistedMonitor ||
           await isAutomaticRecoverySuppressedByPauseHold(db, issue.companyId, issue.id, treeControlSvc)
         ) {
           return { kind: "released" as const };
@@ -14490,7 +14599,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
       }
 
       const existingExecutionPath = await findExistingExecutionPath();
-      if (existingExecutionPath) {
+      if (existingExecutionPath || issueHasPersistedMonitor || await findExplicitBlockerPath()) {
         return { kind: "released" as const };
       }
 
@@ -14733,13 +14842,17 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
       });
     };
 
-    const schedulingSuppression = getSchedulingSuppression();
+    const schedulingSuppression = await getSchedulingSuppression();
     if (schedulingSuppression.suppressed) {
       await writeSkippedHeartbeatRequest("heartbeat.scheduling_suppressed", {
         reason: schedulingSuppression.reason,
       });
       return null;
     }
+
+    const worktreeExecutionCutoff = opts.requestedByActorType === "user"
+      ? null
+      : await getWorktreeExecutionCutoff();
 
     const company = await db
       .select({ status: companies.status })
@@ -14806,11 +14919,19 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
         ? or(eq(issues.id, issueId), eq(issues.identifier, issueId.toUpperCase()))
         : eq(issues.identifier, issueId.toUpperCase());
       const resolvedIssue = await db
-        .select({ id: issues.id, projectId: issues.projectId })
+      .select({ id: issues.id, projectId: issues.projectId, createdAt: issues.createdAt })
         .from(issues)
         .where(and(eq(issues.companyId, agent.companyId), idMatch))
         .then((rows) => rows[0] ?? null);
       if (resolvedIssue) {
+        if (worktreeExecutionCutoff && resolvedIssue.createdAt < worktreeExecutionCutoff) {
+          await writeSkippedHeartbeatRequest("heartbeat.worktree_execution_cutoff", {
+            reason: "worktree_execution_cutoff",
+            cutoff: worktreeExecutionCutoff.toISOString(),
+            issueId: resolvedIssue.id,
+          });
+          return null;
+        }
         projectId = resolvedIssue.projectId ?? null;
         // Canonicalize context to the UUID so downstream lookups always use UUID
         if (resolvedIssue.id !== issueId) {
@@ -14985,6 +15106,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
             assigneeAgentId: issues.assigneeAgentId,
             executionRunId: issues.executionRunId,
             executionAgentNameKey: issues.executionAgentNameKey,
+            createdAt: issues.createdAt,
           })
           .from(issues)
           .where(and(eq(issues.id, issueId), eq(issues.companyId, agent.companyId)))
@@ -14998,6 +15120,30 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
             triggerDetail,
             reason: "issue_execution_issue_not_found",
             payload,
+            status: "skipped",
+            requestedByActorType: opts.requestedByActorType ?? null,
+            requestedByActorId: opts.requestedByActorId ?? null,
+            idempotencyKey: opts.idempotencyKey ?? null,
+            finishedAt: new Date(),
+          });
+          return { kind: "skipped" as const };
+        }
+
+        if (worktreeExecutionCutoff && issue.createdAt < worktreeExecutionCutoff) {
+          await tx.insert(agentWakeupRequests).values({
+            companyId: agent.companyId,
+            agentId,
+            source,
+            triggerDetail,
+            reason: "heartbeat.worktree_execution_cutoff",
+            payload: {
+              ...(payload ?? {}),
+              heartbeatSkip: {
+                reason: "worktree_execution_cutoff",
+                cutoff: worktreeExecutionCutoff.toISOString(),
+                issueId: issue.id,
+              },
+            },
             status: "skipped",
             requestedByActorType: opts.requestedByActorType ?? null,
             requestedByActorId: opts.requestedByActorId ?? null,
@@ -15508,6 +15654,113 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
             });
 
             return { kind: "deferred" as const };
+          }
+        }
+
+        // PAP-13775: no live run holds the lock, so this wake would start a
+        // fresh adapter session. If this agent's recent runs on this issue
+        // keep succeeding without any issue-visible progress and the wake
+        // carries no new information, hold it back for an escalating cooldown
+        // so external pollers/reconcilers can't storm full-price sessions.
+        // Server-side recovery retries insert runs directly and never reach
+        // this gate.
+        if (
+          isThrottleCandidateIssueRewake({
+            reason,
+            wakeCommentId: wakeCommentId ?? null,
+            forceFreshSession: enrichedContextSnapshot.forceFreshSession === true,
+            hasExplicitResume: Boolean(explicitResumeSession),
+          })
+        ) {
+          const throttleNow = new Date();
+          const recentTerminalRuns = await tx
+            .select({
+              id: heartbeatRuns.id,
+              status: heartbeatRuns.status,
+              finishedAt: heartbeatRuns.finishedAt,
+            })
+            .from(heartbeatRuns)
+            .where(
+              and(
+                eq(heartbeatRuns.companyId, agent.companyId),
+                eq(heartbeatRuns.agentId, agentId),
+                sql`${heartbeatRuns.finishedAt} is not null`,
+                gte(heartbeatRuns.finishedAt, new Date(throttleNow.getTime() - ISSUE_REWAKE_LOOKBACK_MS)),
+                sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issue.id}`,
+              ),
+            )
+            .orderBy(desc(heartbeatRuns.finishedAt))
+            .limit(ISSUE_REWAKE_RUN_SAMPLE_LIMIT);
+
+          if (recentTerminalRuns.length > 0) {
+            const sampleRunIds = recentTerminalRuns.map((sampleRun) => sampleRun.id);
+            const progressRows = await tx
+              .select({ runId: activityLog.runId })
+              .from(activityLog)
+              .where(
+                and(
+                  eq(activityLog.companyId, agent.companyId),
+                  eq(activityLog.entityType, "issue"),
+                  eq(activityLog.entityId, issue.id),
+                  inArray(activityLog.runId, sampleRunIds),
+                  inArray(activityLog.action, ISSUE_PROGRESS_ACTIVITY_ACTIONS),
+                ),
+              );
+            const lastRunFinishedAt = recentTerminalRuns[0]?.finishedAt ?? null;
+            const newInputRows = lastRunFinishedAt
+              ? await tx
+                .select({ id: activityLog.id })
+                .from(activityLog)
+                .where(
+                  and(
+                    eq(activityLog.companyId, agent.companyId),
+                    eq(activityLog.entityType, "issue"),
+                    eq(activityLog.entityId, issue.id),
+                    gt(activityLog.createdAt, lastRunFinishedAt),
+                    inArray(activityLog.action, ISSUE_NEW_INPUT_ACTIVITY_ACTIONS),
+                  ),
+                )
+                .limit(1)
+              : [];
+
+            const throttleDecision = evaluateIssueRewakeThrottle({
+              now: throttleNow,
+              recentTerminalRuns,
+              runIdsWithIssueProgress: new Set(
+                progressRows
+                  .map((row) => row.runId)
+                  .filter((runId): runId is string => Boolean(runId)),
+              ),
+              hasNewIssueInputSinceLastRun: newInputRows.length > 0,
+            });
+
+            if (throttleDecision.blocked) {
+              await tx.insert(agentWakeupRequests).values({
+                companyId: agent.companyId,
+                agentId,
+                source,
+                triggerDetail,
+                reason: "issue_rewake_throttled",
+                payload: {
+                  ...(payload ?? {}),
+                  issueId,
+                  heartbeatSkip: {
+                    reason: "issue_rewake_throttled",
+                    requestedReason: reason,
+                    noProgressStreak: throttleDecision.noProgressStreak,
+                    cooldownMs: throttleDecision.cooldownMs,
+                    lastRunFinishedAt: throttleDecision.lastRunFinishedAt.toISOString(),
+                    nextAllowedAt: throttleDecision.nextAllowedAt.toISOString(),
+                  },
+                },
+                status: "skipped",
+                requestedByActorType: opts.requestedByActorType ?? null,
+                requestedByActorId: opts.requestedByActorId ?? null,
+                idempotencyKey: opts.idempotencyKey ?? null,
+                finishedAt: throttleNow,
+              });
+              return { kind: "skipped" as const };
+            }
           }
         }
 
@@ -16076,6 +16329,21 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
   }
 
   return {
+    waitForRunExecutionDrain: async (
+      runId: string,
+      options: { timeoutMs?: number; intervalMs?: number } = {},
+    ) => {
+      const timeoutMs = options.timeoutMs ?? 5_000;
+      const intervalMs = options.intervalMs ?? 25;
+      const deadline = Date.now() + timeoutMs;
+
+      while (liveRunExecutions.has(runId)) {
+        if (Date.now() >= deadline) {
+          throw new Error(`Timed out waiting for heartbeat run ${runId} execution to drain`);
+        }
+        await new Promise((resolve) => setTimeout(resolve, intervalMs));
+      }
+    },
     list: async (
       companyId: string,
       agentId?: string,
@@ -16321,6 +16589,10 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
     reportRunActivity: clearDetachedRunWarning,
 
     reapOrphanedRuns,
+    // Override-aware scheduling-suppression check (honors the worktree
+    // run-execution experimental setting). Callers outside the service that
+    // gate on suppression should prefer this over the env-only resolver.
+    resolveSchedulingSuppression: getSchedulingSuppression,
     drainRunningRunsForShutdown,
 
     promoteDueScheduledRetries,
@@ -16337,7 +16609,6 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
         wakeReason?: string;
         maxAttempts?: number;
         delayMs?: number;
-        preserveRetryAttempt?: boolean;
       },
     ) => {
       const run = await getRun(runId, { unsafeFullResultJson: true });
@@ -16364,22 +16635,19 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
     buildRunOutputSilence,
 
     tickTimers: async (now = new Date()) => {
-      if (getSchedulingSuppression().suppressed) {
+      if ((await getSchedulingSuppression()).suppressed) {
         return {
           checked: 0,
           enqueued: 0,
           skipped: 0,
         };
       }
-
-      // TWB-305: re-arm transiently-crashed agents (error → idle) before the
-      // schedule pass so any cleared agent is eligible again in this same tick.
-      // A reconciler failure must never break the scheduler tick.
       try {
         await reconcileTransientAgentErrors(now);
       } catch (err) {
-        logger.warn({ err }, "TWB-305: transient agent error reconcile failed");
+        logger.warn({ err }, "transient agent error reconcile failed");
       }
+      const cutoff = await getWorktreeExecutionCutoff();
 
       const allAgents = await db
         .select({ ...getTableColumns(agents) })
@@ -16396,6 +16664,21 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
         if (!invokability.invokable) continue;
         const policy = parseHeartbeatPolicy(agent);
         if (!policy.enabled || policy.intervalSec <= 0) continue;
+
+        if (cutoff) {
+          const eligibleIssue = await db
+            .select({ id: issues.id })
+            .from(issues)
+            .where(and(
+              eq(issues.companyId, agent.companyId),
+              eq(issues.assigneeAgentId, agent.id),
+              inArray(issues.status, ["todo", "in_progress"]),
+              gte(issues.createdAt, cutoff),
+            ))
+            .limit(1)
+            .then((rows) => rows[0] ?? null);
+          if (!eligibleIssue) continue;
+        }
 
         checked += 1;
         const baseline = new Date(agent.lastHeartbeatAt ?? agent.createdAt).getTime();

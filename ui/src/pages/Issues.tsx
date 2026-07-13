@@ -2,13 +2,14 @@ import { useEffect, useMemo, useCallback, useRef, useState } from "react";
 import { useLocation, useSearchParams } from "@/lib/router";
 import { useInfiniteQuery, useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { issuesApi } from "../api/issues";
-import { authApi } from "../api/auth";
 import { agentsApi } from "../api/agents";
 import { projectsApi } from "../api/projects";
 import { heartbeatsApi } from "../api/heartbeats";
 import { useCompany } from "../context/CompanyContext";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { collectLiveIssueIds } from "../lib/liveIssueIds";
+import { useVisibilityRefetchInterval } from "@/lib/polling";
+import { usePublishSharedQueryData, useSharedPollingQuery } from "@/hooks/useSharedPolling";
 import { queryKeys } from "../lib/queryKeys";
 import { createIssueDetailLocationState } from "../lib/issueDetailBreadcrumb";
 import { EmptyState } from "../components/EmptyState";
@@ -17,17 +18,7 @@ import { CircleDot } from "lucide-react";
 import type { Issue } from "@paperclipai/shared";
 
 const WORKSPACE_FILTER_ISSUE_LIMIT = 1000;
-const ISSUES_PAGE_SIZE = 500;
-const MY_TREES_ONLY_STORAGE_KEY = "paperclip:issues:my-trees-only";
-
-function readMyTreesOnlyPreference(): boolean {
-  if (typeof window === "undefined") return false;
-  try {
-    return window.localStorage.getItem(MY_TREES_ONLY_STORAGE_KEY) === "true";
-  } catch {
-    return false;
-  }
-}
+const ISSUES_PAGE_SIZE = 100;
 
 export function getNextIssuesPageOffset(
   loadedPageSize: number,
@@ -37,9 +28,9 @@ export function getNextIssuesPageOffset(
   return loadedPageSize >= pageSize ? currentOffset + pageSize : undefined;
 }
 
-export function mergeIssuePagesStable(pages: Issue[][]): Issue[] {
+export function mergeIssuePagesStable<T extends { id: string }>(pages: T[][]): T[] {
   const seenIssueIds = new Set<string>();
-  const merged: Issue[] = [];
+  const merged: T[] = [];
 
   for (const page of pages) {
     for (const issue of page) {
@@ -107,34 +98,25 @@ export function Issues() {
     enabled: !!selectedCompanyId,
   });
 
-  const { data: liveRuns } = useQuery({
-    queryKey: queryKeys.liveRuns(selectedCompanyId!),
-    queryFn: () => heartbeatsApi.liveRunsForCompany(selectedCompanyId!),
+  const liveRunsRefetchInterval = useVisibilityRefetchInterval({ visibleMs: 5000 });
+  const liveRunsQueryKey = queryKeys.liveRuns(selectedCompanyId!);
+  const sharedLiveRuns = useSharedPollingQuery({
+    companyId: selectedCompanyId,
+    resourceKey: "live-runs",
+    queryKey: liveRunsQueryKey,
     enabled: !!selectedCompanyId,
-    refetchInterval: 5000,
+    refetchInterval: liveRunsRefetchInterval,
+    leaderOnly: true,
   });
+  const { data: liveRuns, dataUpdatedAt: liveRunsUpdatedAt } = useQuery({
+    queryKey: liveRunsQueryKey,
+    queryFn: () => heartbeatsApi.liveRunsForCompany(selectedCompanyId!),
+    enabled: sharedLiveRuns.enabled,
+    refetchInterval: sharedLiveRuns.refetchInterval,
+  });
+  usePublishSharedQueryData(sharedLiveRuns, liveRuns, liveRunsUpdatedAt);
 
   const liveIssueIds = useMemo(() => collectLiveIssueIds(liveRuns), [liveRuns]);
-
-  const { data: session } = useQuery({
-    queryKey: queryKeys.auth.session,
-    queryFn: () => authApi.getSession(),
-  });
-  const currentUserId = session?.user?.id ?? session?.session?.userId ?? null;
-  const [myTreesOnly, setMyTreesOnly] = useState(readMyTreesOnlyPreference);
-  const setMyTreesOnlyPreference = useCallback((next: boolean) => {
-    setMyTreesOnly(next);
-    try {
-      window.localStorage.setItem(MY_TREES_ONLY_STORAGE_KEY, next ? "true" : "false");
-    } catch {
-      // Ignore storage failures (private mode / quota); the in-memory toggle still applies.
-    }
-  }, []);
-  // Only filter when we know who "me" is; agent/system-spawned trees stay visible.
-  const treeOwnerFilterActive = myTreesOnly && !!currentUserId;
-  const treeOwnerFilters = treeOwnerFilterActive
-    ? ({ treeOwnerUserId: "me", includeUnownedTrees: true } as const)
-    : undefined;
 
   const issueLinkState = useMemo(
     () =>
@@ -166,25 +148,20 @@ export function Issues() {
       participantAgentId ?? "__all__",
       "workspace",
       workspaceIdFilter ?? "__all__",
+      "compact",
       "with-routine-executions",
-      "tree-owner",
-      // Key by the concrete user id (not the literal "me") so switching board
-      // sessions without a full reload refetches instead of reusing the prior
-      // user's filtered dataset (TWX-1080 review).
-      treeOwnerFilterActive ? (currentUserId ?? "me") : "__all__",
       "infinite",
       issuePageSize,
     ],
-    queryFn: ({ pageParam }) => issuesApi.list(selectedCompanyId!, {
+    queryFn: ({ pageParam, signal }) => issuesApi.listCompact(selectedCompanyId!, {
       participantAgentId,
       workspaceId: workspaceIdFilter,
-      ...treeOwnerFilters,
       includeRoutineExecutions: true,
       limit: issuePageSize,
       offset: pageParam,
       sortField: "updated",
       sortDir: "desc",
-    }),
+    }, { signal }),
     initialPageParam: 0,
     getNextPageParam: (lastPage, _allPages, lastPageParam) =>
       getNextIssuesPageOffset(lastPage.length, lastPageParam, issuePageSize),
@@ -192,7 +169,7 @@ export function Issues() {
     placeholderData: (previousData) => previousData,
   });
 
-  const issues = useMemo(() => mergeIssuePagesStable(issuePages?.pages ?? []), [issuePages]);
+  const issues = useMemo(() => mergeIssuePagesStable(issuePages?.pages ?? []) as Issue[], [issuePages]);
   const hasMoreServerIssues = syncedSearch.trim().length === 0
     && hasNextPage === true;
   const loadMoreServerIssues = useCallback(() => {
@@ -234,14 +211,7 @@ export function Issues() {
       hasMoreIssues={hasMoreServerIssues}
       onLoadMoreIssues={loadMoreServerIssues}
       onUpdateIssue={(id, data) => updateIssue.mutate({ id, data })}
-      searchFilters={participantAgentId || workspaceIdFilter || treeOwnerFilters
-        ? { participantAgentId, workspaceId: workspaceIdFilter, ...treeOwnerFilters }
-        : undefined}
-      treeOwnerFilter={{
-        available: !!currentUserId,
-        enabled: myTreesOnly,
-        onToggle: setMyTreesOnlyPreference,
-      }}
+      searchFilters={participantAgentId || workspaceIdFilter ? { participantAgentId, workspaceId: workspaceIdFilter } : undefined}
     />
   );
 }

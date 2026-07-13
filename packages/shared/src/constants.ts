@@ -34,14 +34,13 @@ export const AGENT_ADAPTER_TYPES = [
   "codex_local",
   "cursor_cloud",
   "gemini_local",
+  "grok_local",
   "hermes_gateway",
   "hermes_local",
   "opencode_local",
   "pi_local",
   "cursor",
   "openclaw_gateway",
-  "free-mesh",
-  "jules",
 ] as const;
 export type AgentAdapterType = (typeof AGENT_ADAPTER_TYPES)[number] | (string & {});
 
@@ -93,8 +92,7 @@ export const ADAPTER_AGNOSTIC_KEYS = [
 ] as const;
 export type AdapterAgnosticKey = (typeof ADAPTER_AGNOSTIC_KEYS)[number];
 
-// TWX fork keeps the full model-profile tiering (standard/premium/flagship);
-// upstream reduced this to ["cheap"]. Fork routing + model-routing.test.ts depend on the tiers.
+// TWX fork keeps the full model-profile tiering used by complexity routing.
 export const MODEL_PROFILE_KEYS = ["cheap", "standard", "premium", "flagship"] as const;
 export type ModelProfileKey = (typeof MODEL_PROFILE_KEYS)[number];
 
@@ -218,8 +216,10 @@ export const ISSUE_PRIORITIES = ["critical", "high", "medium", "low"] as const;
 export type IssuePriority = (typeof ISSUE_PRIORITIES)[number];
 export const ISSUE_COMPLEXITIES = ["trivial", "standard", "complex"] as const;
 export type IssueComplexity = (typeof ISSUE_COMPLEXITIES)[number];
-export const ISSUE_WORK_MODES = ["standard", "ask", "planning"] as const;
+export const ISSUE_WORK_MODES = ["standard", "ask", "planning", "skill_test"] as const;
 export type IssueWorkMode = (typeof ISSUE_WORK_MODES)[number];
+export const ISSUE_HARNESS_KINDS = ["skill_test"] as const;
+export type IssueHarnessKind = (typeof ISSUE_HARNESS_KINDS)[number];
 export const MAX_ISSUE_REQUEST_DEPTH = 1024;
 
 export const ISSUE_COMMENT_AUTHOR_TYPES = ["user", "agent", "system"] as const;
@@ -251,10 +251,12 @@ export const ISSUE_THREAD_INTERACTION_KINDS = [
   "ask_user_questions",
   "request_confirmation",
   "request_checkbox_confirmation",
+  "request_item_verdicts",
 ] as const;
 export type IssueThreadInteractionKind = (typeof ISSUE_THREAD_INTERACTION_KINDS)[number];
 
 export const REQUEST_CHECKBOX_CONFIRMATION_OPTION_LIMIT = 200;
+export const REQUEST_ITEM_VERDICTS_ITEM_LIMIT = REQUEST_CHECKBOX_CONFIRMATION_OPTION_LIMIT;
 
 export const ISSUE_THREAD_INTERACTION_STATUSES = [
   "pending",
@@ -276,11 +278,6 @@ export type IssueThreadInteractionContinuationPolicy =
   (typeof ISSUE_THREAD_INTERACTION_CONTINUATION_POLICIES)[number];
 
 export const TASK_WATCHDOG_PRODUCT_BUG_ORIGIN_KIND = "task_watchdog_product_bug";
-
-// Issues created through the audited cross-organization delegation endpoint
-// (`POST /api/management/companies/:companyId/delegated-issues`). The issue
-// lives in the target company; provenance back to the source company/agent is
-// captured via originId (source company id) and the activity log.
 export const CROSS_COMPANY_DELEGATION_ORIGIN_KIND = "cross_company_delegation";
 
 export const ISSUE_ORIGIN_KINDS = [
@@ -293,8 +290,6 @@ export const ISSUE_ORIGIN_KINDS = [
   "task_watchdog",
   TASK_WATCHDOG_PRODUCT_BUG_ORIGIN_KIND,
   CROSS_COMPANY_DELEGATION_ORIGIN_KIND,
-  "task_watchdog",
-  TASK_WATCHDOG_PRODUCT_BUG_ORIGIN_KIND,
 ] as const;
 export type BuiltInIssueOriginKind = (typeof ISSUE_ORIGIN_KINDS)[number];
 export type PluginIssueOriginKind = `plugin:${string}`;
@@ -862,7 +857,10 @@ export type JoinRequestStatus = (typeof JOIN_REQUEST_STATUSES)[number];
 
 export const PERMISSION_KEYS = [
   "agents:create",
+  "agents:configure",
+  "agents:suggest-changes",
   "skills:create",
+  "skills:suggest-changes",
   "environments:manage",
   "users:invite",
   "users:manage_permissions",
@@ -1104,37 +1102,22 @@ export const WORKSPACE_OVERVIEW_LINKED_ISSUE_LIMIT = 4;
  */
 export const PLUGIN_RESERVED_COMPANY_ROUTE_SEGMENTS = [
   "dashboard",
-  "timeline",
   "onboarding",
   "companies",
   "company",
-  "skills",
   "settings",
   "plugins",
   "org",
   "agents",
   "projects",
-  "workspaces",
-  "execution-workspaces",
   "issues",
-  "favourites",
-  "research",
-  "search",
   "goals",
-  "artifacts",
   "approvals",
   "costs",
-  "usage",
   "activity",
-  "board-chat",
   "inbox",
-  "routines",
-  "review-queue",
-  "learnings",
-  "pipelines",
-  "u",
+  "workspaces",
   "design-guide",
-  "instance",
   "tests",
 ] as const;
 export type PluginReservedCompanyRouteSegment =

@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { isAbsolutePath } from "../absolute-path.js";
+import { PERMISSION_KEYS } from "../constants.js";
 import { MAX_COMPANY_ATTACHMENT_MAX_BYTES } from "../constants.js";
 import {
   issueCommentAuthorTypeSchema,
@@ -43,13 +43,6 @@ export const portabilityCompanyManifestEntrySchema = z.object({
   name: z.string().min(1),
   description: z.string().nullable(),
   brandColor: z.string().nullable(),
-  defaultAgentCwd: z
-    .string()
-    .trim()
-    .min(1)
-    .refine(isAbsolutePath, "Default agent workspace must be an absolute path")
-    .nullable()
-    .default(null),
   logoPath: z.string().nullable(),
   attachmentMaxBytes: z.number().int().min(1).max(MAX_COMPANY_ATTACHMENT_MAX_BYTES).nullable().default(null),
   requireBoardApprovalForNewAgents: z.boolean(),
@@ -78,6 +71,10 @@ export const portabilityAgentManifestEntrySchema = z.object({
   adapterConfig: z.record(z.string(), z.unknown()),
   runtimeConfig: z.record(z.string(), z.unknown()),
   permissions: z.record(z.string(), z.unknown()),
+  permissionGrants: z.array(z.object({
+    permissionKey: z.enum(PERMISSION_KEYS),
+    scope: z.record(z.string(), z.unknown()).nullable().default(null),
+  })).default([]),
   budgetMonthlyCents: z.number().int().nonnegative(),
   metadata: z.record(z.string(), z.unknown()).nullable(),
 });
@@ -168,7 +165,6 @@ export const portabilityIssueManifestEntrySchema = z.object({
   legacyRecurrence: z.record(z.string(), z.unknown()).nullable(),
   status: z.string().nullable(),
   priority: z.string().nullable(),
-  complexity: z.string().nullable().default(null),
   labelIds: z.array(z.string().min(1)).default([]),
   billingCode: z.string().nullable(),
   executionWorkspaceSettings: z.record(z.string(), z.unknown()).nullable(),

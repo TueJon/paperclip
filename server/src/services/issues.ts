@@ -82,7 +82,6 @@ import {
 import { mergeExecutionWorkspaceConfig } from "./execution-workspaces.js";
 import { buildInitialIssueMonitorFields, normalizeIssueExecutionPolicy } from "./issue-execution-policy.js";
 import { instanceSettingsService } from "./instance-settings.js";
-import { resolveOwnedRunId } from "./persisted-run-id.js";
 import { redactCurrentUserText } from "../log-redaction.js";
 import { redactSensitiveText } from "../redaction.js";
 import { resolveIssueGoalId, resolveNextIssueGoalId } from "./issue-goal-fallback.js";
@@ -107,6 +106,7 @@ import {
   hasScheduledMonitor,
   type IssueLivenessFinding,
 } from "./recovery/issue-graph-liveness.js";
+import { visibleIssueCondition } from "./issue-visibility.js";
 
 const ALL_ISSUE_STATUSES = ["backlog", "todo", "in_progress", "in_review", "blocked", "done", "cancelled"];
 const MAX_ISSUE_COMMENT_PAGE_LIMIT = 500;
@@ -465,13 +465,7 @@ export interface IssueFilters {
   assigneeAgentId?: string | null;
   participantAgentId?: string;
   assigneeUserId?: string;
-  /**
-   * Restrict to task trees whose root issue was created by this user
-   * (see {@link treeOwnerIssueCondition}). Pair with {@link includeUnownedTrees}
-   * to also keep agent/system-spawned trees visible.
-   */
   treeOwnerUserId?: string;
-  /** When filtering by {@link treeOwnerUserId}, also include trees with no human root creator. */
   includeUnownedTrees?: boolean;
   touchedByUserId?: string;
   inboxArchivedByUserId?: string;
@@ -676,29 +670,6 @@ export type IssueDependencyReadiness = {
   pendingFinalizeBlockerIssueIds: string[];
   allBlockersDone: boolean;
   isDependencyReady: boolean;
-};
-/**
- * Whether a `blocked` issue is eligible for heartbeat backoff: it has no
- * agent-actionable unblock path, so re-checking it out and re-blocking it every
- * timer heartbeat with no new human/board signal is pure churn.
- *
- * `eligibleForBackoff` is true when the issue is blocked and either:
- *   - all of its unresolved first-class blockers are live human-owned (an
- *     explicit human assignee, or an `in_review` blocker awaiting human
- *     review/approval), or
- *   - it has no first-class blocker relation at all (a manual/external block the
- *     assignee agent cannot progress on its own).
- *
- * It is false when the issue has an agent-actionable path: an unresolved
- * agent-owned/unassigned/pending-finalize blocker, or a first-class blocker that
- * has since resolved (`allBlockersDone` — the dependent is ready to proceed, not
- * waiting on a human).
- */
-export type BlockedIssueBackoffEligibility = {
-  eligibleForBackoff: boolean;
-  unresolvedBlockerIssueIds: string[];
-  humanOwnedBlockerIssueIds: string[];
-  sampleBlockerIdentifier: string | null;
 };
 export type ChildIssueCompletionSummary = {
   id: string;
@@ -1179,101 +1150,6 @@ async function listIssueDependencyReadinessMap(
   return readinessMap;
 }
 
-function ineligibleBlockedIssueBackoff(
-  unresolvedBlockerIssueIds: string[] = [],
-): BlockedIssueBackoffEligibility {
-  return {
-    eligibleForBackoff: false,
-    unresolvedBlockerIssueIds,
-    humanOwnedBlockerIssueIds: [],
-    sampleBlockerIdentifier: null,
-  };
-}
-
-/**
- * Classify whether a `blocked` issue has any agent-actionable unblock path, to
- * decide whether the heartbeat should back off idle re-triage.
- *
- * The caller has already established the issue is `blocked` and assigned to the
- * agent. This inspects its first-class blocker relations:
- *   - No blocker relation at all → manual/external block the agent cannot
- *     progress → eligible for backoff.
- *   - Unresolved blockers, all live human-owned (human assignee, or `in_review`)
- *     → eligible for backoff.
- *   - Any unresolved blocker that is agent-owned / unassigned / cancelled /
- *     pending-finalize → NOT eligible (there is a non-human path; keep cadence).
- *   - All blockers resolved (`allBlockersDone` with ≥1 blocker) → NOT eligible
- *     (the dependent is ready to proceed, not waiting on a human).
- */
-async function computeBlockedIssueBackoffEligibility(
-  dbOrTx: Pick<Db, "select">,
-  companyId: string,
-  issueId: string,
-): Promise<BlockedIssueBackoffEligibility> {
-  const readiness =
-    (await listIssueDependencyReadinessMap(dbOrTx, companyId, [issueId])).get(issueId) ??
-    createIssueDependencyReadiness(issueId);
-  const unresolved = [...new Set(readiness.unresolvedBlockerIssueIds)];
-
-  if (unresolved.length === 0) {
-    // A blocked issue whose blockers all resolved is ready to proceed — do not
-    // back off; let the normal blockers-resolved/timer path pick it up.
-    if (readiness.blockerIssueIds.length > 0) return ineligibleBlockedIssueBackoff();
-    // No first-class blocker relation → manual/external (human-owned) block.
-    return {
-      eligibleForBackoff: true,
-      unresolvedBlockerIssueIds: [],
-      humanOwnedBlockerIssueIds: [],
-      sampleBlockerIdentifier: null,
-    };
-  }
-
-  // A done-but-finalizing blocker is agent-owned work (sync-back pending).
-  if (readiness.pendingFinalizeBlockerIssueIds.length > 0) {
-    return ineligibleBlockedIssueBackoff(unresolved);
-  }
-
-  const blockerRows = await dbOrTx
-    .select({
-      id: issues.id,
-      identifier: issues.identifier,
-      status: issues.status,
-      assigneeUserId: issues.assigneeUserId,
-      assigneeAgentId: issues.assigneeAgentId,
-    })
-    .from(issues)
-    .where(and(eq(issues.companyId, companyId), inArray(issues.id, unresolved)));
-
-  const humanOwned: string[] = [];
-  let sample: string | null = null;
-  for (const row of blockerRows) {
-    // A cancelled blocker stays unresolved until an operator edits the relation —
-    // an operator action, not a live human-owned unblock path. Keep normal cadence.
-    if (row.status === "cancelled") return ineligibleBlockedIssueBackoff(unresolved);
-    const humanOwnsUnblock =
-      (Boolean(row.assigneeUserId) && !row.assigneeAgentId) || row.status === "in_review";
-    if (!humanOwnsUnblock) {
-      // At least one unresolved blocker is agent-owned / unassigned; there is a
-      // non-human unblock path, so this is not a solely-human-owned wait.
-      return {
-        eligibleForBackoff: false,
-        unresolvedBlockerIssueIds: unresolved,
-        humanOwnedBlockerIssueIds: humanOwned,
-        sampleBlockerIdentifier: null,
-      };
-    }
-    humanOwned.push(row.id);
-    if (!sample) sample = row.identifier ?? row.id;
-  }
-
-  return {
-    eligibleForBackoff: humanOwned.length > 0,
-    unresolvedBlockerIssueIds: unresolved,
-    humanOwnedBlockerIssueIds: humanOwned,
-    sampleBlockerIdentifier: sample,
-  };
-}
-
 async function listUnresolvedBlockerIssueIds(
   dbOrTx: Pick<Db, "select">,
   companyId: string,
@@ -1293,53 +1169,6 @@ async function listUnresolvedBlockerIssueIds(
       ),
     )
     .then((rows) => rows.map((row) => row.id));
-}
-
-export const INVALID_AGENT_BLOCKED_DISPOSITION_MESSAGE =
-  "Agents cannot set status=blocked without a live blocker or waiting path. " +
-  "Create the blocker issue first and reference it via blockedByIssueIds, or route the wait to a human " +
-  "(set assigneeUserId and use status=in_review, optionally with a pending issue-thread interaction). " +
-  "Done or cancelled blockers do not count as live — replace or clear them.";
-
-// Live means non-terminal: a done blocker is resolved and a cancelled blocker never
-// auto-resumes the dependent (SKILL.md status guide), so neither justifies `blocked`.
-async function listLiveBlockerIssueIds(
-  dbOrTx: Pick<Db, "select">,
-  companyId: string,
-  blockerIssueIds: string[],
-) {
-  const uniqueBlockerIssueIds = [...new Set(blockerIssueIds.filter(Boolean))];
-  if (uniqueBlockerIssueIds.length === 0) return [];
-  return dbOrTx
-    .select({ id: issues.id })
-    .from(issues)
-    .where(
-      and(
-        eq(issues.companyId, companyId),
-        inArray(issues.id, uniqueBlockerIssueIds),
-        notInArray(issues.status, ["done", "cancelled"]),
-      ),
-    )
-    .then((rows: Array<{ id: string }>) => rows.map((row) => row.id));
-}
-
-async function hasPendingIssueThreadInteraction(
-  dbOrTx: Pick<Db, "select">,
-  companyId: string,
-  issueId: string,
-) {
-  const rows = await dbOrTx
-    .select({ id: issueThreadInteractions.id })
-    .from(issueThreadInteractions)
-    .where(
-      and(
-        eq(issueThreadInteractions.companyId, companyId),
-        eq(issueThreadInteractions.issueId, issueId),
-        eq(issueThreadInteractions.status, "pending"),
-      ),
-    )
-    .limit(1);
-  return rows.length > 0;
 }
 async function getProjectDefaultGoalId(
   db: ProjectGoalReader,
@@ -1400,26 +1229,6 @@ function touchedByUserCondition(companyId: string, userId: string) {
   `;
 }
 
-/**
- * Restrict results to issues that belong to a "task tree" owned by `userId`.
- *
- * A task tree's owner is the human (`createdByUserId`) who created the tree's
- * root issue. This lets a board user hide trees started by other users while
- * keeping their own — see TWX-1077/TWX-1078.
- *
- * The recursive CTE walks each tree down from its root and propagates the
- * root's owner to every descendant. Roots are issues with no parent OR whose
- * parent is missing/hidden (orphans are their own root, mirroring the UI's
- * `buildIssueTree`). Hidden issues never anchor or join a tree, so a hidden
- * parent makes its child a fresh root. `UNION` (not `UNION ALL`) dedups and
- * guarantees termination even if a parent cycle ever exists.
- *
- * When `includeUnowned` is true, trees whose root has no human creator
- * (agent/system-spawned, `created_by_user_id IS NULL`) are also included, so
- * autonomous work stays visible. Trees rooted by a *different* human are always
- * excluded. The CTE is company-scoped, so this never widens cross-company
- * visibility.
- */
 function treeOwnerIssueCondition(companyId: string, userId: string, includeUnowned: boolean) {
   const ownerPredicate = includeUnowned
     ? sql`(tree.root_owner = ${userId} OR tree.root_owner IS NULL)`
@@ -1434,8 +1243,7 @@ function treeOwnerIssueCondition(companyId: string, userId: string, includeUnown
           AND (
             r.parent_id IS NULL
             OR NOT EXISTS (
-              SELECT 1
-              FROM ${issues} p
+              SELECT 1 FROM ${issues} p
               WHERE p.id = r.parent_id
                 AND p.company_id = ${companyId}
                 AND p.hidden_at IS NULL
@@ -1960,6 +1768,7 @@ async function liveDescendantCountMapForIssues(
           JOIN heartbeat_runs live_run ON live_run.id = live_issue.execution_run_id
           WHERE live_issue.company_id = ${companyId}
             AND live_issue.hidden_at IS NULL
+            AND live_issue.harness_kind IS NULL
             AND live_run.company_id = ${companyId}
             AND live_run.status IN ('queued', 'running')
           UNION
@@ -1968,6 +1777,7 @@ async function liveDescendantCountMapForIssues(
           JOIN issues live_issue ON live_issue.id::text = (live_run.context_snapshot ->> 'issueId')
           WHERE live_issue.company_id = ${companyId}
             AND live_issue.hidden_at IS NULL
+            AND live_issue.harness_kind IS NULL
             AND live_run.company_id = ${companyId}
             AND live_run.status IN ('queued', 'running')
         ),
@@ -1977,6 +1787,7 @@ async function liveDescendantCountMapForIssues(
           JOIN issues parent ON parent.id = live_issues.parent_id
           WHERE parent.company_id = ${companyId}
             AND parent.hidden_at IS NULL
+            AND parent.harness_kind IS NULL
           UNION ALL
           SELECT
             live_ancestors.live_issue_id,
@@ -1987,6 +1798,7 @@ async function liveDescendantCountMapForIssues(
           JOIN issues parent ON parent.id = live_ancestors.next_parent_id
           WHERE parent.company_id = ${companyId}
             AND parent.hidden_at IS NULL
+            AND parent.harness_kind IS NULL
             AND NOT parent.id = ANY(live_ancestors.visited_issue_ids)
         )
       SELECT
@@ -2193,7 +2005,7 @@ async function listIssueProductivityReviewMap(
           eq(issues.companyId, companyId),
           eq(issues.originKind, PRODUCTIVITY_REVIEW_ORIGIN_KIND),
           inArray(issues.originId, chunk),
-          isNull(issues.hiddenAt),
+          visibleIssueCondition(),
           notInArray(issues.status, PRODUCTIVITY_REVIEW_TERMINAL_STATUSES),
         ),
       )
@@ -2458,7 +2270,7 @@ async function listIssueBlockerAttentionMap(
         and(
           eq(issues.companyId, companyId),
           eq(issues.originKind, BLOCKER_ATTENTION_OPEN_RECOVERY_ORIGIN_KIND),
-          isNull(issues.hiddenAt),
+          visibleIssueCondition(),
           notInArray(issues.status, BLOCKER_ATTENTION_OPEN_RECOVERY_TERMINAL_STATUSES),
         ),
       );
@@ -2483,11 +2295,6 @@ async function listIssueBlockerAttentionMap(
     for (const row of recoveryActionRows) explicitWaitingIssueIds.add(row.sourceIssueId);
   }
 
-  // Parity with graph-liveness: an in_review blocker that carries a healthy
-  // scheduled issue-monitor is a valid waiting path, not a stalled review. We
-  // reuse graph-liveness' `hasScheduledMonitor` predicate against the same
-  // monitor signals (monitorNextCheckAt + execution policy/state monitor) so the
-  // two engines never diverge (TWB-3032).
   const scheduledMonitorIssueIds = new Set<string>();
   const monitorCandidateIds = [...nodesById.values()]
     .filter((node) => node.status === "in_review")
@@ -2495,13 +2302,7 @@ async function listIssueBlockerAttentionMap(
   if (monitorCandidateIds.length > 0) {
     const nowMs = Date.now();
     for (const chunk of chunkList(monitorCandidateIds, ISSUE_LIST_RELATED_QUERY_CHUNK_SIZE)) {
-      const monitorRows: Array<{
-        id: string;
-        executionPolicy: Record<string, unknown> | null;
-        executionState: Record<string, unknown> | null;
-        monitorNextCheckAt: Date | null;
-        monitorAttemptCount: number | null;
-      }> = await dbOrTx
+      const monitorRows = await dbOrTx
         .select({
           id: issues.id,
           executionPolicy: issues.executionPolicy,
@@ -2698,6 +2499,7 @@ const issueListSelect = {
   `,
   status: issues.status,
   workMode: issues.workMode,
+  harnessKind: issues.harnessKind,
   priority: issues.priority,
   complexity: issues.complexity,
   assigneeAgentId: issues.assigneeAgentId,
@@ -3248,7 +3050,7 @@ async function listIssueBlockedInboxAttentionMap(
       .from(issues)
       .where(and(
         eq(issues.companyId, companyId),
-        isNull(issues.hiddenAt),
+        visibleIssueCondition(),
         notInArray(issues.status, [...BLOCKED_INBOX_TERMINAL_STATUSES]),
       )),
     dbOrTx
@@ -3658,7 +3460,7 @@ async function blockedInboxIssueConditions(
 ) {
   const conditions = [
     eq(issues.companyId, companyId),
-    isNull(issues.hiddenAt),
+    visibleIssueCondition(),
     notInArray(issues.status, [...BLOCKED_INBOX_TERMINAL_STATUSES]),
   ];
   const touchedByUserId = filters?.touchedByUserId?.trim() || undefined;
@@ -3701,9 +3503,7 @@ async function blockedInboxIssueConditions(
   if (filters?.assigneeUserId) conditions.push(eq(issues.assigneeUserId, filters.assigneeUserId));
   const treeOwnerUserId = filters?.treeOwnerUserId?.trim() || undefined;
   if (treeOwnerUserId) {
-    conditions.push(
-      treeOwnerIssueCondition(companyId, treeOwnerUserId, filters?.includeUnownedTrees === true),
-    );
+    conditions.push(treeOwnerIssueCondition(companyId, treeOwnerUserId, filters?.includeUnownedTrees === true));
   }
   if (touchedByUserId) conditions.push(touchedByUserCondition(companyId, touchedByUserId));
   if (inboxArchivedByUserId) conditions.push(inboxVisibleForUserCondition(companyId, inboxArchivedByUserId));
@@ -4599,10 +4399,6 @@ export function issueService(db: Db) {
   }
 
   async function isTerminalOrMissingHeartbeatRun(runId: string, dbOrTx: DbReader = db) {
-    // A non-uuid run id can never match the uuid heartbeat_runs.id PK — treat it as
-    // missing rather than let Postgres throw an "invalid input syntax for type uuid"
-    // 500 on the issue-mutation path (TWX-1253).
-    if (!isUuidLike(runId)) return true;
     const run = await dbOrTx
       .select({ status: heartbeatRuns.status })
       .from(heartbeatRuns)
@@ -4618,9 +4414,6 @@ export function issueService(db: Db) {
     actorRunId: string;
     expectedCheckoutRunId: string;
   }) {
-    // A non-uuid actor run id is never a live persisted run, so it can never adopt a
-    // checkout; short-circuit before any heartbeat_runs uuid query/write (TWX-1253).
-    if (!isUuidLike(input.actorRunId)) return { adopted: null, latest: null };
     return db.transaction(async (tx) => {
       const lockedIssue = await tx
         .select({
@@ -4721,9 +4514,6 @@ export function issueService(db: Db) {
     actorAgentId: string;
     actorRunId: string;
   }) {
-    // A non-uuid actor run id is never a live persisted run, so it can never adopt an
-    // unowned checkout; short-circuit before any heartbeat_runs uuid query/write (TWX-1253).
-    if (!isUuidLike(input.actorRunId)) return null;
     return db.transaction(async (tx) => {
       await tx.execute(
         sql`select ${heartbeatRuns.id} from ${heartbeatRuns} where ${heartbeatRuns.id} = ${input.actorRunId} for update`,
@@ -4886,7 +4676,7 @@ export function issueService(db: Db) {
         });
       }
 
-      const conditions = [eq(issues.companyId, companyId)];
+      const conditions = [eq(issues.companyId, companyId), visibleIssueCondition()];
       const assigneeAgentFilter = parseIssueAssigneeAgentFilter(filters?.assigneeAgentId);
       assertValidAssigneeAgentFilter(assigneeAgentFilter);
       const limit = typeof filters?.limit === "number" && Number.isFinite(filters.limit)
@@ -4961,9 +4751,7 @@ export function issueService(db: Db) {
       }
       const treeOwnerUserId = filters?.treeOwnerUserId?.trim() || undefined;
       if (treeOwnerUserId) {
-        conditions.push(
-          treeOwnerIssueCondition(companyId, treeOwnerUserId, filters?.includeUnownedTrees === true),
-        );
+        conditions.push(treeOwnerIssueCondition(companyId, treeOwnerUserId, filters?.includeUnownedTrees === true));
       }
       if (touchedByUserId) {
         conditions.push(touchedByUserCondition(companyId, touchedByUserId));
@@ -5015,8 +4803,6 @@ export function issueService(db: Db) {
       if (filters?.excludeRoutineExecutions && !filters?.originKind && !filters?.originId) {
         conditions.push(ne(issues.originKind, "routine_execution"));
       }
-      conditions.push(isNull(issues.hiddenAt));
-
       const priorityOrder = sql`CASE ${issues.priority} WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 WHEN 'low' THEN 3 ELSE 4 END`;
       const searchOrder = sql<number>`
         CASE
@@ -5139,7 +4925,7 @@ export function issueService(db: Db) {
         return countBlockedInboxIssues(db, companyId, filters);
       }
 
-      const conditions = [eq(issues.companyId, companyId), isNull(issues.hiddenAt)];
+      const conditions = [eq(issues.companyId, companyId), visibleIssueCondition()];
       const statuses = parseStatusFilter(filters?.status);
       if (statuses.length === 1) conditions.push(eq(issues.status, statuses[0]!));
       else if (statuses.length > 1) conditions.push(inArray(issues.status, statuses));
@@ -5181,7 +4967,7 @@ export function issueService(db: Db) {
     ) => {
       const conditions = [
         eq(issues.companyId, companyId),
-        isNull(issues.hiddenAt),
+        visibleIssueCondition(),
         nonPluginOperationIssueCondition(),
         unreadForUserCondition(companyId, userId),
       ];
@@ -5526,6 +5312,7 @@ export function issueService(db: Db) {
           WHERE company_id = ${issue.companyId}
             AND id = ${issue.id}
             AND hidden_at IS NULL
+            AND harness_kind IS NULL
           UNION ALL
           SELECT
             child.id,
@@ -5546,6 +5333,7 @@ export function issueService(db: Db) {
           JOIN issue_tree ON child.parent_id = issue_tree.id
           WHERE child.company_id = ${issue.companyId}
             AND child.hidden_at IS NULL
+            AND child.harness_kind IS NULL
             AND issue_tree.depth < ${maxDepth + 1}
             AND NOT child.id = ANY(issue_tree.path)
         )
@@ -5612,6 +5400,7 @@ export function issueService(db: Db) {
               AND relation.type = 'blocks'
               AND blocker.company_id = ${issue.companyId}
               AND blocker.hidden_at IS NULL
+              AND blocker.harness_kind IS NULL
               AND relation.related_issue_id::text IN (${nodeIdValues})
           )
           SELECT *
@@ -5761,17 +5550,6 @@ export function issueService(db: Db) {
 
     listDependencyReadiness: async (companyId: string, issueIds: string[], dbOrTx: any = db) => {
       return listIssueDependencyReadinessMap(dbOrTx, companyId, issueIds);
-    },
-
-    // Classify whether a blocked issue has no agent-actionable unblock path
-    // (human-owned or manual/external block), so the heartbeat can back off idle
-    // re-triage churn.
-    getBlockedIssueBackoffEligibility: async (
-      companyId: string,
-      issueId: string,
-      dbOrTx: any = db,
-    ) => {
-      return computeBlockedIssueBackoffEligibility(dbOrTx, companyId, issueId);
     },
 
     listBlockerAttention: async (
@@ -6527,7 +6305,6 @@ export function issueService(db: Db) {
         blockedByIssueIds?: string[];
         actorAgentId?: string | null;
         actorUserId?: string | null;
-        allowAgentBlockedWithoutLivePath?: boolean;
       },
       dbOrTx: any = db,
     ) => {
@@ -6543,7 +6320,6 @@ export function issueService(db: Db) {
         blockedByIssueIds,
         actorAgentId,
         actorUserId,
-        allowAgentBlockedWithoutLivePath,
         ...issueData
       } = data;
       const isolatedWorkspacesEnabled = (await instanceSettings.getExperimental()).enableIsolatedWorkspaces;
@@ -6584,45 +6360,6 @@ export function issueService(db: Db) {
             ).get(id)?.unresolvedBlockerIssueIds ?? [];
         if (unresolvedBlockerIssueIds.length > 0) {
           throw unprocessable("Issue is blocked by unresolved blockers", { unresolvedBlockerIssueIds });
-        }
-      }
-      // Agent-set `blocked` must leave a machine-resumable path behind; board/human
-      // actors and system flows (no agent actor) may park issues deliberately.
-      if (
-        patch.status === "blocked" &&
-        actorAgentId &&
-        !actorUserId &&
-        !allowAgentBlockedWithoutLivePath
-      ) {
-        const hasHumanAssigneeWaitingPath =
-          typeof nextAssigneeUserId === "string" && nextAssigneeUserId.trim().length > 0;
-        if (!hasHumanAssigneeWaitingPath) {
-          // Evaluate the post-update blocker set: the ids sent with this update when
-          // provided (they replace the relation set), otherwise the existing relations.
-          const candidateBlockerIssueIds = blockedByIssueIds !== undefined
-            ? blockedByIssueIds
-            : (
-                await listIssueDependencyReadinessMap(dbOrTx, existing.companyId, [id])
-              ).get(id)?.blockerIssueIds ?? [];
-          const liveBlockerIssueIds = await listLiveBlockerIssueIds(
-            dbOrTx,
-            existing.companyId,
-            candidateBlockerIssueIds,
-          );
-          if (
-            liveBlockerIssueIds.length === 0 &&
-            !(await hasPendingIssueThreadInteraction(dbOrTx, existing.companyId, id))
-          ) {
-            throw unprocessable(INVALID_AGENT_BLOCKED_DISPOSITION_MESSAGE, {
-              code: "invalid_issue_disposition",
-              missing: "blocked_path",
-              validBlockedPaths: [
-                "live_blocker_issue_ids",
-                "human_assignee_user_id",
-                "pending_issue_thread_interaction",
-              ],
-            });
-          }
         }
       }
       const shouldValidateNextAssignee =
@@ -6699,22 +6436,10 @@ export function issueService(db: Db) {
         patch.executionAgentNameKey = null;
         patch.executionLockedAt = null;
       }
-      // Reassignment revokes the running agent's checkout/execution lock. Record
-      // which run(s) held the issue so the originating run keeps a narrow write
-      // grace (comment + captured-update trace) instead of silently losing its
-      // work report to a 403 (TWX-1313).
-      let revokedCheckoutRunIds: string[] = [];
       if (
         (issueData.assigneeAgentId !== undefined && issueData.assigneeAgentId !== existing.assigneeAgentId) ||
         (issueData.assigneeUserId !== undefined && issueData.assigneeUserId !== existing.assigneeUserId)
       ) {
-        if (existing.assigneeAgentId) {
-          revokedCheckoutRunIds = [
-            ...new Set([existing.checkoutRunId, existing.executionRunId].filter(
-              (runId): runId is string => typeof runId === "string" && runId.length > 0,
-            )),
-          ];
-        }
         patch.checkoutRunId = null;
         patch.executionRunId = null;
         patch.executionAgentNameKey = null;
@@ -6748,19 +6473,6 @@ export function issueService(db: Db) {
           .returning()
           .then((rows: Array<typeof issues.$inferSelect>) => rows[0] ?? null);
         if (!updated) return null;
-        if (revokedCheckoutRunIds.length > 0 && existing.assigneeAgentId) {
-          await tx
-            .insert(issueCheckoutRevocations)
-            .values(revokedCheckoutRunIds.map((runId) => ({
-              companyId: existing.companyId,
-              issueId: id,
-              runId,
-              agentId: existing.assigneeAgentId as string,
-              revokedByAgentId: actorAgentId ?? null,
-              revokedByUserId: actorUserId ?? null,
-            })))
-            .onConflictDoNothing();
-        }
         if (nextLabelIds !== undefined) {
           await syncIssueLabels(updated.id, existing.companyId, nextLabelIds, tx);
         }
@@ -6901,11 +6613,6 @@ export function issueService(db: Db) {
       }),
 
     checkout: async (id: string, agentId: string, expectedStatuses: string[], checkoutRunId: string | null) => {
-      // A synthetic / non-uuid run id (e.g. "ceo-heartbeat") can never be a persisted
-      // heartbeat_runs row and would 500 every checkoutRunId comparison/write against the
-      // uuid issues.checkoutRunId/executionRunId columns. Degrade it to null so checkout
-      // succeeds with no run linkage instead of crashing the caller (TWX-1253).
-      if (checkoutRunId !== null && !isUuidLike(checkoutRunId)) checkoutRunId = null;
       const issueCompany = await db
         .select({ companyId: issues.companyId })
         .from(issues)
@@ -7547,9 +7254,6 @@ export function issueService(db: Db) {
       });
     },
 
-    // Atomically consumes the one-shot grace recorded when `runId` (owned by
-    // `agentId`) lost this issue's checkout or execution lock to reassignment
-    // (TWX-1313). Concurrent or later attempts cannot reuse the same grace.
     consumeCheckoutRevocationGrace: async (issueId: string, agentId: string, runId: string) => {
       if (!isUuidLike(issueId) || !isUuidLike(agentId) || !isUuidLike(runId)) return false;
       const [row] = await db
@@ -7595,12 +7299,6 @@ export function issueService(db: Db) {
       const presentation = issueCommentPresentationSchema.nullable().parse(options?.presentation ?? null);
       const metadata = issueCommentMetadataSchema.nullable().parse(options?.metadata ?? null);
       const createdAt = options?.createdAt ? new Date(options.createdAt) : null;
-      const createdByRunId = await resolveOwnedRunId(dbOrTx, {
-        runId: actor.runId,
-        companyId: issue.companyId,
-        actorType: actor.agentId ? "agent" : actor.userId ? "user" : "system",
-        agentId: actor.agentId ?? null,
-      });
       const [comment] = await dbOrTx
         .insert(issueComments)
         .values({
@@ -7609,7 +7307,7 @@ export function issueService(db: Db) {
           authorAgentId: actor.agentId ?? null,
           authorUserId: actor.userId ?? null,
           authorType,
-          createdByRunId,
+          createdByRunId: actor.runId ?? null,
           body: redactedBody,
           presentation,
           metadata,

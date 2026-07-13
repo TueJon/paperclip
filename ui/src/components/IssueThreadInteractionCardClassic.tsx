@@ -1870,13 +1870,13 @@ export function IssueThreadInteractionCardClassic({
             onAcceptInteraction={onAcceptInteraction}
             onRejectInteraction={onRejectInteraction}
           />
-        ) : (
+        ) : interaction.kind === "request_confirmation" ? (
           <RequestConfirmationCard
             interaction={interaction}
             onAcceptInteraction={onAcceptInteraction}
             onRejectInteraction={onRejectInteraction}
           />
-        )}
+        ) : null}
       </div>
 
       {resolvedByLabel ? (

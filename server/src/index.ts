@@ -4,7 +4,6 @@
 // instrumentationReady before opening DB connections or constructing the
 // HTTP server, so trace coverage does not depend on incidental timing.
 import { instrumentationReady, shutdownInstrumentation } from "./instrumentation.js";
-import { claimShutdownSignals } from "./shutdown-signals.js";
 import { existsSync, readFileSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
 import { resolve } from "node:path";
@@ -43,13 +42,13 @@ import {
   environmentCustomImageService,
   heartbeatService,
   instanceSettingsService,
+  reconcileBuiltInAgentsOnStartup,
   reconcileCloudUpstreamRunsOnStartup,
   reconcileCodexLocalManagedHomesOnStartup,
   reconcilePersistedRuntimeServicesOnStartup,
-  resolveHeartbeatSchedulingSuppression,
   routineService,
 } from "./services/index.js";
-import { claudeAuthSwitchService } from "./services/claude-auth-switch.js";
+import { resolveWorktreeRunExecutionActivationState } from "./services/instance-settings.js";
 import {
   parseAdapterRegistryEnv,
   reconcileAdapterAvailability,
@@ -686,7 +685,6 @@ export async function startServer(): Promise<StartedServer> {
     deploymentExposure: config.deploymentExposure,
     allowedHostnames: config.allowedHostnames,
     bindHost: config.host,
-    uiDevHmr: config.uiDevHmr,
     authReady,
     companyDeletionEnabled: config.companyDeletionEnabled,
     pluginMigrationDb: pluginMigrationDb as any,
@@ -783,6 +781,19 @@ export async function startServer(): Promise<StartedServer> {
       logger.error({ err }, "startup reconciliation of codex_local managed homes failed");
     });
 
+  void reconcileBuiltInAgentsOnStartup(db as any)
+    .then((result) => {
+      if (result.reconciled > 0 || result.unknown > 0 || result.duplicates > 0 || result.autoEnsured > 0) {
+        logger.warn(
+          result,
+          "startup reconciliation of built-in agents complete",
+        );
+      }
+    })
+    .catch((err) => {
+      logger.error({ err }, "startup reconciliation of built-in agents failed");
+    });
+
   // Force the instance onto the Kubernetes sandbox provider when configured via
   // env (PAPERCLIP_EXECUTION_MODE=kubernetes). Runs BEFORE the heartbeat resumes
   // queued runs so the policy + managed k8s environments are in place. A bad
@@ -828,11 +839,17 @@ export async function startServer(): Promise<StartedServer> {
     drainHeartbeatRunsForShutdown = heartbeat.drainRunningRunsForShutdown;
     const environmentCustomImages = environmentCustomImageService(db as any, { pluginWorkerManager });
     const routines = routineService(db as any, { pluginWorkerManager });
-    // TWX-1121 (C3): smart hourly Claude auth-switch decision engine. Self-gates
-    // to ~1/h inside maybeTick; ships in shadow/dry-run until an operator sets
-    // PAPERCLIP_CLAUDE_AUTOSWITCH_EXECUTE=1.
-    const claudeAuthSwitch = claudeAuthSwitchService(db as any);
-    const heartbeatSchedulingSuppression = resolveHeartbeatSchedulingSuppression();
+    const worktreeRunExecutionActivation = await resolveWorktreeRunExecutionActivationState({
+      getExperimental: () => instanceSettingsService(db).getExperimental(),
+    });
+    logger.info(
+      {
+        state: worktreeRunExecutionActivation.armed ? "armed" : "disarmed",
+        cutoff: worktreeRunExecutionActivation.cutoff,
+      },
+      "worktree run-execution cutoff state",
+    );
+    const heartbeatSchedulingSuppression = await heartbeat.resolveSchedulingSuppression();
 
     // Reap orphaned runs before timer ticks start so wakeups cannot coalesce
     // into a dead "running" row during startup recovery.
@@ -923,6 +940,10 @@ export async function startServer(): Promise<StartedServer> {
     }
 
     heartbeatSchedulerInterval = setInterval(() => {
+      // Async so the suppression checks below can honor the override-aware
+      // resolver (e.g. worktree run-execution opt-in). The gated work is still
+      // wrapped in trackHeartbeatSchedulerWork with its own error handling.
+      void (async () => {
       if (heartbeatSchedulerStopped) return;
       const sweptRuntimeStatuses = heartbeat.sweepExpiredRuntimeStatuses();
       if (sweptRuntimeStatuses > 0) {
@@ -932,7 +953,7 @@ export async function startServer(): Promise<StartedServer> {
         );
       }
 
-      if (!resolveHeartbeatSchedulingSuppression().suppressed) {
+      if (!(await heartbeat.resolveSchedulingSuppression()).suppressed) {
         trackHeartbeatSchedulerWork(heartbeat
           .tickTimers(new Date())
           .then((result) => {
@@ -957,18 +978,6 @@ export async function startServer(): Promise<StartedServer> {
           logger.error({ err }, "routine scheduler tick failed");
         }));
 
-      // TWX-1121 (C3): hourly-gated smart Claude auth-switch decision tick.
-      trackHeartbeatSchedulerWork(claudeAuthSwitch
-        .maybeTick(new Date())
-        .then((result) => {
-          if (result && result.action !== "skipped") {
-            logger.info({ ...result }, "smart claude auth-switch tick");
-          }
-        })
-        .catch((err) => {
-          logger.error({ err }, "smart claude auth-switch tick failed");
-        }));
-
       trackHeartbeatSchedulerWork(environmentCustomImages
         .cleanupExpiredSetupSessions()
         .then((result) => {
@@ -981,7 +990,7 @@ export async function startServer(): Promise<StartedServer> {
         }));
 
       if (heartbeatSchedulerStopped) return;
-      if (!resolveHeartbeatSchedulingSuppression().suppressed) {
+      if (!(await heartbeat.resolveSchedulingSuppression()).suppressed) {
         // Periodically reap orphaned runs (5-min staleness threshold) and make sure
         // persisted queued work is still being driven forward.
         trackHeartbeatSchedulerWork(heartbeat
@@ -1023,14 +1032,6 @@ export async function startServer(): Promise<StartedServer> {
             }
           })
           .then(async () => {
-            // TWB-2930: catch routine runs that finalized to `issue_created` but
-            // whose execution issue never had an agent dispatched (silent stall).
-            const swept = await routines.sweepStaleIssueCreatedRuns();
-            if (swept.redispatched > 0 || swept.escalated > 0 || swept.reconciled > 0 || swept.orphaned > 0) {
-              logger.warn({ ...swept }, "periodic routine issue_created watchdog re-dispatched or escalated stalled runs");
-            }
-          })
-          .then(async () => {
             const swept = await heartbeat.sweepStaleIssueLocks();
             if (swept.cleared > 0) {
               logger.warn({ ...swept }, "periodic stale-lock sweeper cleared issue locks");
@@ -1046,6 +1047,7 @@ export async function startServer(): Promise<StartedServer> {
             logger.error({ err }, "periodic heartbeat recovery failed");
           }));
       }
+      })();
     }, config.heartbeatSchedulerIntervalMs);
   }
   
@@ -1188,19 +1190,6 @@ export async function startServer(): Promise<StartedServer> {
 
       process.exit(0);
     };
-
-    // embedded-postgres (via async-exit-hook) installs SIGTERM/SIGINT
-    // listeners at module load that stop the clusters and then call
-    // process.exit(128+signal), pre-empting the graceful drain above. The
-    // shutdown handler stops embedded Postgres itself, so claim exclusive
-    // ownership of the shutdown signals before registering it.
-    const removedSignalListeners = claimShutdownSignals();
-    if (removedSignalListeners > 0) {
-      logger.info(
-        { removedSignalListeners },
-        "removed foreign shutdown signal listeners before registering graceful shutdown",
-      );
-    }
 
     process.once("SIGINT", () => {
       void shutdown("SIGINT");
