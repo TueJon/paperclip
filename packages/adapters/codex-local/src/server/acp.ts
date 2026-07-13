@@ -69,10 +69,19 @@ export async function resolveCodexExecutionEngineForRun(
   input: CodexEngineResolutionInput,
 ): Promise<CodexEngineSelection> {
   const selection = normalizeEngine(input.config.engine);
-  if (selection.explicit || selection.engine !== "acp") return selection;
+  if (selection.explicit) return selection;
+
+  // Keep the fork's implicit local lane on the CLI, but prefer ACP when a
+  // sandbox provider exposes the bidirectional process bridge that remote ACP
+  // requires. Other remote targets retain the CLI with an actionable reason.
+  const target = readAdapterExecutionTarget({
+    executionTarget: input.executionTarget,
+    legacyRemoteExecution: input.executionTransport?.remoteExecution,
+  });
+  if (target?.kind !== "remote") return selection;
 
   const fallbackReason = await defaultCodexAcpFallbackReason(input);
-  if (!fallbackReason) return selection;
+  if (!fallbackReason) return { engine: "acp", explicit: false };
   return { engine: "cli", explicit: false, fallbackReason };
 }
 
