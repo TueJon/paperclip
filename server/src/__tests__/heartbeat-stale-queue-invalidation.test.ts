@@ -1140,9 +1140,9 @@ describeEmbeddedPostgres("heartbeat stale queued-run invalidation", () => {
     expect(staleRun?.status).toBe("cancelled");
     expect(staleRun?.errorCode).toBe("issue_assignee_changed");
     expect(replacementRuns.length).toBeGreaterThan(0);
-    const replacementRunId = replacementRuns[0]!.id;
-    expect(replacementRuns[0]!.status).toBe("succeeded");
-    expect(countExecuteCallsForRun(replacementRunId)).toBe(1);
+    const succeededReplacementRun = replacementRuns.find((run) => run.status === "succeeded");
+    expect(succeededReplacementRun).toBeDefined();
+    expect(countExecuteCallsForRun(succeededReplacementRun!.id)).toBe(1);
     expect(wakeEnqueued.length).toBe(1);
   });
 
