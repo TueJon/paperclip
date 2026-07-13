@@ -671,6 +671,16 @@ export type IssueDependencyReadiness = {
   allBlockersDone: boolean;
   isDependencyReady: boolean;
 };
+/**
+ * Whether a blocked issue has no agent-actionable unblock path and can back off
+ * idle heartbeat re-triage until a new human or dependency signal arrives.
+ */
+export type BlockedIssueBackoffEligibility = {
+  eligibleForBackoff: boolean;
+  unresolvedBlockerIssueIds: string[];
+  humanOwnedBlockerIssueIds: string[];
+  sampleBlockerIdentifier: string | null;
+};
 export type ChildIssueCompletionSummary = {
   id: string;
   identifier: string | null;
@@ -1148,6 +1158,78 @@ async function listIssueDependencyReadinessMap(
   }
 
   return readinessMap;
+}
+
+function ineligibleBlockedIssueBackoff(
+  unresolvedBlockerIssueIds: string[] = [],
+): BlockedIssueBackoffEligibility {
+  return {
+    eligibleForBackoff: false,
+    unresolvedBlockerIssueIds,
+    humanOwnedBlockerIssueIds: [],
+    sampleBlockerIdentifier: null,
+  };
+}
+
+async function computeBlockedIssueBackoffEligibility(
+  dbOrTx: Pick<Db, "select">,
+  companyId: string,
+  issueId: string,
+): Promise<BlockedIssueBackoffEligibility> {
+  const readiness =
+    (await listIssueDependencyReadinessMap(dbOrTx, companyId, [issueId])).get(issueId) ??
+    createIssueDependencyReadiness(issueId);
+  const unresolved = [...new Set(readiness.unresolvedBlockerIssueIds)];
+
+  if (unresolved.length === 0) {
+    if (readiness.blockerIssueIds.length > 0) return ineligibleBlockedIssueBackoff();
+    return {
+      eligibleForBackoff: true,
+      unresolvedBlockerIssueIds: [],
+      humanOwnedBlockerIssueIds: [],
+      sampleBlockerIdentifier: null,
+    };
+  }
+
+  if (readiness.pendingFinalizeBlockerIssueIds.length > 0) {
+    return ineligibleBlockedIssueBackoff(unresolved);
+  }
+
+  const blockerRows = await dbOrTx
+    .select({
+      id: issues.id,
+      identifier: issues.identifier,
+      status: issues.status,
+      assigneeUserId: issues.assigneeUserId,
+      assigneeAgentId: issues.assigneeAgentId,
+    })
+    .from(issues)
+    .where(and(eq(issues.companyId, companyId), inArray(issues.id, unresolved)));
+
+  const humanOwned: string[] = [];
+  let sample: string | null = null;
+  for (const row of blockerRows) {
+    if (row.status === "cancelled") return ineligibleBlockedIssueBackoff(unresolved);
+    const humanOwnsUnblock =
+      (Boolean(row.assigneeUserId) && !row.assigneeAgentId) || row.status === "in_review";
+    if (!humanOwnsUnblock) {
+      return {
+        eligibleForBackoff: false,
+        unresolvedBlockerIssueIds: unresolved,
+        humanOwnedBlockerIssueIds: humanOwned,
+        sampleBlockerIdentifier: null,
+      };
+    }
+    humanOwned.push(row.id);
+    if (!sample) sample = row.identifier ?? row.id;
+  }
+
+  return {
+    eligibleForBackoff: humanOwned.length > 0,
+    unresolvedBlockerIssueIds: unresolved,
+    humanOwnedBlockerIssueIds: humanOwned,
+    sampleBlockerIdentifier: sample,
+  };
 }
 
 async function listUnresolvedBlockerIssueIds(
@@ -5550,6 +5632,14 @@ export function issueService(db: Db) {
 
     listDependencyReadiness: async (companyId: string, issueIds: string[], dbOrTx: any = db) => {
       return listIssueDependencyReadinessMap(dbOrTx, companyId, issueIds);
+    },
+
+    getBlockedIssueBackoffEligibility: async (
+      companyId: string,
+      issueId: string,
+      dbOrTx: any = db,
+    ) => {
+      return computeBlockedIssueBackoffEligibility(dbOrTx, companyId, issueId);
     },
 
     listBlockerAttention: async (

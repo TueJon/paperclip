@@ -4047,6 +4047,34 @@ export function shouldAutoCheckoutIssueForWake(input: {
   return true;
 }
 
+const HUMAN_BLOCKED_BACKOFF_NEW_SIGNAL_WAKE_REASONS = new Set<string>([
+  "issue_commented",
+  "issue_comment_mentioned",
+  "issue_assigned",
+  "issue_checked_out",
+  "issue_blockers_resolved",
+  "source_scoped_recovery_action",
+]);
+
+export function shouldBackoffHumanOwnedBlockedIssueWake(input: {
+  issueStatus: string | null;
+  blockedIssueBackoffEligible: boolean;
+  wakeReason: string | null | undefined;
+  wakeCommentId: string | null | undefined;
+}): boolean {
+  if (readNonEmptyString(input.issueStatus) !== "blocked") return false;
+  if (!input.blockedIssueBackoffEligible) return false;
+  if (readNonEmptyString(input.wakeCommentId)) return false;
+
+  const wakeReason = readNonEmptyString(input.wakeReason);
+  if (wakeReason) {
+    if (HUMAN_BLOCKED_BACKOFF_NEW_SIGNAL_WAKE_REASONS.has(wakeReason)) return false;
+    if (wakeReason.startsWith("execution_")) return false;
+    if (wakeReason.startsWith("issue_interaction")) return false;
+  }
+  return true;
+}
+
 function shouldQueueFollowupForRunningIssueWake(input: {
   contextSnapshot: Record<string, unknown> | null | undefined;
   wakeCommentId: string | null;
@@ -10367,27 +10395,113 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
     const claimedWakeReason = readNonEmptyString(claimedContext.wakeReason);
     if (claimedIssueId && claimedWakeReason !== "source_scoped_recovery_action") {
       const claimedAgent = await getAgent(claimed.agentId);
-      await db
-        .update(issues)
-        .set({
-          executionRunId: claimed.id,
-          executionAgentNameKey: normalizeAgentNameKey(claimedAgent?.name),
-          executionLockedAt: claimedAt,
-          updatedAt: claimedAt,
-        })
-        .where(
-          and(
-            eq(issues.id, claimedIssueId),
-            eq(issues.companyId, claimed.companyId),
-            // Mention/context runs can touch an issue, but only the current assignee
-            // owns the issue execution lock shown as the active run.
-            eq(issues.assigneeAgentId, claimed.agentId),
-            or(isNull(issues.executionRunId), eq(issues.executionRunId, claimed.id)),
-          ),
-        );
+      try {
+        await db
+          .update(issues)
+          .set({
+            executionRunId: claimed.id,
+            executionAgentNameKey: normalizeAgentNameKey(claimedAgent?.name),
+            executionLockedAt: claimedAt,
+            updatedAt: claimedAt,
+          })
+          .where(
+            and(
+              eq(issues.id, claimedIssueId),
+              eq(issues.companyId, claimed.companyId),
+              eq(issues.assigneeAgentId, claimed.agentId),
+              or(isNull(issues.executionRunId), eq(issues.executionRunId, claimed.id)),
+            ),
+          );
+      } catch (error) {
+        if (isOpenRoutineExecutionLockConflict(error)) {
+          logger.info(
+            { runId: claimed.id, issueId: claimedIssueId },
+            "claimQueuedRun: duplicate routine-execution fingerprint already owns the lock; cancelling run as duplicate",
+          );
+          await cancelClaimedRunForDuplicateRoutineExecution(claimed, claimedIssueId);
+          return null;
+        }
+        throw error;
+      }
     }
 
     return claimed;
+  }
+
+  function isOpenRoutineExecutionLockConflict(error: unknown): boolean {
+    let current: unknown = error;
+    for (let depth = 0; current && typeof current === "object" && depth < 5; depth += 1) {
+      const candidate = current as { code?: string; constraint?: string; constraint_name?: string };
+      const constraint = candidate.constraint ?? candidate.constraint_name;
+      if (candidate.code === "23505" && constraint === "issues_open_routine_execution_uq") {
+        return true;
+      }
+      current = (current as { cause?: unknown }).cause;
+    }
+    return false;
+  }
+
+  async function cancelClaimedRunForDuplicateRoutineExecution(
+    run: typeof heartbeatRuns.$inferSelect,
+    issueId: string,
+  ) {
+    const now = new Date();
+    const reason =
+      "Cancelled because another run already owns the routine-execution lock for this dispatch fingerprint (duplicate fire)";
+    const cancelled = await setRunStatus(run.id, "cancelled", {
+      finishedAt: now,
+      error: reason,
+      errorCode: "routine_execution_lock_conflict",
+      resultJson: {
+        ...parseObject(run.resultJson),
+        stopReason: "routine_execution_lock_conflict",
+        effectiveTimeoutSec: 0,
+        timeoutConfigured: false,
+        timeoutSource: "routine_execution_lock_gate",
+        timeoutFired: false,
+      },
+    });
+    if (!cancelled) return null;
+
+    await setWakeupStatus(run.wakeupRequestId, "skipped", {
+      finishedAt: now,
+      error: reason,
+    });
+
+    await db
+      .update(issues)
+      .set({
+        executionRunId: null,
+        executionAgentNameKey: null,
+        executionLockedAt: null,
+        updatedAt: now,
+      })
+      .where(
+        and(
+          eq(issues.companyId, run.companyId),
+          eq(issues.id, issueId),
+          eq(issues.executionRunId, run.id),
+        ),
+      );
+
+    await issuesSvc
+      .update(issueId, { status: "cancelled", actorAgentId: run.agentId })
+      .catch((err) => {
+        logger.warn(
+          { err, issueId, runId: run.id },
+          "failed to cancel duplicate routine-execution issue after lock conflict",
+        );
+      });
+
+    await appendRunEvent(cancelled, await nextRunEventSeq(cancelled.id), {
+      eventType: "lifecycle",
+      stream: "system",
+      level: "warn",
+      message: reason,
+      payload: { issueId },
+    });
+
+    return cancelled;
   }
 
   async function cancelQueuedRunForBlockedDependencies(
@@ -11600,14 +11714,46 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
         agentId: agent.id,
       })
     ) {
-      try {
-        await issuesSvc.checkout(issueId, agent.id, ["todo", "backlog", "blocked"], run.id);
-        context[PAPERCLIP_HARNESS_CHECKOUT_KEY] = true;
-      } catch (error) {
-        if (!isCheckoutConflictError(error)) throw error;
+      const backoffEligibility =
+        readNonEmptyString(issueContext.status) === "blocked"
+          ? await issuesSvc.getBlockedIssueBackoffEligibility(agent.companyId, issueId)
+          : null;
+      const humanBlockedBackoff = shouldBackoffHumanOwnedBlockedIssueWake({
+        issueStatus: issueContext.status,
+        blockedIssueBackoffEligible: backoffEligibility?.eligibleForBackoff ?? false,
+        wakeReason: readNonEmptyString(context.wakeReason),
+        wakeCommentId: deriveCommentId(context, null),
+      });
+      if (humanBlockedBackoff) {
         context[PAPERCLIP_HARNESS_CHECKOUT_KEY] = false;
+        await logActivity(db, {
+          companyId: agent.companyId,
+          actorType: "system",
+          actorId: "system",
+          agentId: agent.id,
+          runId: run.id,
+          action: "issue.human_blocked_backoff",
+          entityType: "issue",
+          entityId: issueId,
+          details: {
+            reason: "blocked_no_new_signal_human_owned",
+            wakeReason: readNonEmptyString(context.wakeReason),
+            humanOwnedBlockerIssueIds: backoffEligibility?.humanOwnedBlockerIssueIds ?? [],
+            sampleBlockerIdentifier: backoffEligibility?.sampleBlockerIdentifier ?? null,
+          },
+        }).catch((err) => {
+          logger.warn({ err, issueId, runId: run.id }, "failed to log human-blocked backoff");
+        });
+      } else {
+        try {
+          await issuesSvc.checkout(issueId, agent.id, ["todo", "backlog", "blocked"], run.id);
+          context[PAPERCLIP_HARNESS_CHECKOUT_KEY] = true;
+        } catch (error) {
+          if (!isCheckoutConflictError(error)) throw error;
+          context[PAPERCLIP_HARNESS_CHECKOUT_KEY] = false;
+        }
+        issueContext = await getIssueExecutionContext(agent.companyId, issueId);
       }
-      issueContext = await getIssueExecutionContext(agent.companyId, issueId);
     }
     const wakeCommentId = deriveCommentId(context, null);
     const wakeCommentContext =
