@@ -122,6 +122,7 @@ import {
   UNMANAGED_BACKGROUND_TASK_STOP_REASON,
 } from "@paperclipai/adapter-utils/server-utils";
 import { PaperclipApiPreflightError } from "@paperclipai/adapter-utils/execution-target";
+import { drainBeforeStoppingEmbeddedPostgres } from "../shutdown-signals.ts";
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
 
@@ -1851,6 +1852,46 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
       .then((rows) => rows[0] ?? null);
     expect(issue?.checkoutRunId).toBeNull();
     expect(issue?.executionRunId).toBe(retryRun?.id);
+  });
+
+  it("keeps embedded PostgreSQL queryable until active runs are reconciled", async () => {
+    const { runId } = await seedRunFixture({ agentStatus: "running" });
+    const heartbeat = heartbeatService(db);
+    const events: string[] = [];
+
+    await drainBeforeStoppingEmbeddedPostgres({
+      signal: "SIGTERM",
+      drainRunningRunsForShutdown: async (signal) => {
+        events.push("drain-started");
+        return heartbeat.drainRunningRunsForShutdown(
+          signal,
+          new Date("2026-03-19T00:06:00.000Z"),
+        );
+      },
+      onDrainComplete: () => {
+        events.push("drain-completed");
+      },
+      stopEmbeddedPostgres: async () => {
+        events.push("embedded-postgres-stop");
+        const runs = await db
+          .select()
+          .from(heartbeatRuns)
+          .where(or(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.retryOfRunId, runId)));
+        expect(runs.find((run) => run.id === runId)).toMatchObject({
+          status: "interrupted",
+          errorCode: "server_shutdown_interrupted",
+        });
+        expect(runs.find((run) => run.retryOfRunId === runId)).toMatchObject({
+          status: "queued",
+        });
+      },
+    });
+
+    expect(events).toEqual([
+      "drain-started",
+      "drain-completed",
+      "embedded-postgres-stop",
+    ]);
   });
 
   it("does not overwrite a run that is no longer running during graceful shutdown drain", async () => {

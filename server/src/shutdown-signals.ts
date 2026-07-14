@@ -1,5 +1,15 @@
 export type ShutdownSignal = "SIGTERM" | "SIGINT";
 
+type ShutdownDatabaseDrainOptions<TDrainResult> = {
+  signal: ShutdownSignal;
+  drainRunningRunsForShutdown?: (signal: ShutdownSignal) => Promise<TDrainResult>;
+  onDrainComplete?: (result: TDrainResult) => void;
+  onDrainError?: (error: unknown) => void;
+  shutdownApplication?: () => void;
+  stopEmbeddedPostgres?: () => Promise<void>;
+  onEmbeddedPostgresStopError?: (error: unknown) => void;
+};
+
 /**
  * Remove foreign SIGTERM/SIGINT listeners so the server's graceful shutdown
  * handler is the only one that decides when the process exits.
@@ -27,4 +37,33 @@ export function claimShutdownSignals(
     }
   }
   return removed;
+}
+
+/**
+ * Keep the database alive until heartbeat reconciliation and application
+ * teardown have finished. embedded-postgres must be the final participant in
+ * this phase: stopping it sooner makes the drain's first query race a closed
+ * connection and leaves running rows for startup orphan reaping.
+ */
+export async function drainBeforeStoppingEmbeddedPostgres<TDrainResult>(
+  options: ShutdownDatabaseDrainOptions<TDrainResult>,
+): Promise<void> {
+  if (options.drainRunningRunsForShutdown) {
+    try {
+      const result = await options.drainRunningRunsForShutdown(options.signal);
+      options.onDrainComplete?.(result);
+    } catch (error) {
+      options.onDrainError?.(error);
+    }
+  }
+
+  options.shutdownApplication?.();
+
+  if (options.stopEmbeddedPostgres) {
+    try {
+      await options.stopEmbeddedPostgres();
+    } catch (error) {
+      options.onEmbeddedPostgresStopError?.(error);
+    }
+  }
 }
