@@ -904,6 +904,22 @@ describeEmbeddedPostgres("low-trust red-team HTTP route regression suite", () =>
     expectNoCanary(projectScopedLowTrustRes.body, fixture.canaries.agentConfig);
   });
 
+  it("falls back to the standard trust preset for synthetic non-UUID run ids instead of 500ing", async () => {
+    const fixture = await seedLowTrustFixture(db);
+    const standardActor = agentActor(fixture, fixture.agents.standard.id);
+
+    for (const syntheticRunId of ["heartbeat-20260714T000000Z", "manual-ceo-heartbeat-1784007468"]) {
+      const res = await request(createApp(db, { ...standardActor, runId: syntheticRunId })).get("/api/agents/me");
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(res.body).toMatchObject({
+        id: fixture.agents.standard.id,
+        companyId: fixture.company.id,
+      });
+      expect(res.body).not.toHaveProperty("trustPreset");
+      expect(JSON.stringify(res.body)).toContain(fixture.canaries.agentConfig);
+    }
+  });
+
   it("denies out-of-bound and control-plane attempts without leaking canaries or creating durable side effects", async () => {
     const fixture = await seedLowTrustFixture(db);
     const app = createApp(db, agentActor(fixture));
