@@ -594,6 +594,14 @@ function hasCompleteAdapterConfig(adapterType: string, adapterConfig: unknown) {
   return nonEmptyString(adapterConfig.model);
 }
 
+function hasInstructionsBundleConfig(adapterConfig: unknown) {
+  return isPlainRecord(adapterConfig)
+    && (
+      nonEmptyString(adapterConfig.instructionsFilePath)
+      || nonEmptyString(adapterConfig.instructionsRootPath)
+    );
+}
+
 export function deriveBuiltInAgentStatus(agent: Pick<Agent, "adapterType" | "adapterConfig" | "status" | "pausedAt"> | null): BuiltInAgentStatus {
   if (!agent) return "not_provisioned";
   if (agent.status === "pending_approval") return "pending_approval";
@@ -812,6 +820,18 @@ export function builtInAgentService(db: Db) {
       || currentState.stockStatus === "missing"
       || currentState.stockStatus === "stock_update_available";
     if (!shouldWrite) {
+      const recovered = await instructionsSvc.ensureManagedBundle(agent, {
+        clearLegacyPromptTemplate: true,
+      });
+      if (stableJson(recovered.adapterConfig) !== stableJson(agent.adapterConfig)) {
+        const updated = await agentSvc.update(agent.id, {
+          adapterConfig: recovered.adapterConfig,
+        }, {
+          allowBuiltInAgentMetadata: true,
+          recordRevision: { source: `built-in-bundle:${mode}:instructions` },
+        });
+        if (!updated) throw notFound("Built-in agent not found");
+      }
       if (!binding && currentHash === stock) {
         await upsertManagedResourceBinding({
           companyId: agent.companyId,
@@ -1407,7 +1427,10 @@ export function builtInAgentService(db: Db) {
       && !existingPendingApproval
       && input.adapterType === undefined
       && input.adapterConfig === undefined
-      && hasCompleteAdapterConfig(existing.adapterType, existing.adapterConfig),
+      && (
+        hasCompleteAdapterConfig(existing.adapterType, existing.adapterConfig)
+        || hasInstructionsBundleConfig(existing.adapterConfig)
+      ),
     );
     const resolvedInput = existingPendingApproval || preserveExistingAdapter
       ? input
