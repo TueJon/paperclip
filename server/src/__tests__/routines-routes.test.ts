@@ -325,7 +325,7 @@ describe("routine routes", () => {
     expect(mockRoutineService.list).toHaveBeenCalledWith(companyId, { projectId });
   });
 
-  it("rejects a malformed (non-UUID) routine detail id with 400 instead of hitting the service", async () => {
+  it("returns 404 for a malformed routine detail id without hitting the service", async () => {
     const app = await createApp({
       type: "board",
       userId: "board-user",
@@ -336,9 +336,58 @@ describe("routine routes", () => {
 
     const res = await request(app).get("/api/routines/6dba0ccf");
 
-    expect(res.status).toBe(400);
-    expect(res.body).toEqual({ error: "Invalid routine id" });
+    expect(res.status).toBe(404);
+    expect(res.body).toEqual({ error: "Routine not found" });
     expect(mockRoutineService.getDetail).not.toHaveBeenCalled();
+  });
+
+  it("returns 404 for malformed routine ids on nested routes without hitting the service", async () => {
+    const app = await createApp({
+      type: "board",
+      userId: "board-user",
+      source: "session",
+      isInstanceAdmin: true,
+      companyIds: [companyId],
+    });
+
+    await request(app).get("/api/routines/6dba0ccf/revisions").expect(404, {
+      error: "Routine not found",
+    });
+    await request(app).get("/api/routines/6dba0ccf/runs").expect(404, {
+      error: "Routine not found",
+    });
+    await request(app).post("/api/routines/6dba0ccf/run").send({}).expect(404, {
+      error: "Routine not found",
+    });
+
+    expect(mockRoutineService.get).not.toHaveBeenCalled();
+    expect(mockRoutineService.listRevisions).not.toHaveBeenCalled();
+    expect(mockRoutineService.listRuns).not.toHaveBeenCalled();
+    expect(mockRoutineService.runRoutine).not.toHaveBeenCalled();
+  });
+
+  it("returns 404 for malformed routine trigger ids without hitting the service", async () => {
+    const app = await createApp({
+      type: "board",
+      userId: "board-user",
+      source: "session",
+      isInstanceAdmin: true,
+      companyIds: [companyId],
+    });
+
+    await request(app)
+      .patch("/api/routine-triggers/6dba0ccf")
+      .send({ enabled: true })
+      .expect(404, { error: "Routine trigger not found" });
+    await request(app)
+      .delete("/api/routine-triggers/6dba0ccf")
+      .expect(404, { error: "Routine trigger not found" });
+    await request(app)
+      .post("/api/routine-triggers/6dba0ccf/rotate-secret")
+      .send({})
+      .expect(404, { error: "Routine trigger not found" });
+
+    expect(mockRoutineService.getTrigger).not.toHaveBeenCalled();
   });
 
   it("returns 404 when a well-formed routine id has no detail", async () => {

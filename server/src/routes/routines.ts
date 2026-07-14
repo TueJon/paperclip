@@ -105,8 +105,18 @@ export function routineRoutes(
     }
   }
 
+  async function getRoutine(routineId: string) {
+    if (!isUuidLike(routineId)) return null;
+    return svc.get(routineId);
+  }
+
+  async function getRoutineTrigger(triggerId: string) {
+    if (!isUuidLike(triggerId)) return null;
+    return svc.getTrigger(triggerId);
+  }
+
   async function assertCanManageExistingRoutine(req: Request, routineId: string) {
-    const routine = await svc.get(routineId);
+    const routine = await getRoutine(routineId);
     if (!routine) return null;
     assertCompanyAccess(req, routine.companyId);
     if (req.actor.type === "board") return routine;
@@ -192,7 +202,7 @@ export function routineRoutes(
   router.get("/routines/:id", async (req, res) => {
     const id = req.params.id as string;
     if (!isUuidLike(id)) {
-      res.status(400).json({ error: "Invalid routine id" });
+      res.status(404).json({ error: "Routine not found" });
       return;
     }
     const detail = await svc.getDetail(id);
@@ -456,7 +466,7 @@ export function routineRoutes(
   });
 
   router.get("/routines/:id/runs", async (req, res) => {
-    const routine = await svc.get(req.params.id as string);
+    const routine = await getRoutine(req.params.id as string);
     if (!routine) {
       res.status(404).json({ error: "Routine not found" });
       return;
@@ -503,7 +513,7 @@ export function routineRoutes(
   });
 
   router.patch("/routine-triggers/:id", validate(updateRoutineTriggerSchema), async (req, res) => {
-    const trigger = await svc.getTrigger(req.params.id as string);
+    const trigger = await getRoutineTrigger(req.params.id as string);
     if (!trigger) {
       res.status(404).json({ error: "Routine trigger not found" });
       return;
@@ -545,7 +555,7 @@ export function routineRoutes(
   });
 
   router.delete("/routine-triggers/:id", async (req, res) => {
-    const trigger = await svc.getTrigger(req.params.id as string);
+    const trigger = await getRoutineTrigger(req.params.id as string);
     if (!trigger) {
       res.status(404).json({ error: "Routine trigger not found" });
       return;
@@ -589,7 +599,7 @@ export function routineRoutes(
     "/routine-triggers/:id/rotate-secret",
     validate(rotateRoutineTriggerSecretSchema),
     async (req, res) => {
-      const trigger = await svc.getTrigger(req.params.id as string);
+      const trigger = await getRoutineTrigger(req.params.id as string);
       if (!trigger) {
         res.status(404).json({ error: "Routine trigger not found" });
         return;
