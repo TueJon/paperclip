@@ -12440,17 +12440,17 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
       agentRuntimeConfig: agent.runtimeConfig,
       modelProfile: modelProfileMetadata,
       issueOverrides: issueAssigneeOverrides,
-      workspaceConfig: {
+      workspaceConfig: buildTaskSessionWorkspaceConfigFingerprintValue({
         requestedMode: requestedExecutionWorkspaceMode,
         effectiveMode: effectiveExecutionWorkspaceMode,
-        issueConfigRevisionAt: issueContext?.updatedAt instanceof Date
-          ? issueContext.updatedAt.toISOString()
-          : issueContext?.updatedAt ?? null,
-        projectConfigRevisionAt: projectContext?.updatedAt instanceof Date
-          ? projectContext.updatedAt.toISOString()
-          : projectContext?.updatedAt ?? null,
+        projectId: issueContext?.projectId ?? projectContext?.id ?? null,
+        projectWorkspaceId: issueContext?.projectWorkspaceId ?? null,
+        executionWorkspaceId: issueContext?.executionWorkspaceId ?? null,
         projectPolicy: projectExecutionWorkspacePolicy,
+        issueWorkMode: issueContext?.workMode ?? null,
+        issueExecutionPolicy: issueContext?.executionPolicy ?? null,
         issueSettings: issueExecutionWorkspaceSettings,
+        trustPreset,
         reusableExecutionWorkspaceConfig: requestedReusableExecutionWorkspaceConfig,
         existingExecutionWorkspace: reusableExistingExecutionWorkspace
           ? {
@@ -12464,7 +12464,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
               config: reusableExistingExecutionWorkspace.config,
             }
           : null,
-      },
+      }),
       environment: {
         selectionSource: environmentResolution.source,
         selectedEnvironmentId,
