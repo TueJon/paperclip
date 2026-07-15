@@ -2,6 +2,8 @@ import { redactCommandText } from "@paperclipai/adapter-utils";
 
 const SECRET_FIELD_NAME_PATTERN =
   String.raw`[A-Za-z0-9_-]*(?:api[-_]?key|access[-_]?token|auth(?:_?token)?|token|authorization|bearer|secret|passwd|password|credential|jwt|private[-_]?key|cookie|connectionstring)[A-Za-z0-9_-]*`;
+const SECRET_TEXT_LABEL_PATTERN =
+  String.raw`(?:api\s+key|access\s+token|auth\s+token|private\s+key|connection\s+string|client\s+secret|session\s+token|${SECRET_FIELD_NAME_PATTERN})`;
 
 const SECRET_PAYLOAD_KEY_RE = new RegExp(SECRET_FIELD_NAME_PATTERN, "i");
 const COMMAND_PAYLOAD_KEY_RE =
@@ -17,6 +19,11 @@ const ESCAPED_JSON_SECRET_FIELD_TEXT_RE = new RegExp(
   String.raw`((?:\\")?${SECRET_FIELD_NAME_PATTERN}(?:\\")?\s*:\s*(?:\\"))[^\\\r\n]+((?:\\"))`,
   "gi",
 );
+const LABELED_SECRET_TEXT_RE = new RegExp(
+  String.raw`(\b${SECRET_TEXT_LABEL_PATTERN}\b\s*(?::\s*\*{0,2}|=|\bis\b)\s*(?:["'\x60]?)?)[^\s"'\x60,;]+`,
+  "gi",
+);
+const URL_PASSWORD_RE = /(\b[a-z][a-z0-9+.-]*:\/\/[^:\s/@]+:)[^@\s/]+(@)/gi;
 const SECRET_TEXT_HINTS = [
   "api",
   "key",
@@ -135,10 +142,13 @@ export function redactEventPayload(payload: Record<string, unknown> | null): Rec
 
 export function redactSensitiveText(input: string): string {
   if (!maybeContainsSecretText(input)) return input;
-  return redactCommandText(
+  const commandRedacted = redactCommandText(
     input
       .replace(JSON_SECRET_FIELD_TEXT_RE, `$1${REDACTED_EVENT_VALUE}$2`)
       .replace(ESCAPED_JSON_SECRET_FIELD_TEXT_RE, `$1${REDACTED_EVENT_VALUE}$2`),
     REDACTED_EVENT_VALUE,
   );
+  return commandRedacted
+    .replace(LABELED_SECRET_TEXT_RE, `$1${REDACTED_EVENT_VALUE}`)
+    .replace(URL_PASSWORD_RE, `$1${REDACTED_EVENT_VALUE}$2`);
 }

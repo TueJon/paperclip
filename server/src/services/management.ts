@@ -39,6 +39,7 @@ import type {
   ManagementRunListResponse,
   ManagementRunSummary,
 } from "@paperclipai/shared";
+import { redactSensitiveText } from "../redaction.js";
 import { summarizeHeartbeatRunResultJson } from "./heartbeat-run-summary.js";
 
 const ACTIVE_RUN_STATUSES = ["queued", "scheduled_retry", "running"] as const;
@@ -642,7 +643,10 @@ export function managementService(db: Db) {
       issueTitle: row.issueTitle,
       createdAt: row.createdAt,
       authorUserId: row.authorUserId,
-      bodyExcerpt: truncateExcerpt(row.body, includePrivateEvidence ? 280 : 140),
+      bodyExcerpt: truncateExcerpt(
+        includePrivateEvidence ? row.body : redactSensitiveText(row.body),
+        includePrivateEvidence ? 280 : 140,
+      ),
       issueApiPath: issueApiPath(row.issueId),
       commentApiPath: commentApiPath(row.issueId, row.commentId),
       issueAppPath: issueAppPath(row.issueIdentifier),

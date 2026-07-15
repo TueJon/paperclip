@@ -24,6 +24,7 @@ import {
 import { LOW_TRUST_REVIEW_PRESET } from "@paperclipai/shared";
 import { createLocalAgentJwt } from "../agent-auth-jwt.js";
 import { actorMiddleware } from "../middleware/auth.js";
+import { REDACTED_EVENT_VALUE } from "../redaction.js";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
@@ -302,7 +303,8 @@ describeEmbeddedPostgres("management routes", () => {
       authorType: "user",
       authorUserId: "board-user",
       body:
-        "Board note: blocker reports need clearer next actions and links so the daily analyzer can spot recurring ownership gaps quickly.",
+        "Board note: blocker reports need clearer next actions. Password: synthetic-cross-company-password. " +
+        "Access token: synthetic-cross-company-token. Keep ownership links visible for the daily analyzer.",
       createdAt: minutesAgo(28),
       updatedAt: minutesAgo(28),
     });
@@ -458,6 +460,18 @@ describeEmbeddedPostgres("management routes", () => {
         bodyExcerpt: expect.stringContaining("Board note: blocker reports"),
       }),
     ]);
+    expect(analyzerRes.body.evidence.boardComments[0].bodyExcerpt).toContain(
+      `Password: ${REDACTED_EVENT_VALUE}`,
+    );
+    expect(analyzerRes.body.evidence.boardComments[0].bodyExcerpt).toContain(
+      `Access token: ${REDACTED_EVENT_VALUE}`,
+    );
+    expect(analyzerRes.body.evidence.boardComments[0].bodyExcerpt).not.toContain(
+      "synthetic-cross-company-password",
+    );
+    expect(analyzerRes.body.evidence.boardComments[0].bodyExcerpt).not.toContain(
+      "synthetic-cross-company-token",
+    );
     expect(analyzerRes.body.evidence.boardActions).toEqual(expect.arrayContaining([
       expect.objectContaining({
         action: "issue.updated",
@@ -667,7 +681,9 @@ describeEmbeddedPostgres("management routes", () => {
       issueId: issue.id,
       authorType: "user",
       authorUserId: "board-user",
-      body: "Same-company board note with enough detail to remain fully visible to the analyzer caller.",
+      body:
+        "Same-company board note with enough detail to remain fully visible to the analyzer caller. " +
+        "Password: synthetic-same-company-password.",
       createdAt: minutesAgo(20),
       updatedAt: minutesAgo(20),
     });
@@ -726,6 +742,9 @@ describeEmbeddedPostgres("management routes", () => {
     });
     expect(analyzerRes.body.evidence.boardComments[0].bodyExcerpt).toContain(
       "Same-company board note with enough detail",
+    );
+    expect(analyzerRes.body.evidence.boardComments[0].bodyExcerpt).toContain(
+      "Password: synthetic-same-company-password",
     );
     expect(analyzerRes.body.evidence.boardActions).toEqual([
       expect.objectContaining({
