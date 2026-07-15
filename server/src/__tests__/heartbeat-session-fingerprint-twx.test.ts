@@ -293,3 +293,27 @@ describe("TWX-1830 call-site tripwire: freshness reads raw persisted params", ()
     expect(source).not.toMatch(/taskSessionParams:\s*taskSessionDecodedParams/);
   });
 });
+
+// TWX-1928 merge tripwire: the same 2026-07-13 upstream merge also resolved the
+// session-metadata call site back to an inline workspaceConfig object carrying
+// issueConfigRevisionAt/projectConfigRevisionAt (issue/project updatedAt). Every
+// automation comment bumps issue.updatedAt, so each routine fire changed the
+// workspaceConfig fingerprint and reset the session (automation reuse 27-35% →
+// 3.4%). The pure-function tests above pass even when the call site bypasses the
+// helper, so pin the source: the session metadata must build workspaceConfig via
+// buildTaskSessionWorkspaceConfigFingerprintValue and never fingerprint broad
+// updatedAt churn.
+describe("TWX-1928 call-site tripwire: session workspaceConfig uses the stable helper", () => {
+  it("buildEffectiveRunSessionConfigMetadata receives workspaceConfig from the helper, without updatedAt fields", async () => {
+    const { readFile } = await import("node:fs/promises");
+    const source = await readFile(
+      new URL("../services/heartbeat.ts", import.meta.url),
+      "utf8",
+    );
+
+    expect(source).toMatch(/workspaceConfig:\s*buildTaskSessionWorkspaceConfigFingerprintValue\(\{/);
+    // The volatile timestamps must not feed any fingerprint input.
+    expect(source).not.toMatch(/issueConfigRevisionAt/);
+    expect(source).not.toMatch(/projectConfigRevisionAt/);
+  });
+});
