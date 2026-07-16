@@ -52,22 +52,58 @@ test.describe("Dashboard launch after onboarding wizard", () => {
       });
     });
 
+    // Clear persisted launcher state before React reads it on first render.
+    await page.addInitScript(() => window.localStorage.clear());
     await page.goto("/onboarding");
 
-    // Launcher card path (existing companies) — enter the wizard if the
-    // route shows a launcher instead of opening the wizard directly.
-    const startBtn = page.getByRole("button", { name: /Start Onboarding/i });
-    if (await startBtn.count()) await startBtn.first().click();
+    // Route `/onboarding` opens step 1 directly in the stable path. If this
+    // instance is in the launcher mode, explicitly start onboarding first.
+    const startBtn = page.getByRole("button", { name: /Start Onboarding|New Company|Add Agent/i });
+    const nameHeading = page.getByRole("heading", { name: "Name your company" });
+    const welcomeHeading = page.getByRole("heading", { name: "Welcome to Paperclip" });
+    const onboardingInput = page.getByPlaceholder("Acme Corp");
 
-    // Step 0: front door (skipped when the wizard opens on the create path).
-    const frontDoor = page.getByText("Build a new company");
-    if (await frontDoor.count()) await frontDoor.first().click();
+    // A cold Vite start can leave the root empty while dependencies are being
+    // optimized. Wait for a real launcher/wizard state before choosing a path;
+    // instantaneous count checks can otherwise miss the front door forever.
+    await expect.poll(
+      async () =>
+        (await nameHeading.isVisible()) ||
+        (await welcomeHeading.isVisible()) ||
+        (await onboardingInput.isVisible()) ||
+        (await startBtn.first().isVisible()),
+      { timeout: 45_000 },
+    ).toBe(true);
+
+    if (
+      !(await nameHeading.isVisible()) &&
+      !(await welcomeHeading.isVisible()) &&
+      !(await onboardingInput.isVisible())
+    ) {
+      if (await startBtn.first().isVisible()) await startBtn.first().click();
+    }
+
+    // Step 0 can be shown as a front door; enter the create path explicitly.
+    if (await welcomeHeading.isVisible()) {
+      await expect(welcomeHeading).toBeVisible({ timeout: 10_000 });
+      await expect(page.getByRole("button", { name: /Build a new company/ })).toBeVisible({
+        timeout: 10_000,
+      });
+      await page.getByRole("button", { name: /Build a new company/ }).first().click();
+    }
+
+    const frontDoor = page.getByRole("button", { name: /Build a new company/ });
+    if (await frontDoor.isVisible()) await frontDoor.first().click();
 
     // Step 1: company name.
+    await expect(onboardingInput).toBeVisible({ timeout: 20_000 });
     await page.getByPlaceholder("Acme Corp").fill(COMPANY_NAME);
     await page.getByRole("button", { name: /^Next/ }).click();
 
     // Step 2: mission (direct path default).
+    await expect(
+      page.getByRole("heading", { name: "Define your mission" }),
+    ).toBeVisible({ timeout: 10_000 });
     await page
       .getByPlaceholder("What is your team trying to achieve?")
       .fill(MISSION);
