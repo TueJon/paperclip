@@ -47,3 +47,11 @@ jobs:
             tests/e2e/playwright-report/
             tests/e2e/test-results/
           retention-days: 14
+
+      - name: Remove runner test artifacts
+        if: always()
+        run: |
+          rm -rf -- \
+            "$GITHUB_WORKSPACE/test-results" \
+            "$GITHUB_WORKSPACE/tests/e2e/playwright-report" \
+            "$GITHUB_WORKSPACE/tests/e2e/test-results"

@@ -107,3 +107,11 @@ jobs:
           path: tests/storybook-visual/baseline-review/snapshots.tgz
           retention-days: 30
           if-no-files-found: error
+
+      - name: Remove runner test artifacts
+        if: always()
+        run: |
+          rm -rf -- \
+            "$GITHUB_WORKSPACE/test-results" \
+            "$GITHUB_WORKSPACE/tests/storybook-visual/playwright-report" \
+            "$GITHUB_WORKSPACE/tests/storybook-visual/test-results"

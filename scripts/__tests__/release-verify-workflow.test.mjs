@@ -89,6 +89,39 @@ test("self-hosted workflows isolate host state and privileged lanes", () => {
   }
 });
 
+test("browser workflows remove generated test state from reusable runner worktrees", () => {
+  const expectedArtifactDirectories = {
+    "e2e.yml": ["test-results", "tests/e2e/playwright-report", "tests/e2e/test-results"],
+    "pr.yml": ["test-results", "tests/e2e/playwright-report", "tests/e2e/test-results"],
+    "release-smoke.yml": [
+      "test-results",
+      "tests/release-smoke/playwright-report",
+      "tests/release-smoke/test-results",
+    ],
+    "storybook-visual.yml": [
+      "test-results",
+      "tests/storybook-visual/playwright-report",
+      "tests/storybook-visual/test-results",
+    ],
+  };
+
+  for (const [workflowName, artifactDirectories] of Object.entries(expectedArtifactDirectories)) {
+    const workflow = readWorkflow(workflowName);
+    assert.match(
+      workflow,
+      /- name: Remove runner test artifacts\n\s+if: always\(\)\n\s+run: \|/,
+      `${workflowName} must clean generated test state even when an earlier step fails`,
+    );
+    for (const artifactDirectory of artifactDirectories) {
+      assert.match(
+        workflow,
+        new RegExp(`\\$GITHUB_WORKSPACE/${artifactDirectory.replaceAll("/", "\\/")}`),
+        `${workflowName} must clean ${artifactDirectory}`,
+      );
+    }
+  }
+});
+
 test("every workflow job uses the dedicated Paperclip self-hosted runners", () => {
   const workflowDirectory = path.join(repoRoot, ".github", "workflows");
   const workflowNames = readdirSync(workflowDirectory).filter((name) => /\.ya?ml$/.test(name));

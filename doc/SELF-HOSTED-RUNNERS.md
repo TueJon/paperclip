@@ -43,4 +43,6 @@ ephemeral, isolated runner boundary first.
 The workflow regression test in
 `scripts/__tests__/release-verify-workflow.test.mjs` checks every job, rejects
 non-local reusable workflows, enforces the correct CI/Docker pool, and prevents
-shared pnpm-store caching.
+shared pnpm-store caching. Browser jobs upload their Playwright evidence and
+then remove generated `playwright-report` and `test-results` directories with
+an `always()` cleanup step so a reusable runner worktree retains no test state.

@@ -122,3 +122,11 @@ jobs:
           if [[ -n "${SMOKE_CONTAINER_NAME:-}" ]]; then
             docker rm -f "$SMOKE_CONTAINER_NAME" >/dev/null 2>&1 || true
           fi
+
+      - name: Remove runner test artifacts
+        if: always()
+        run: |
+          rm -rf -- \
+            "$GITHUB_WORKSPACE/test-results" \
+            "$GITHUB_WORKSPACE/tests/release-smoke/playwright-report" \
+            "$GITHUB_WORKSPACE/tests/release-smoke/test-results"
