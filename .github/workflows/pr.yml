@@ -43,6 +43,7 @@ jobs:
         uses: pnpm/action-setup@v6
         with:
           version: 9.15.4
+          dest: ${{ runner.temp }}/setup-pnpm
           run_install: false
 
       - name: Setup Node.js
@@ -119,6 +120,7 @@ jobs:
         uses: pnpm/action-setup@v6
         with:
           version: 9.15.4
+          dest: ${{ runner.temp }}/setup-pnpm
 
       - name: Restore regenerated PR lockfile (if policy uploaded one)
         # Only the manifest-changing path uploads pr-lockfile (policy job,
@@ -186,6 +188,7 @@ jobs:
         uses: pnpm/action-setup@v6
         with:
           version: 9.15.4
+          dest: ${{ runner.temp }}/setup-pnpm
 
       - name: Restore regenerated PR lockfile (if policy uploaded one)
         # Only the manifest-changing path uploads pr-lockfile (policy job,
@@ -252,6 +255,7 @@ jobs:
         uses: pnpm/action-setup@v6
         with:
           version: 9.15.4
+          dest: ${{ runner.temp }}/setup-pnpm
 
       - name: Restore regenerated PR lockfile (if policy uploaded one)
         # Only the manifest-changing path uploads pr-lockfile (policy job,
@@ -309,6 +313,7 @@ jobs:
         uses: pnpm/action-setup@v6
         with:
           version: 9.15.4
+          dest: ${{ runner.temp }}/setup-pnpm
 
       - name: Restore regenerated PR lockfile (if policy uploaded one)
         # Only the manifest-changing path uploads pr-lockfile (policy job,
@@ -350,6 +355,7 @@ jobs:
         uses: pnpm/action-setup@v6
         with:
           version: 9.15.4
+          dest: ${{ runner.temp }}/setup-pnpm
 
       - name: Restore regenerated PR lockfile (if policy uploaded one)
         # Only the manifest-changing path uploads pr-lockfile (policy job,
@@ -411,6 +417,7 @@ jobs:
         uses: pnpm/action-setup@v6
         with:
           version: 9.15.4
+          dest: ${{ runner.temp }}/setup-pnpm
 
       - name: Restore regenerated PR lockfile (if policy uploaded one)
         # Only the manifest-changing path uploads pr-lockfile (policy job,

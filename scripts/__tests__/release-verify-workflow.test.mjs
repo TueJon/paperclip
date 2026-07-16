@@ -65,5 +65,14 @@ test("every workflow job uses the dedicated Paperclip self-hosted runners", () =
     for (const assignment of runnerAssignments) {
       assert.equal(assignment.trim(), paperclipRunner, `${workflowName} uses a non-Paperclip runner`);
     }
+
+    const pnpmSetupCount = workflow.match(/uses: pnpm\/action-setup@v6/g)?.length ?? 0;
+    const isolatedPnpmDestinationCount =
+      workflow.match(/dest: \$\{\{ runner\.temp \}\}\/setup-pnpm/g)?.length ?? 0;
+    assert.equal(
+      isolatedPnpmDestinationCount,
+      pnpmSetupCount,
+      `${workflowName} must isolate each pnpm install under runner.temp`,
+    );
   }
 });
