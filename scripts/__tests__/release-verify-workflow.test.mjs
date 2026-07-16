@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
@@ -9,6 +9,8 @@ const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".."
 function readWorkflow(name) {
   return readFileSync(path.join(repoRoot, ".github/workflows", name), "utf8");
 }
+
+const paperclipRunner = "runs-on: [self-hosted, Linux, X64, paperclip]";
 
 test("release workflow delegates stable and canary verification to the reusable workflow", () => {
   const releaseWorkflow = readWorkflow("release.yml");
@@ -49,4 +51,19 @@ test("release verify workflow covers the same split test surface as stable PR ve
 
   assert.match(verifyWorkflow, /pnpm test:run:general -- --group/);
   assert.match(verifyWorkflow, /pnpm test:run:serialized -- --shard-index/);
+});
+
+test("every workflow job uses the dedicated Paperclip self-hosted runners", () => {
+  const workflowDirectory = path.join(repoRoot, ".github", "workflows");
+  const workflowNames = readdirSync(workflowDirectory).filter((name) => /\.ya?ml$/.test(name));
+
+  for (const workflowName of workflowNames) {
+    const workflow = readWorkflow(workflowName);
+    const runnerAssignments = workflow.match(/^\s*runs-on:.*$/gm) ?? [];
+
+    assert.ok(runnerAssignments.length > 0, `${workflowName} has no runner assignment`);
+    for (const assignment of runnerAssignments) {
+      assert.equal(assignment.trim(), paperclipRunner, `${workflowName} uses a non-Paperclip runner`);
+    }
+  }
 });

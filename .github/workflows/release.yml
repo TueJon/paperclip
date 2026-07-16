@@ -35,7 +35,7 @@ jobs:
   publish_canary:
     if: github.event_name == 'push'
     needs: verify_canary
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, paperclip]
     timeout-minutes: 45
     environment: npm-canary
     permissions:
@@ -96,7 +96,7 @@ jobs:
   preview_stable:
     if: github.event_name == 'workflow_dispatch' && inputs.dry_run
     needs: verify_stable
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, paperclip]
     timeout-minutes: 45
     permissions:
       contents: read
@@ -138,7 +138,7 @@ jobs:
   publish_stable:
     if: github.event_name == 'workflow_dispatch' && !inputs.dry_run
     needs: verify_stable
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, paperclip]
     timeout-minutes: 45
     environment: npm-stable
     permissions:
