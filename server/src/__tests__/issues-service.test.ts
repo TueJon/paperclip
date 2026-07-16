@@ -2683,11 +2683,12 @@ describeEmbeddedPostgres("issueService.create workspace inheritance", () => {
     });
   });
 
-  it("inherits responsible user for agent-created child issues", async () => {
+  it("derives responsible user from a valid UUID actor run", async () => {
     const companyId = randomUUID();
     const agentId = randomUUID();
     const runId = randomUUID();
-    const responsibleUserId = randomUUID();
+    const parentResponsibleUserId = randomUUID();
+    const runResponsibleUserId = randomUUID();
     await db.insert(companies).values({
       id: companyId,
       name: "Paperclip",
@@ -2711,7 +2712,7 @@ describeEmbeddedPostgres("issueService.create workspace inheritance", () => {
       status: "in_progress",
       priority: "medium",
       assigneeAgentId: agentId,
-      createdByUserId: responsibleUserId,
+      createdByUserId: parentResponsibleUserId,
     });
     await db.insert(heartbeatRuns).values({
       id: runId,
@@ -2719,7 +2720,7 @@ describeEmbeddedPostgres("issueService.create workspace inheritance", () => {
       agentId,
       invocationSource: "assignment",
       status: "running",
-      responsibleUserId,
+      responsibleUserId: runResponsibleUserId,
       contextSnapshot: { issueId: parent.id },
     });
 
@@ -2730,8 +2731,48 @@ describeEmbeddedPostgres("issueService.create workspace inheritance", () => {
       actorRunId: runId,
     });
 
-    expect(parent.responsibleUserId).toBe(responsibleUserId);
-    expect(child.responsibleUserId).toBe(responsibleUserId);
+    expect(parent.responsibleUserId).toBe(parentResponsibleUserId);
+    expect(child.responsibleUserId).toBe(runResponsibleUserId);
+  });
+
+  it("omits non-UUID local-workbench run attribution without aborting issue create", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const parentResponsibleUserId = randomUUID();
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Paperclip",
+      issuePrefix: `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+      requireBoardApprovalForNewAgents: false,
+    });
+    await db.insert(agents).values({
+      id: agentId,
+      companyId,
+      name: "Coder",
+      role: "engineer",
+      status: "active",
+      adapterType: "codex_local",
+      adapterConfig: {},
+      runtimeConfig: {},
+      permissions: {},
+    });
+
+    const parent = await svc.create(companyId, {
+      title: "Parent issue",
+      status: "in_progress",
+      priority: "medium",
+      assigneeAgentId: agentId,
+      createdByUserId: parentResponsibleUserId,
+    });
+
+    const child = await svc.create(companyId, {
+      parentId: parent.id,
+      title: "Agent-created child with local run id",
+      createdByAgentId: agentId,
+      actorRunId: "local-workbench-1784205209",
+    });
+
+    expect(child.responsibleUserId).toBe(parentResponsibleUserId);
   });
 
   it("only honors explicit responsibleUserId for trusted issue create callers", async () => {

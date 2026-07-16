@@ -256,7 +256,7 @@ async function resolveResponsibleUserIdForIssueCreate(
   const explicitResponsibleUserId = readStringFromRecord(input, "explicitResponsibleUserId");
   if (explicitResponsibleUserId && input.trustExplicitResponsibleUserId === true) return explicitResponsibleUserId;
 
-  if (input.originKind === "routine_execution" && input.originRunId) {
+  if (input.originKind === "routine_execution" && input.originRunId && isUuidLike(input.originRunId)) {
     const routineRun = await reader
       .select({ responsibleUserId: routineRuns.responsibleUserId })
       .from(routineRuns)
@@ -268,7 +268,7 @@ async function resolveResponsibleUserIdForIssueCreate(
   const actorResponsibleUserId = readStringFromRecord(input, "actorResponsibleUserId");
   if (actorResponsibleUserId) return actorResponsibleUserId;
 
-  if (input.actorRunId) {
+  if (input.actorRunId && isUuidLike(input.actorRunId)) {
     const actorRun = await reader
       .select({ responsibleUserId: heartbeatRuns.responsibleUserId })
       .from(heartbeatRuns)
