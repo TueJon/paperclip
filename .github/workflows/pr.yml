@@ -11,7 +11,7 @@ concurrency:
 
 jobs:
   policy:
-    runs-on: [self-hosted, Linux, X64, paperclip]
+    runs-on: [self-hosted, Linux, X64, paperclip-ci]
     timeout-minutes: 5
     outputs:
       lockfile_regenerated: ${{ steps.regen_lockfile.outputs.regenerated }}
@@ -109,7 +109,7 @@ jobs:
   typecheck_release_registry:
     name: Typecheck + Release Registry
     needs: [policy]
-    runs-on: [self-hosted, Linux, X64, paperclip]
+    runs-on: [self-hosted, Linux, X64, paperclip-ci]
     timeout-minutes: 20
 
     steps:
@@ -140,7 +140,6 @@ jobs:
         uses: actions/setup-node@v6
         with:
           node-version: 24
-          cache: pnpm
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
@@ -154,7 +153,7 @@ jobs:
   general_tests:
     name: General tests (${{ matrix.group_label }})
     needs: [policy]
-    runs-on: [self-hosted, Linux, X64, paperclip]
+    runs-on: [self-hosted, Linux, X64, paperclip-ci]
     timeout-minutes: 20
     strategy:
       fail-fast: false
@@ -208,7 +207,6 @@ jobs:
         uses: actions/setup-node@v6
         with:
           node-version: 24
-          cache: pnpm
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
@@ -227,7 +225,7 @@ jobs:
     name: verify
     if: ${{ always() }}
     needs: [typecheck_release_registry, general_tests, build]
-    runs-on: [self-hosted, Linux, X64, paperclip]
+    runs-on: [self-hosted, Linux, X64, paperclip-ci]
     timeout-minutes: 5
 
     steps:
@@ -244,7 +242,7 @@ jobs:
   build:
     name: Build
     needs: [policy]
-    runs-on: [self-hosted, Linux, X64, paperclip]
+    runs-on: [self-hosted, Linux, X64, paperclip-ci]
     timeout-minutes: 20
 
     steps:
@@ -275,7 +273,6 @@ jobs:
         uses: actions/setup-node@v6
         with:
           node-version: 24
-          cache: pnpm
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
@@ -286,7 +283,7 @@ jobs:
   verify_serialized_server:
     name: Verify serialized server suites (${{ matrix.shard_label }})
     needs: [policy]
-    runs-on: [self-hosted, Linux, X64, paperclip]
+    runs-on: [self-hosted, Linux, X64, paperclip-ci]
     timeout-minutes: 20
     strategy:
       fail-fast: false
@@ -333,7 +330,6 @@ jobs:
         uses: actions/setup-node@v6
         with:
           node-version: 24
-          cache: pnpm
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
@@ -344,7 +340,7 @@ jobs:
   canary_dry_run:
     name: Canary Dry Run
     needs: [policy]
-    runs-on: [self-hosted, Linux, X64, paperclip]
+    runs-on: [self-hosted, Linux, X64, paperclip-ci]
     timeout-minutes: 20
 
     steps:
@@ -375,7 +371,6 @@ jobs:
         uses: actions/setup-node@v6
         with:
           node-version: 24
-          cache: pnpm
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
@@ -406,8 +401,11 @@ jobs:
 
   e2e:
     needs: [policy]
-    runs-on: [self-hosted, Linux, X64, paperclip]
+    runs-on: [self-hosted, Linux, X64, paperclip-ci]
     timeout-minutes: 30
+    concurrency:
+      group: paperclip-browser-vd-fw
+      cancel-in-progress: false
 
     steps:
       - name: Checkout repository
@@ -437,7 +435,6 @@ jobs:
         uses: actions/setup-node@v6
         with:
           node-version: 24
-          cache: pnpm
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
@@ -447,21 +444,6 @@ jobs:
         # directly for the headless e2e lane instead of downloading Playwright
         # browser bundles inside the 30 minute job budget.
         run: google-chrome --version
-
-      - name: Generate Paperclip config
-        run: |
-          mkdir -p ~/.paperclip/instances/default
-          cat > ~/.paperclip/instances/default/config.json << 'CONF'
-          {
-            "$meta": { "version": 1, "updatedAt": "2026-01-01T00:00:00.000Z", "source": "onboard" },
-            "database": { "mode": "embedded-postgres" },
-            "logging": { "mode": "file" },
-            "server": { "deploymentMode": "local_trusted", "host": "127.0.0.1", "port": 3100 },
-            "auth": { "baseUrlMode": "auto" },
-            "storage": { "provider": "local_disk" },
-            "secrets": { "provider": "local_encrypted", "strictMode": false }
-          }
-          CONF
 
       - name: Run e2e tests
         env:

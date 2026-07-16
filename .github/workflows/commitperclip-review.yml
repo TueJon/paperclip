@@ -15,7 +15,7 @@ permissions:
 
 jobs:
   review:
-    runs-on: [self-hosted, Linux, X64, paperclip]
+    runs-on: [self-hosted, Linux, X64, paperclip-ci]
     timeout-minutes: 5
     steps:
       - name: Checkout base branch (never PR code)

@@ -10,8 +10,11 @@ on:
 
 jobs:
   e2e:
-    runs-on: [self-hosted, Linux, X64, paperclip]
+    runs-on: [self-hosted, Linux, X64, paperclip-ci]
     timeout-minutes: 30
+    concurrency:
+      group: paperclip-browser-vd-fw
+      cancel-in-progress: false
     env:
       PAPERCLIP_E2E_SKIP_LLM: ${{ inputs.skip_llm && 'true' || 'false' }}
       ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
@@ -26,7 +29,6 @@ jobs:
       - uses: actions/setup-node@v6
         with:
           node-version: 20
-          cache: pnpm
 
       - run: pnpm install --frozen-lockfile
       - run: pnpm build

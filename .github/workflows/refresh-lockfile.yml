@@ -12,7 +12,7 @@ concurrency:
 
 jobs:
   refresh:
-    runs-on: [self-hosted, Linux, X64, paperclip]
+    runs-on: [self-hosted, Linux, X64, paperclip-ci]
     timeout-minutes: 10
     permissions:
       contents: write
@@ -33,7 +33,6 @@ jobs:
         uses: actions/setup-node@v6
         with:
           node-version: 20
-          cache: pnpm
 
       - name: Refresh pnpm lockfile
         run: pnpm install --lockfile-only --ignore-scripts --no-frozen-lockfile

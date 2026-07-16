@@ -37,8 +37,11 @@ on:
 
 jobs:
   smoke:
-    runs-on: [self-hosted, Linux, X64, paperclip]
+    runs-on: [self-hosted, Linux, X64, paperclip-docker]
     timeout-minutes: 45
+    concurrency:
+      group: paperclip-browser-vd-fw
+      cancel-in-progress: false
 
     steps:
       - name: Checkout repository
@@ -54,7 +57,6 @@ jobs:
         uses: actions/setup-node@v6
         with:
           node-version: 24
-          cache: pnpm
 
       - name: Install dependencies
         run: pnpm install --no-frozen-lockfile

@@ -10,7 +10,28 @@ function readWorkflow(name) {
   return readFileSync(path.join(repoRoot, ".github/workflows", name), "utf8");
 }
 
-const paperclipRunner = "runs-on: [self-hosted, Linux, X64, paperclip]";
+const ciRunner = "runs-on: [self-hosted, Linux, X64, paperclip-ci]";
+const dockerRunner = "runs-on: [self-hosted, Linux, X64, paperclip-docker]";
+
+function readJobs(workflowName) {
+  const lines = readWorkflow(workflowName).split("\n");
+  const jobsStart = lines.findIndex((line) => line === "jobs:");
+  assert.notEqual(jobsStart, -1, `${workflowName} has no jobs section`);
+
+  const jobs = [];
+  let currentJob = null;
+  for (const line of lines.slice(jobsStart + 1)) {
+    if (line.length > 0 && !line.startsWith(" ")) break;
+    const jobMatch = line.match(/^  ([a-zA-Z0-9_-]+):\s*$/);
+    if (jobMatch) {
+      currentJob = { name: jobMatch[1], lines: [] };
+      jobs.push(currentJob);
+    } else if (currentJob) {
+      currentJob.lines.push(line);
+    }
+  }
+  return jobs;
+}
 
 test("release workflow delegates stable and canary verification to the reusable workflow", () => {
   const releaseWorkflow = readWorkflow("release.yml");
@@ -53,20 +74,54 @@ test("release verify workflow covers the same split test surface as stable PR ve
   assert.match(verifyWorkflow, /pnpm test:run:serialized -- --shard-index/);
 });
 
+test("self-hosted workflows isolate host state and privileged lanes", () => {
+  const prWorkflow = readWorkflow("pr.yml");
+  const dockerWorkflow = readWorkflow("docker.yml");
+
+  assert.doesNotMatch(prWorkflow, /~\/\.paperclip|\/home\/vd/);
+  assert.match(
+    dockerWorkflow,
+    /uses: docker\/setup-qemu-action@v3[\s\S]*uses: docker\/setup-buildx-action@v4/,
+  );
+
+  for (const workflowName of ["e2e.yml", "pr.yml", "release-smoke.yml", "storybook-visual.yml"]) {
+    assert.match(readWorkflow(workflowName), /group: paperclip-browser-vd-fw/);
+  }
+});
+
 test("every workflow job uses the dedicated Paperclip self-hosted runners", () => {
   const workflowDirectory = path.join(repoRoot, ".github", "workflows");
   const workflowNames = readdirSync(workflowDirectory).filter((name) => /\.ya?ml$/.test(name));
 
   for (const workflowName of workflowNames) {
     const workflow = readWorkflow(workflowName);
-    const runnerAssignments = workflow.match(/^\s*runs-on:.*$/gm) ?? [];
+    const expectedRunner = ["agent-runtime-images.yml", "docker.yml", "release-smoke.yml"].includes(
+      workflowName,
+    )
+      ? dockerRunner
+      : ciRunner;
 
-    assert.ok(runnerAssignments.length > 0, `${workflowName} has no runner assignment`);
-    for (const assignment of runnerAssignments) {
-      assert.equal(assignment.trim(), paperclipRunner, `${workflowName} uses a non-Paperclip runner`);
+    for (const job of readJobs(workflowName)) {
+      const reusableWorkflow = job.lines.find((line) => /^    uses:\s*/.test(line));
+      if (reusableWorkflow) {
+        assert.match(
+          reusableWorkflow,
+          /^    uses: \.\/\.github\/workflows\/.+\.ya?ml$/,
+          `${workflowName}:${job.name} delegates to a non-local workflow`,
+        );
+        continue;
+      }
+
+      const runnerAssignments = job.lines.filter((line) => /^    runs-on:/.test(line));
+      assert.equal(runnerAssignments.length, 1, `${workflowName}:${job.name} must declare one runner`);
+      assert.equal(
+        runnerAssignments[0].trim(),
+        expectedRunner,
+        `${workflowName}:${job.name} uses the wrong Paperclip runner pool`,
+      );
     }
 
-    const pnpmSetupCount = workflow.match(/uses: pnpm\/action-setup@v6/g)?.length ?? 0;
+    const pnpmSetupCount = workflow.match(/uses: pnpm\/action-setup@[^\s]+/g)?.length ?? 0;
     const isolatedPnpmDestinationCount =
       workflow.match(/dest: \$\{\{ runner\.temp \}\}\/setup-pnpm/g)?.length ?? 0;
     assert.equal(
@@ -74,5 +129,6 @@ test("every workflow job uses the dedicated Paperclip self-hosted runners", () =
       pnpmSetupCount,
       `${workflowName} must isolate each pnpm install under runner.temp`,
     );
+    assert.doesNotMatch(workflow, /^\s+cache: pnpm$/m, `${workflowName} must not cache a shared pnpm store`);
   }
 });
