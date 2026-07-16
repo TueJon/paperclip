@@ -15,7 +15,6 @@ import {
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
 import { heartbeatService } from "../services/heartbeat.ts";
-import { runningProcesses } from "../adapters/index.ts";
 
 const mockAdapterExecute = vi.hoisted(() =>
   vi.fn(async () => ({
@@ -61,20 +60,10 @@ describeEmbeddedPostgres("heartbeat issue rewake throttle", () => {
   }, 20_000);
 
   afterEach(async () => {
-    runningProcesses.clear();
-    let idlePolls = 0;
-    for (let attempt = 0; attempt < 100; attempt += 1) {
-      const runs = await db.select({ status: heartbeatRuns.status }).from(heartbeatRuns);
-      const hasActiveRun = runs.some((run) => run.status === "queued" || run.status === "running");
-      if (!hasActiveRun) {
-        idlePolls += 1;
-        if (idlePolls >= 3) break;
-      } else {
-        idlePolls = 0;
-      }
-      await new Promise((resolve) => setTimeout(resolve, 50));
-    }
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    const runIds = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns);
+    await Promise.all(
+      runIds.map(({ id }) => heartbeat.waitForRunExecutionDrain(id, { timeoutMs: 5_000 })),
+    );
     await db.execute(sql.raw(`TRUNCATE TABLE "companies" CASCADE`));
   });
 
