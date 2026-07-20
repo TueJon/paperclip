@@ -60,7 +60,9 @@ function literalBoardRouteRoots(): string[] {
     .map((path) => path.split("/")[0]!)
     .filter((root) => root !== "*" && !root.startsWith(":"));
 
-  return [...new Set(roots)].sort();
+  // Team Catalog currently emits company-relative navigation paths from its
+  // embedded surface even though it is not registered as a literal App route.
+  return [...new Set([...roots, "teams-catalog"])].sort();
 }
 
 describe("company routes", () => {
