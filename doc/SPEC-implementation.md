@@ -519,6 +519,7 @@ Detailed ownership, execution, blocker, active-run watchdog, crash-recovery, and
 - Agent key scope:
   - read org/task/company context for own company
   - read/write own assigned tasks and comments
+  - append comments to an assigned task's ancestors from that task's authenticated run; this does not grant ancestor mutation or reopen authority
   - create tasks/comments for delegation
   - report heartbeat status
   - report cost events

@@ -3382,6 +3382,10 @@ export function issueRoutes(
     return decision !== true && decision.reason === "allow_issue_mention_grant";
   }
 
+  function isDelegatedAncestorCommentDecision(decision: IssueCommentAccessDecision) {
+    return decision !== true && decision.reason === "allow_delegated_ancestor_comment";
+  }
+
   function isRevokedRunCommentGraceDecision(decision: IssueCommentAccessDecision) {
     return decision !== true && decision.reason === "allow_revoked_checkout_run_grace";
   }
@@ -9980,7 +9984,7 @@ export function issueRoutes(
     const interruptRequested = req.body.interrupt === true;
     const isClosed = isClosedIssueStatus(issue.status);
     const isBlocked = issue.status === "blocked";
-    const mentionGrantedPeerAgentCommentOnly =
+    const scopedPeerAgentCommentOnly =
       isClosed &&
       req.actor.type === "agent" &&
       issue.assigneeAgentId !== null &&
@@ -9988,15 +9992,16 @@ export function issueRoutes(
       !reopenRequested &&
       !resumeRequested &&
       (isIssueMentionGrantDecision(commentAccessDecision) ||
+        isDelegatedAncestorCommentDecision(commentAccessDecision) ||
         isRevokedRunCommentGraceDecision(commentAccessDecision));
-    const effectiveReopenRequested = mentionGrantedPeerAgentCommentOnly ? false : reopenRequested;
-    const effectiveResumeRequested = mentionGrantedPeerAgentCommentOnly ? false : resumeRequested;
+    const effectiveReopenRequested = scopedPeerAgentCommentOnly ? false : reopenRequested;
+    const effectiveResumeRequested = scopedPeerAgentCommentOnly ? false : resumeRequested;
     if (
       isClosed &&
       req.actor.type === "agent" &&
       issue.assigneeAgentId !== null &&
       issue.assigneeAgentId !== req.actor.agentId &&
-      !mentionGrantedPeerAgentCommentOnly
+      !scopedPeerAgentCommentOnly
     ) {
       if (!(await assertAgentIssueMutationAllowed(req, res, issue))) return;
     }

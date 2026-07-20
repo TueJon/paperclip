@@ -102,6 +102,7 @@ export type AuthorizationDecision = {
     | "allow_direct_change"
     | "allow_consented_change"
     | "allow_legacy_agent_creator"
+    | "allow_delegated_ancestor_comment"
     | "allow_issue_mention_grant"
     | "allow_self"
     | "allow_company_agent"
@@ -788,6 +789,45 @@ export function authorizationService(db: Db) {
     return isPlainRecord(context?.executionPolicy)
       ? { companyId: row.companyId, executionPolicy: context.executionPolicy }
       : null;
+  }
+
+  async function actorRunOwnsDescendantOfIssue(input: {
+    actor: AuthorizationActor;
+    actorAgentId: string;
+    companyId: string;
+    ancestorIssueId: string;
+  }) {
+    if (input.actor.source !== "agent_jwt" || !input.actor.runId || !isUuidLike(input.actor.runId)) {
+      return false;
+    }
+    const run = await db
+      .select({
+        companyId: heartbeatRuns.companyId,
+        agentId: heartbeatRuns.agentId,
+        contextSnapshot: heartbeatRuns.contextSnapshot,
+      })
+      .from(heartbeatRuns)
+      .where(eq(heartbeatRuns.id, input.actor.runId))
+      .then((rows) => rows[0] ?? null);
+    if (
+      !run ||
+      run.companyId !== input.companyId ||
+      run.agentId !== input.actorAgentId ||
+      !isPlainRecord(run.contextSnapshot)
+    ) {
+      return false;
+    }
+    const runIssueId = readString(run.contextSnapshot.issueId) ?? readString(run.contextSnapshot.taskId);
+    if (!runIssueId || !isUuidLike(runIssueId) || runIssueId === input.ancestorIssueId) return false;
+    const runIssue = await loadIssue(runIssueId);
+    if (
+      !runIssue ||
+      runIssue.companyId !== input.companyId ||
+      runIssue.assigneeAgentId !== input.actorAgentId
+    ) {
+      return false;
+    }
+    return issueIdIsDescendantOf(runIssue.id, input.ancestorIssueId, input.companyId);
   }
 
   async function loadProjectAuthorizationPolicy(companyId: string, projectId: string) {
@@ -1760,17 +1800,54 @@ export function authorizationService(db: Db) {
       if (taskBridgeDecision) return taskBridgeDecision;
     }
 
+    const trustResolution = await resolveActorTrust({
+      actorAgent,
+      actor: input.actor,
+      companyId,
+      resource: input.resource,
+    });
     const lowTrustDecision = await decideLowTrustAccess({
       actorAgentId,
       action: input.action,
       resource: input.resource,
-      resolution: await resolveActorTrust({
-        actorAgent,
-        actor: input.actor,
-        companyId,
-        resource: input.resource,
-      }),
+      resolution: trustResolution,
     });
+
+    if (
+      input.action === "issue:comment" &&
+      input.resource.type === "issue" &&
+      input.resource.issueId &&
+      await actorRunOwnsDescendantOfIssue({
+        actor: input.actor,
+        actorAgentId,
+        companyId,
+        ancestorIssueId: input.resource.issueId,
+      })
+    ) {
+      if (trustResolution.kind === "denied") {
+        return lowTrustDecision ?? deny({
+          action: input.action,
+          reason: "deny_policy_restricted",
+          explanation: trustResolution.detail,
+        });
+      }
+      if (
+        trustResolution.kind === "low_trust_review" &&
+        lowTrustDecision?.reason !== "allow_low_trust_boundary"
+      ) {
+        return lowTrustDecision ?? deny({
+          action: input.action,
+          reason: "deny_low_trust_boundary",
+          explanation: "Issue is outside this low-trust boundary.",
+        });
+      }
+      return allow({
+        action: input.action,
+        reason: "allow_delegated_ancestor_comment",
+        explanation: "Allowed because the authenticated run owns an assigned descendant of this issue.",
+      });
+    }
+
     if (lowTrustDecision) {
       if (!lowTrustDecision.allowed) return lowTrustDecision;
       if (
