@@ -153,13 +153,15 @@ export function assertCompanyAccess(req: Request, companyId: string) {
  * about the existence check.
  *
  * The company-scope semantics must stay in lockstep with
- * `assertCompanyAccess`: in particular, signed-in instance admins do NOT
- * get blanket access to companies they are not a member of.
+ * `assertCompanyAccess`: signed-in instance admins outside cloud tenant
+ * mode have instance-wide access, while cloud tenant admins remain scoped
+ * to their explicit company memberships.
  */
 export function hasCompanyAccess(req: Request, companyId: string): boolean {
   if (req.actor.type === "none") return false;
   if (req.actor.type === "agent") return req.actor.companyId === companyId;
   if (req.actor.source === "local_implicit") return true;
+  if (req.actor.source !== "cloud_tenant" && req.actor.isInstanceAdmin) return true;
   return (req.actor.companyIds ?? []).includes(companyId);
 }
 

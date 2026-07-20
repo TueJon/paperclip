@@ -239,12 +239,28 @@ describe("hasCompanyAccess", () => {
     expect(hasCompanyAccess(req, "company-2")).toBe(false);
   });
 
-  it("denies signed-in instance admins without explicit company access, matching assertCompanyAccess", () => {
+  it("allows signed-in instance admins without explicit company access outside cloud tenant mode", () => {
     const req = makeReq({
       actor: {
         type: "board",
         userId: "admin-1",
         source: "session",
+        isInstanceAdmin: true,
+        companyIds: [],
+        memberships: [],
+      },
+    });
+
+    expect(hasCompanyAccess(req, "company-1")).toBe(true);
+    expect(() => assertCompanyAccess(req, "company-1")).not.toThrow();
+  });
+
+  it("keeps cloud tenant instance admins scoped to explicit company access", () => {
+    const req = makeReq({
+      actor: {
+        type: "board",
+        userId: "cloud-admin-1",
+        source: "cloud_tenant",
         isInstanceAdmin: true,
         companyIds: [],
         memberships: [],
