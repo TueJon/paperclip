@@ -28,14 +28,18 @@ function unusedSearch(_companyId: string, _query: CompanySearchQuery): Promise<C
   throw new Error("interactive search should not be called");
 }
 
-function createApp(companyIds: string[], extract: (companyId: string, query: CompanySearchExtractQuery) => Promise<CompanySearchExtractResponse>) {
+function createApp(
+  companyIds: string[],
+  extract: (companyId: string, query: CompanySearchExtractQuery) => Promise<CompanySearchExtractResponse>,
+  source: "session" | "cloud_tenant" = "session",
+) {
   const app = express();
   app.use((req, _res, next) => {
     req.actor = {
       type: "board",
       userId: "user-1",
       companyIds,
-      source: "session",
+      source,
       isInstanceAdmin: true,
     };
     next();
@@ -79,7 +83,7 @@ describe("company extract-search route", () => {
 
   it("denies cross-company access before invoking the service", async () => {
     const extract = vi.fn(async (_companyId: string, query: CompanySearchExtractQuery) => extractResponse(query));
-    const app = createApp(["company-1"], extract);
+    const app = createApp(["company-1"], extract, "cloud_tenant");
 
     await request(app)
       .get("/api/companies/company-2/search/extract?contains=needle")
