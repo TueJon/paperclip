@@ -88,6 +88,8 @@ async function resolvePersistedRunId(db: Db, runId: string | null | undefined): 
     .limit(1)
     .then((rows) => rows[0] ?? null);
   return row ? runId : null;
+}
+
 function readNonEmptyString(value: unknown) {
   return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
 }

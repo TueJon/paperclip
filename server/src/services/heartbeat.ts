@@ -2286,6 +2286,8 @@ function masterRuntimeLimitUntil(result: AdapterExecutionResult, now = new Date(
   return parsed && !Number.isNaN(parsed.getTime()) && parsed.getTime() > now.getTime()
     ? parsed
     : new Date(now.getTime() + MASTER_RUNTIME_LIMIT_DEFAULT_MS);
+}
+
 type ManagedMcpGatewayRunConfig = {
   version: 1;
   managedMcpOnly: boolean;
