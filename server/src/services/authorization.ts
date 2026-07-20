@@ -1800,6 +1800,19 @@ export function authorizationService(db: Db) {
       if (taskBridgeDecision) return taskBridgeDecision;
     }
 
+    const trustResolution = await resolveActorTrust({
+      actorAgent,
+      actor: input.actor,
+      companyId,
+      resource: input.resource,
+    });
+    const lowTrustDecision = await decideLowTrustAccess({
+      actorAgentId,
+      action: input.action,
+      resource: input.resource,
+      resolution: trustResolution,
+    });
+
     if (
       input.action === "issue:comment" &&
       input.resource.type === "issue" &&
@@ -1811,6 +1824,23 @@ export function authorizationService(db: Db) {
         ancestorIssueId: input.resource.issueId,
       })
     ) {
+      if (trustResolution.kind === "denied") {
+        return lowTrustDecision ?? deny({
+          action: input.action,
+          reason: "deny_policy_restricted",
+          explanation: trustResolution.detail,
+        });
+      }
+      if (
+        trustResolution.kind === "low_trust_review" &&
+        lowTrustDecision?.reason !== "allow_low_trust_boundary"
+      ) {
+        return lowTrustDecision ?? deny({
+          action: input.action,
+          reason: "deny_low_trust_boundary",
+          explanation: "Issue is outside this low-trust boundary.",
+        });
+      }
       return allow({
         action: input.action,
         reason: "allow_delegated_ancestor_comment",
@@ -1818,17 +1848,6 @@ export function authorizationService(db: Db) {
       });
     }
 
-    const lowTrustDecision = await decideLowTrustAccess({
-      actorAgentId,
-      action: input.action,
-      resource: input.resource,
-      resolution: await resolveActorTrust({
-        actorAgent,
-        actor: input.actor,
-        companyId,
-        resource: input.resource,
-      }),
-    });
     if (lowTrustDecision) {
       if (!lowTrustDecision.allowed) return lowTrustDecision;
       if (

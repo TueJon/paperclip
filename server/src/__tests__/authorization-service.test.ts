@@ -292,6 +292,124 @@ describeEmbeddedPostgres("authorization service", () => {
     });
   });
 
+  it("keeps delegated ancestor comments inside a low-trust issue boundary", async () => {
+    const company = await createCompany(db, "LowTrustDelegatedAncestorComment");
+    const ancestorOwner = await createAgent(db, company.id);
+    const root = await createIssue(db, company.id, {
+      title: "Ancestor above low-trust boundary",
+      assigneeAgentId: ancestorOwner.id,
+    });
+    const boundaryRootId = randomUUID();
+    const actorAgent = await createAgent(db, company.id, {
+      permissions: {
+        trustPreset: LOW_TRUST_REVIEW_PRESET,
+        authorizationPolicy: {
+          trustBoundary: {
+            mode: LOW_TRUST_REVIEW_PRESET,
+            rootIssueId: boundaryRootId,
+          },
+        },
+      },
+    });
+    const boundaryRoot = await createIssue(db, company.id, {
+      id: boundaryRootId,
+      title: "Low-trust boundary root",
+      parentId: root.id,
+      assigneeAgentId: actorAgent.id,
+    });
+    const child = await createIssue(db, company.id, {
+      title: "Delegated child run",
+      parentId: boundaryRoot.id,
+      assigneeAgentId: actorAgent.id,
+    });
+    const runId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: runId,
+      companyId: company.id,
+      agentId: actorAgent.id,
+      contextSnapshot: { issueId: child.id },
+    });
+
+    const authorization = authorizationService(db);
+    const actor = {
+      type: "agent" as const,
+      agentId: actorAgent.id,
+      companyId: company.id,
+      source: "agent_jwt" as const,
+      runId,
+    };
+
+    await expect(authorization.decide({
+      actor,
+      action: "issue:comment",
+      resource: {
+        type: "issue",
+        companyId: company.id,
+        issueId: boundaryRoot.id,
+        assigneeAgentId: actorAgent.id,
+        status: boundaryRoot.status,
+      },
+    })).resolves.toMatchObject({
+      allowed: true,
+      reason: "allow_delegated_ancestor_comment",
+    });
+
+    await expect(authorization.decide({
+      actor,
+      action: "issue:comment",
+      resource: {
+        type: "issue",
+        companyId: company.id,
+        issueId: root.id,
+        assigneeAgentId: ancestorOwner.id,
+        status: root.status,
+      },
+    })).resolves.toMatchObject({
+      allowed: false,
+      reason: "deny_low_trust_boundary",
+    });
+  });
+
+  it("keeps denied trust policies authoritative over delegated ancestor comments", async () => {
+    const company = await createCompany(db, "DeniedDelegatedAncestorComment");
+    const actorAgent = await createAgent(db, company.id, {
+      permissions: { trustPreset: LOW_TRUST_REVIEW_PRESET },
+    });
+    const root = await createIssue(db, company.id, { title: "Denied ancestor" });
+    const child = await createIssue(db, company.id, {
+      title: "Delegated child with invalid trust policy",
+      parentId: root.id,
+      assigneeAgentId: actorAgent.id,
+    });
+    const runId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: runId,
+      companyId: company.id,
+      agentId: actorAgent.id,
+      contextSnapshot: { issueId: child.id },
+    });
+
+    await expect(authorizationService(db).decide({
+      actor: {
+        type: "agent",
+        agentId: actorAgent.id,
+        companyId: company.id,
+        source: "agent_jwt",
+        runId,
+      },
+      action: "issue:comment",
+      resource: {
+        type: "issue",
+        companyId: company.id,
+        issueId: root.id,
+        status: root.status,
+      },
+    })).resolves.toMatchObject({
+      allowed: false,
+      reason: "deny_policy_restricted",
+    });
+  });
+
   it("allows active user role grants and explains the grant source", async () => {
     const company = await createCompany(db, "UserGrant");
     const userId = `user-${randomUUID()}`;

@@ -643,12 +643,14 @@ describe.sequential("issue comment reopen routes", () => {
   });
 
   it.each([
-    ["resume", { resume: true }],
-    ["reopen", { reopen: true }],
+    ["mention", "allow_issue_mention_grant", "resume", { resume: true }],
+    ["mention", "allow_issue_mention_grant", "reopen", { reopen: true }],
+    ["delegated ancestor", "allow_delegated_ancestor_comment", "resume", { resume: true }],
+    ["delegated ancestor", "allow_delegated_ancestor_comment", "reopen", { reopen: true }],
   ])(
-    // Mention grants are append-only; explicit lifecycle intent still requires mutation authority.
-    "denies mention-granted non-assignee agent POST comments on closed issues with %s intent",
-    async (_name, intent) => {
+    // Narrow comment grants are append-only; explicit lifecycle intent still requires mutation authority.
+    "denies %s-granted non-assignee agent POST comments on closed issues with %s intent",
+    async (_grantName, commentGrantReason, _intentName, intent) => {
       const mentionedAgentId = "33333333-3333-4333-8333-333333333333";
       mockIssueService.getById.mockResolvedValue(makeIssue("done"));
       mockIssueService.addComment.mockResolvedValue({
@@ -666,8 +668,8 @@ describe.sequential("issue comment reopen routes", () => {
         return {
           allowed,
           action: input.action,
-          reason: allowed ? "allow_issue_mention_grant" : "deny_missing_grant",
-          explanation: allowed ? "Allowed by a mention-scoped issue comment grant." : "Missing permission.",
+          reason: allowed ? commentGrantReason : "deny_missing_grant",
+          explanation: allowed ? "Allowed by a narrow issue comment grant." : "Missing permission.",
         };
       });
 
