@@ -608,13 +608,49 @@ describe.sequential("issue comment reopen routes", () => {
     expect(mockAccessService.decide).not.toHaveBeenCalledWith(expect.objectContaining({ action: "issue:mutate" }));
   });
 
+  it("allows delegated-descendant runs to POST comments on closed ancestors without reopening", async () => {
+    const delegatedAgentId = "33333333-3333-4333-8333-333333333333";
+    mockIssueService.getById.mockResolvedValue(makeIssue("done"));
+    mockIssueService.addComment.mockResolvedValue({
+      id: "comment-1",
+      issueId: "11111111-1111-4111-8111-111111111111",
+      companyId: "company-1",
+      body: "Delegated child evidence.",
+      createdAt: new Date(),
+      updatedAt: new Date(),
+      authorAgentId: delegatedAgentId,
+      authorUserId: null,
+    });
+    mockAccessService.decide.mockImplementation(async (input: { action?: string }) => ({
+      allowed: input.action === "issue:comment",
+      action: input.action,
+      reason: input.action === "issue:comment" ? "allow_delegated_ancestor_comment" : "deny_missing_grant",
+      explanation:
+        input.action === "issue:comment"
+          ? "Allowed because the authenticated run owns an assigned descendant of this issue."
+          : "Missing permission.",
+    }));
+
+    const res = await request(await installActor(createApp(), agentActor(delegatedAgentId)))
+      .post("/api/issues/11111111-1111-4111-8111-111111111111/comments")
+      .send({ body: "Delegated child evidence." });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(201);
+    expect(mockIssueService.addComment).toHaveBeenCalled();
+    expect(mockIssueService.update).not.toHaveBeenCalled();
+    expect(mockHeartbeatService.wakeup).not.toHaveBeenCalled();
+    expect(mockAccessService.decide).not.toHaveBeenCalledWith(expect.objectContaining({ action: "issue:mutate" }));
+  });
+
   it.each([
-    ["resume", { resume: true }],
-    ["reopen", { reopen: true }],
+    ["mention", "allow_issue_mention_grant", "resume", { resume: true }],
+    ["mention", "allow_issue_mention_grant", "reopen", { reopen: true }],
+    ["delegated ancestor", "allow_delegated_ancestor_comment", "resume", { resume: true }],
+    ["delegated ancestor", "allow_delegated_ancestor_comment", "reopen", { reopen: true }],
   ])(
-    // Mention grants are append-only; explicit lifecycle intent still requires mutation authority.
-    "denies mention-granted non-assignee agent POST comments on closed issues with %s intent",
-    async (_name, intent) => {
+    // Narrow comment grants are append-only; explicit lifecycle intent still requires mutation authority.
+    "denies %s-granted non-assignee agent POST comments on closed issues with %s intent",
+    async (_grantName, commentGrantReason, _intentName, intent) => {
       const mentionedAgentId = "33333333-3333-4333-8333-333333333333";
       mockIssueService.getById.mockResolvedValue(makeIssue("done"));
       mockIssueService.addComment.mockResolvedValue({
@@ -632,8 +668,8 @@ describe.sequential("issue comment reopen routes", () => {
         return {
           allowed,
           action: input.action,
-          reason: allowed ? "allow_issue_mention_grant" : "deny_missing_grant",
-          explanation: allowed ? "Allowed by a mention-scoped issue comment grant." : "Missing permission.",
+          reason: allowed ? commentGrantReason : "deny_missing_grant",
+          explanation: allowed ? "Allowed by a narrow issue comment grant." : "Missing permission.",
         };
       });
 
