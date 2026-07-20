@@ -28,16 +28,20 @@ describe("instance settings service", () => {
       enableEnvironments: true,
       enableIsolatedWorkspaces: true,
       enableStreamlinedLeftNavigation: true,
+      enableApps: false,
       enableConferenceRoomChat: false,
       enableTaskWatchdogs: false,
       enableExternalObjects: false,
+      enableSmokeLab: false,
       enablePipelines: false,
       enableCases: false,
       enableIssuePlanDecompositions: true,
       enableExperimentalFileViewer: true,
       enableTaskWatchdogs: true,
       enableCloudSync: true,
+      enableSmokeLab: false,
       enableBuiltInAgents: true,
+      enableSummaries: false,
       enableDecisions: false,
       enableGoalsSidebarLink: true,
       enableServerInfoDebugView: true,
@@ -62,6 +66,12 @@ describe("instance settings service", () => {
     });
   });
 
+  it("defaults enableApps to false for empty and legacy stored settings", () => {
+    expect(normalizeExperimentalSettings(undefined).enableApps).toBe(false);
+    expect(normalizeExperimentalSettings({}).enableApps).toBe(false);
+    expect(normalizeExperimentalSettings({ enablePipelines: true }).enableApps).toBe(false);
+  });
+
   it("defaults enableConferenceRoomChat to false for empty and legacy stored settings", () => {
     expect(normalizeExperimentalSettings(undefined).enableConferenceRoomChat).toBe(false);
     expect(normalizeExperimentalSettings({}).enableConferenceRoomChat).toBe(false);
@@ -79,11 +89,11 @@ describe("instance settings service", () => {
     ).toBe(false);
   });
 
-  it("defaults enableTaskWatchdogs to false for empty and legacy stored settings", () => {
-    expect(normalizeExperimentalSettings(undefined).enableTaskWatchdogs).toBe(false);
-    expect(normalizeExperimentalSettings({}).enableTaskWatchdogs).toBe(false);
+  it("defaults enableSmokeLab to false for empty and legacy stored settings", () => {
+    expect(normalizeExperimentalSettings(undefined).enableSmokeLab).toBe(false);
+    expect(normalizeExperimentalSettings({}).enableSmokeLab).toBe(false);
     expect(
-      normalizeExperimentalSettings({ enableExperimentalFileViewer: true }).enableTaskWatchdogs,
+      normalizeExperimentalSettings({ enableExternalObjects: true }).enableSmokeLab,
     ).toBe(false);
   });
 
