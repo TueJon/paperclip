@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { activityLog, heartbeatRuns } from "@paperclipai/db";
-import { PLUGIN_EVENT_TYPES, isUuidLike, type PluginEventType } from "@paperclipai/shared";
+import { activityLog, agentApiKeys, companies, heartbeatRuns, issues } from "@paperclipai/db";
+import { isUuidLike, PLUGIN_EVENT_TYPES, type PluginEventType } from "@paperclipai/shared";
 import type { PluginEvent } from "@paperclipai/plugin-sdk";
 import { publishLiveEvent } from "./live-events.js";
 import { redactCurrentUserValue } from "../log-redaction.js";
@@ -66,6 +66,8 @@ export interface LogActivityInput {
   entityId: string;
   agentId?: string | null;
   runId?: string | null;
+  agentApiKeyId?: string | null;
+  issueId?: string | null;
   details?: Record<string, unknown> | null;
 }
 
@@ -88,6 +90,65 @@ async function resolvePersistedRunId(db: Db, runId: string | null | undefined): 
   return row ? runId : null;
 }
 
+function readNonEmptyString(value: unknown) {
+  return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
+}
+
+export async function resolveResponsibleUserIdForActivity(db: Db, input: LogActivityInput) {
+  if (input.actorType === "user") return readNonEmptyString(input.actorId);
+
+  const runId = readNonEmptyString(input.runId);
+  if (runId && isUuidLike(runId)) {
+    const run = await db
+      .select({ responsibleUserId: heartbeatRuns.responsibleUserId })
+      .from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, runId)))
+      .then((rows) => rows[0] ?? null);
+    const runResponsibleUserId = readNonEmptyString(run?.responsibleUserId);
+    if (runResponsibleUserId) return runResponsibleUserId;
+  }
+
+  const issueIdCandidate = readNonEmptyString(input.issueId)
+    ?? (input.entityType === "issue" ? readNonEmptyString(input.entityId) : null);
+  const issueId = isUuidLike(issueIdCandidate) ? issueIdCandidate : null;
+  if (issueId) {
+    const issue = await db
+      .select({
+        responsibleUserId: issues.responsibleUserId,
+        createdByUserId: issues.createdByUserId,
+      })
+      .from(issues)
+      .where(and(eq(issues.companyId, input.companyId), eq(issues.id, issueId)))
+      .then((rows) => rows[0] ?? null);
+    const issueResponsibleUserId = readNonEmptyString(issue?.responsibleUserId)
+      ?? readNonEmptyString(issue?.createdByUserId);
+    if (issueResponsibleUserId) return issueResponsibleUserId;
+  }
+
+  const agentApiKeyId = readNonEmptyString(input.agentApiKeyId);
+  const agentId = readNonEmptyString(input.agentId);
+  if (agentApiKeyId && isUuidLike(agentApiKeyId)) {
+    const apiKey = await db
+      .select({ responsibleUserId: agentApiKeys.responsibleUserId })
+      .from(agentApiKeys)
+      .where(and(
+        eq(agentApiKeys.companyId, input.companyId),
+        eq(agentApiKeys.id, agentApiKeyId),
+        ...(agentId && isUuidLike(agentId) ? [eq(agentApiKeys.agentId, agentId)] : []),
+      ))
+      .then((rows) => rows[0] ?? null);
+    const apiKeyResponsibleUserId = readNonEmptyString(apiKey?.responsibleUserId);
+    if (apiKeyResponsibleUserId) return apiKeyResponsibleUserId;
+  }
+
+  const company = await db
+    .select({ defaultResponsibleUserId: companies.defaultResponsibleUserId })
+    .from(companies)
+    .where(eq(companies.id, input.companyId))
+    .then((rows) => rows[0] ?? null);
+  return readNonEmptyString(company?.defaultResponsibleUserId);
+}
+
 export async function logActivity(db: Db, input: LogActivityInput) {
   const currentUserRedactionOptions = {
     enabled: (await instanceSettingsService(db).getGeneral()).censorUsernameInLogs,
@@ -97,6 +158,7 @@ export async function logActivity(db: Db, input: LogActivityInput) {
     ? redactCurrentUserValue(sanitizedDetails, currentUserRedactionOptions)
     : null;
   const persistedRunId = await resolvePersistedRunId(db, input.runId);
+  const responsibleUserId = await resolveResponsibleUserIdForActivity(db, input);
   await db.insert(activityLog).values({
     companyId: input.companyId,
     actorType: input.actorType,
@@ -106,6 +168,7 @@ export async function logActivity(db: Db, input: LogActivityInput) {
     entityId: input.entityId,
     agentId: input.agentId ?? null,
     runId: persistedRunId,
+    responsibleUserId,
     details: redactedDetails,
   });
 
@@ -120,6 +183,7 @@ export async function logActivity(db: Db, input: LogActivityInput) {
       entityId: input.entityId,
       agentId: input.agentId ?? null,
       runId: input.runId ?? null,
+      responsibleUserId,
       details: redactedDetails,
     },
   });
@@ -139,6 +203,7 @@ export async function logActivity(db: Db, input: LogActivityInput) {
         ...redactedDetails,
         agentId: input.agentId ?? null,
         runId: input.runId ?? null,
+        responsibleUserId,
       },
     };
     publishPluginDomainEvent(event);

@@ -60,7 +60,9 @@ function literalBoardRouteRoots(): string[] {
     .map((path) => path.split("/")[0]!)
     .filter((root) => root !== "*" && !root.startsWith(":"));
 
-  return [...new Set(roots)].sort();
+  // Team Catalog currently emits company-relative navigation paths from its
+  // embedded surface even though it is not registered as a literal App route.
+  return [...new Set([...roots, "teams-catalog"])].sort();
 }
 
 describe("company routes", () => {
@@ -107,6 +109,53 @@ describe("company routes", () => {
     }
     // Already-prefixed paths stay untouched (idempotent — no double prefix).
     expect(applyCompanyPrefix("/TWX/favourites", "TWX")).toBe("/TWX/favourites");
+  });
+  it("rewrites company package paths with the active prefix", () => {
+    expect(applyCompanyPrefix("/company/export", "NEU")).toBe("/NEU/company/export");
+    expect(applyCompanyPrefix("/company/import", "NEU")).toBe("/NEU/company/import");
+    expect(applyCompanyPrefix("/company/settings/cloud-upstream", "NEU")).toBe(
+      "/NEU/company/settings/cloud-upstream",
+    );
+    expect(applyCompanyPrefix("/org", "NEU")).toBe("/NEU/org");
+  });
+
+  it("does not double-apply the company prefix", () => {
+    expect(applyCompanyPrefix("/NEU/company/export", "NEU")).toBe("/NEU/company/export");
+  });
+
+  it("normalizes prefixed company export file URLs for parsing", () => {
+    expect(toCompanyRelativePath("/NEU/company/export/files/agents/ceo/AGENTS.md")).toBe(
+      "/company/export/files/agents/ceo/AGENTS.md",
+    );
+  });
+
+  // Regression for PAP-10257: Team Catalog navigation (auto-select + row/file
+  // clicks) produces company-relative `/teams-catalog/<key>` paths. Without
+  // `teams-catalog` in the board-route allowlist, `extractCompanyPrefixFromPath`
+  // misread the first segment as a company prefix and `useNavigate` skipped the
+  // rewrite, dropping the `/PAP/` prefix and crashing into "Company not found".
+  it("re-prefixes team catalog routes so navigate preserves the company prefix", () => {
+    expect(isBoardPathWithoutPrefix("/teams")).toBe(false);
+    expect(isBoardPathWithoutPrefix("/teams-catalog")).toBe(true);
+    expect(isBoardPathWithoutPrefix("/teams-catalog/core-exec-team")).toBe(true);
+    expect(extractCompanyPrefixFromPath("/teams-catalog/core-exec-team")).toBeNull();
+
+    // Auto-select effect: `/teams-catalog/<first-key>` must gain the `/PAP/` prefix.
+    expect(applyCompanyPrefix("/teams-catalog/core-exec-team", "PAP")).toBe(
+      "/PAP/teams-catalog/core-exec-team",
+    );
+    // File-tree click: nested `/files/<encoded>` path is preserved under the prefix.
+    expect(applyCompanyPrefix("/teams-catalog/core-exec-team/files/TEAM.md", "PAP")).toBe(
+      "/PAP/teams-catalog/core-exec-team/files/TEAM.md",
+    );
+    // Already-prefixed paths are left untouched (idempotent — no double prefix).
+    expect(applyCompanyPrefix("/PAP/teams-catalog/core-exec-team", "PAP")).toBe(
+      "/PAP/teams-catalog/core-exec-team",
+    );
+    // Round-trips back to a company-relative path.
+    expect(toCompanyRelativePath("/PAP/teams-catalog/core-exec-team")).toBe(
+      "/teams-catalog/core-exec-team",
+    );
   });
 
   it("keeps the board-route allowlist exactly aligned with literal company routes", () => {
@@ -159,6 +208,16 @@ describe("company routes", () => {
     expect(extractCompanyPrefixFromPath("/artifacts")).toBeNull();
     expect(applyCompanyPrefix("/artifacts", "PAP")).toBe("/PAP/artifacts");
     expect(toCompanyRelativePath("/PAP/artifacts")).toBe("/artifacts");
+  });
+
+  it("treats /tools routes as board routes that need a company prefix", () => {
+    expect(isBoardPathWithoutPrefix("/tools")).toBe(true);
+    expect(isBoardPathWithoutPrefix("/tools/runtime")).toBe(true);
+    expect(extractCompanyPrefixFromPath("/tools")).toBeNull();
+    expect(applyCompanyPrefix("/tools", "PAP")).toBe("/PAP/tools");
+    expect(applyCompanyPrefix("/tools/runtime", "PAP")).toBe("/PAP/tools/runtime");
+    expect(applyCompanyPrefix("/PAP/tools/runtime", "PAP")).toBe("/PAP/tools/runtime");
+    expect(toCompanyRelativePath("/PAP/tools/runtime")).toBe("/tools/runtime");
   });
 
   it("recognizes Decisions without retaining the legacy attention route", () => {
