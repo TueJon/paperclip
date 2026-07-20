@@ -30,8 +30,11 @@ jobs:
     if: >-
       github.event_name == 'workflow_dispatch' ||
       (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'storybook-visual'))
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, paperclip-ci]
     timeout-minutes: 35
+    concurrency:
+      group: paperclip-browser-vd-fw
+      cancel-in-progress: false
 
     steps:
       - name: Checkout repository
@@ -41,18 +44,18 @@ jobs:
         uses: pnpm/action-setup@v6
         with:
           version: 9.15.4
+          dest: ${{ runner.temp }}/setup-pnpm
 
       - name: Setup Node.js
         uses: actions/setup-node@v6
         with:
           node-version: 24
-          cache: pnpm
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Install Playwright Chromium
-        run: npx playwright install --with-deps chromium
+      - name: Verify runner Chrome
+        run: google-chrome --version
 
       - name: Cache Storybook visual baseline archive
         uses: actions/cache@v6
@@ -71,10 +74,14 @@ jobs:
 
       - name: Run Storybook visual tests
         if: ${{ github.event.inputs.update_snapshots != 'true' }}
+        env:
+          PAPERCLIP_PLAYWRIGHT_CHANNEL: chrome
         run: npx playwright test --config tests/storybook-visual/playwright.config.ts
 
       - name: Generate updated snapshots for review
         if: ${{ github.event.inputs.update_snapshots == 'true' }}
+        env:
+          PAPERCLIP_PLAYWRIGHT_CHANNEL: chrome
         run: npx playwright test --config tests/storybook-visual/playwright.config.ts --update-snapshots
 
       - name: Pack updated baseline review bundle
@@ -100,3 +107,11 @@ jobs:
           path: tests/storybook-visual/baseline-review/snapshots.tgz
           retention-days: 30
           if-no-files-found: error
+
+      - name: Remove runner test artifacts
+        if: always()
+        run: |
+          rm -rf -- \
+            "$GITHUB_WORKSPACE/test-results" \
+            "$GITHUB_WORKSPACE/tests/storybook-visual/playwright-report" \
+            "$GITHUB_WORKSPACE/tests/storybook-visual/test-results"

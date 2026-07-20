@@ -3,6 +3,9 @@ import { fileURLToPath } from "node:url";
 import { defineConfig } from "@playwright/test";
 
 const testDir = dirname(fileURLToPath(import.meta.url));
+const port = Number(process.env.STORYBOOK_VISUAL_PORT ?? 6106);
+const baseURL = `http://localhost:${port}`;
+const playwrightChannel = process.env.PAPERCLIP_PLAYWRIGHT_CHANNEL;
 const snapshotDir = process.env.STORYBOOK_VISUAL_SNAPSHOT_DIR
   ? isAbsolute(process.env.STORYBOOK_VISUAL_SNAPSHOT_DIR)
     ? process.env.STORYBOOK_VISUAL_SNAPSHOT_DIR
@@ -36,12 +39,13 @@ export default defineConfig({
     // JS-driven tickers/timers key off prefers-reduced-motion for
     // deterministic captures (CSS animations are already disabled).
     reducedMotion: "reduce",
-    baseURL: "http://localhost:6106",
+    baseURL,
+    ...(playwrightChannel ? { channel: playwrightChannel } : {}),
   },
   webServer: {
-    command: "node ../../scripts/serve-storybook-static.mjs --port 6106",
-    url: "http://localhost:6106/index.json",
-    reuseExistingServer: true,
+    command: `node ../../scripts/serve-storybook-static.mjs --port ${port}`,
+    url: `${baseURL}/index.json`,
+    reuseExistingServer: false,
     timeout: 30_000,
   },
 });

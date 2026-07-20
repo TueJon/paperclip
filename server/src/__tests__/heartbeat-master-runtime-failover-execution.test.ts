@@ -1,12 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import {
-  activityLog,
   agentRuntimeState,
-  agentWakeupRequests,
   agents,
-  companySkills,
   companies,
   createDb,
   heartbeatRunEvents,
@@ -86,20 +83,12 @@ describeEmbeddedPostgres("heartbeat master runtime failover execution", () => {
   afterEach(async () => {
     adapterExecute.mockClear();
     requestedAdapterTypes.length = 0;
-    await db.delete(activityLog);
-    await vi.waitFor(async () => {
-      await db.delete(heartbeatRunEvents);
-      await db.update(activityLog).set({ runId: null });
-      await db.delete(issueComments);
-      await db.delete(heartbeatRuns);
-    }, { timeout: 2_000, interval: 50 });
-    await db.delete(activityLog);
-    await db.delete(agentWakeupRequests);
-    await db.delete(issues);
-    await db.delete(agentRuntimeState);
-    await db.delete(agents);
-    await db.delete(companySkills);
-    await db.delete(companies);
+    const heartbeat = heartbeatService(db);
+    const runIds = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns);
+    await Promise.all(
+      runIds.map(({ id }) => heartbeat.waitForRunExecutionDrain(id, { timeoutMs: 5_000 })),
+    );
+    await db.execute(sql.raw(`TRUNCATE TABLE "companies" CASCADE`));
     await db.delete(instanceSettings);
   });
 
