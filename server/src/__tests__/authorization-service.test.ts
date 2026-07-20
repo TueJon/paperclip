@@ -2076,6 +2076,45 @@ describeEmbeddedPostgres("authorization service", () => {
     });
   });
 
+  it("allows manager comments and only explicitly scoped reopen handbacks for managed assignees", async () => {
+    const company = await createCompany(db, "ManagerIssueCoordination");
+    const manager = await createAgent(db, company.id, { role: "cto" });
+    const report = await createAgent(db, company.id, { reportsTo: manager.id });
+    const peer = await createAgent(db, company.id);
+    const issue = await createIssue(db, company.id, { assigneeAgentId: report.id });
+    const authz = authorizationService(db);
+    const resource = {
+      type: "issue" as const,
+      companyId: company.id,
+      issueId: issue.id,
+      assigneeAgentId: report.id,
+      status: "done",
+    };
+
+    await expect(authz.decide({
+      actor: { type: "agent", agentId: manager.id, companyId: company.id, source: "agent_jwt" },
+      action: "issue:comment",
+      resource,
+    })).resolves.toMatchObject({ allowed: true, reason: "allow_manager_chain" });
+    await expect(authz.decide({
+      actor: { type: "agent", agentId: manager.id, companyId: company.id, source: "agent_jwt" },
+      action: "issue:mutate",
+      resource,
+    })).resolves.toMatchObject({ allowed: false, reason: "deny_missing_grant" });
+    await expect(authz.decide({
+      actor: { type: "agent", agentId: manager.id, companyId: company.id, source: "agent_jwt" },
+      action: "issue:mutate",
+      resource,
+      scope: { managerReopenHandback: true },
+    })).resolves.toMatchObject({ allowed: true, reason: "allow_manager_chain" });
+    await expect(authz.decide({
+      actor: { type: "agent", agentId: peer.id, companyId: company.id, source: "agent_jwt" },
+      action: "issue:mutate",
+      resource,
+      scope: { managerReopenHandback: true },
+    })).resolves.toMatchObject({ allowed: false, reason: "deny_missing_grant" });
+  });
+
   it("denies active-checkout management outside the CEO caller company scope", async () => {
     const sourceCompany = await createCompany(db, "CheckoutSource");
     const targetCompany = await createCompany(db, "CheckoutTarget");

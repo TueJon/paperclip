@@ -3396,6 +3396,7 @@ export function issueRoutes(
       status: string;
     },
     action: "issue:comment" | "issue:read" | "issue:mutate",
+    additionalScope: Record<string, unknown> | null = null,
   ) {
     return access.decide({
       actor: req.actor,
@@ -3416,6 +3417,7 @@ export function issueRoutes(
         parentIssueId: issue.parentId,
         assigneeAgentId: issue.assigneeAgentId,
         assigneeUserId: issue.assigneeUserId,
+        ...(additionalScope ?? {}),
       },
     });
   }
@@ -3477,6 +3479,22 @@ export function issueRoutes(
       if (await findRevokedCheckoutRunGrace(req, issue)) {
         return REVOKED_RUN_COMMENT_GRACE_DECISION;
       }
+      if (
+        boundaryDecision.reason === "deny_missing_grant" &&
+        await respondWithCapturedDeniedPeerWrite(req, res, issue, {
+          commentBody: typeof req.body?.body === "string" ? req.body.body : null,
+          requestedChanges: {
+            reopen: req.body?.reopen === true ? true : undefined,
+            resume: req.body?.resume === true ? true : undefined,
+            interrupt: req.body?.interrupt === true ? true : undefined,
+          },
+        }, {
+          status: 403,
+          error: "Issue is outside this actor's authorization boundary",
+        })
+      ) {
+        return false;
+      }
       res.status(403).json({ error: "Issue is outside this actor's authorization boundary" });
       return false;
     }
@@ -3494,6 +3512,10 @@ export function issueRoutes(
 
   function isDelegatedAncestorCommentDecision(decision: IssueCommentAccessDecision) {
     return decision !== true && decision.reason === "allow_delegated_ancestor_comment";
+  }
+
+  function isManagerChainDecision(decision: IssueCommentAccessDecision) {
+    return decision !== true && decision.reason === "allow_manager_chain";
   }
 
   function isRevokedRunCommentGraceDecision(decision: IssueCommentAccessDecision) {
@@ -3597,6 +3619,121 @@ export function issueRoutes(
     return true;
   }
 
+  async function captureDeniedPeerAgentIssueWrite(input: {
+    issue: { id: string; companyId: string };
+    actor: { agentId: string; runId: string };
+    capture: { commentBody: string | null; requestedChanges: Record<string, unknown> };
+  }) {
+    const truncateText = (value: string, max: number) => (value.length > max ? `${value.slice(0, max - 1)}…` : value);
+    const deniedWriteFingerprint = createHash("sha256")
+      .update(JSON.stringify(input.capture.requestedChanges))
+      .digest("base64url")
+      .slice(0, 16);
+    const body = input.capture.commentBody?.trim()
+      ? input.capture.commentBody
+      : "This run attempted a peer-agent issue write outside its authorization grant; the requested mutation was rejected.";
+    const recentComments = await svc.listComments(input.issue.id, {
+      afterCommentId: null,
+      order: "desc",
+      limit: 20,
+    });
+    const hasFingerprint = (metadata: unknown) => {
+      if (!metadata || typeof metadata !== "object") return false;
+      const sections = (metadata as { sections?: unknown }).sections;
+      if (!Array.isArray(sections)) return false;
+      return sections.some((section) => {
+        if (!section || typeof section !== "object") return false;
+        const rows = (section as { rows?: unknown }).rows;
+        return Array.isArray(rows) && rows.some((row) =>
+          !!row &&
+          typeof row === "object" &&
+          (row as { label?: unknown }).label === "Denied write fingerprint" &&
+          (row as { value?: unknown }).value === deniedWriteFingerprint,
+        );
+      });
+    };
+    const duplicate = (recentComments ?? []).find(
+      (comment: { createdByRunId?: string | null; body?: string; metadata?: unknown }) =>
+        comment.createdByRunId === input.actor.runId &&
+        comment.body === body &&
+        hasFingerprint(comment.metadata),
+    );
+    if (duplicate) return { commentId: duplicate.id as string, deduped: true };
+
+    const changeRows = Object.entries(input.capture.requestedChanges)
+      .filter(([, value]) => value !== undefined)
+      .slice(0, 20)
+      .map(([field, value]) => ({
+        type: "key_value" as const,
+        label: truncateText(field, 120),
+        value: truncateText(typeof value === "string" && value.trim() ? value : JSON.stringify(value) ?? "null", 2000),
+      }));
+    const comment = await svc.addComment(
+      input.issue.id,
+      body,
+      { agentId: input.actor.agentId, runId: input.actor.runId },
+      {
+        presentation: {
+          kind: "system_notice",
+          tone: "warning",
+          title: "Preserved denied peer-agent write",
+          detailsDefaultOpen: false,
+        },
+        metadata: {
+          version: 1,
+          sourceRunId: input.actor.runId,
+          sections: [
+            {
+              title: "Rejected peer-agent issue write",
+              rows: [
+                { type: "run_link" as const, runId: input.actor.runId, title: "Originating run" },
+                { type: "key_value" as const, label: "Denied write fingerprint", value: deniedWriteFingerprint },
+                ...changeRows,
+              ],
+            },
+          ],
+        },
+      },
+    );
+    return { commentId: comment.id as string, deduped: false };
+  }
+
+  async function respondWithCapturedDeniedPeerWrite(
+    req: Request,
+    res: Response,
+    issue: { id: string; companyId: string; assigneeAgentId: string | null },
+    capture: { commentBody: string | null; requestedChanges: Record<string, unknown> } | undefined,
+    failure: { status: number; error: string; details?: Record<string, unknown> },
+  ) {
+    if (
+      !capture ||
+      req.actor.type !== "agent" ||
+      !req.actor.agentId ||
+      !req.actor.runId?.trim() ||
+      req.actor.companyId !== issue.companyId ||
+      !issue.assigneeAgentId ||
+      issue.assigneeAgentId === req.actor.agentId
+    ) {
+      return false;
+    }
+    const preserved = await captureDeniedPeerAgentIssueWrite({
+      issue,
+      actor: { agentId: req.actor.agentId, runId: req.actor.runId.trim() },
+      capture,
+    });
+    res.status(failure.status).json({
+      error: failure.error,
+      details: {
+        ...(failure.details ?? {}),
+        deniedPeerWrite: true,
+        preservedCommentId: preserved.commentId,
+        preservedCommentDeduped: preserved.deduped,
+        hint: "The requested peer issue mutation was rejected, but its comment/work report was preserved for the assignee.",
+      },
+    });
+    return true;
+  }
+
   async function filterIssuesForActor<T extends Parameters<typeof decideIssueAccess>[1]>(req: Request, rows: T[]) {
     const decisions = await Promise.all(rows.map((issue) => decideIssueAccess(req, issue, "issue:read")));
     return rows.filter((_, index) => decisions[index]?.allowed);
@@ -3646,6 +3783,7 @@ export function issueRoutes(
     },
     options: {
       allowCheckoutManagerBoundaryOverride?: boolean;
+      managerReopenHandback?: boolean;
       // Provided by the issue PATCH route: when the denial hits a run whose
       // checkout was revoked by a mid-run reassignment, preserve the rejected
       // write's comment/work report on the issue instead of discarding it
@@ -3685,7 +3823,9 @@ export function issueRoutes(
       }
       return assertFreshTaskWatchdogSourceMutation(res, watchdogScope, issue);
     }
-    const boundaryDecision = await decideIssueAccess(req, issue, "issue:mutate");
+    const boundaryDecision = await decideIssueAccess(req, issue, "issue:mutate", {
+      managerReopenHandback: options.managerReopenHandback === true,
+    });
     let hasCheckoutManagementOverride = false;
     if (!boundaryDecision.allowed) {
       hasCheckoutManagementOverride = options.allowCheckoutManagerBoundaryOverride === true &&
@@ -3694,6 +3834,15 @@ export function issueRoutes(
       if (!hasCheckoutManagementOverride) {
         if (
           await respondWithCapturedRevokedRunWrite(req, res, issue, options.captureRevokedRunWrite, {
+            status: 403,
+            error: "Issue is outside this actor's authorization boundary",
+          })
+        ) {
+          return false;
+        }
+        if (
+          boundaryDecision.reason === "deny_missing_grant" &&
+          await respondWithCapturedDeniedPeerWrite(req, res, issue, options.captureRevokedRunWrite, {
             status: 403,
             error: "Issue is outside this actor's authorization boundary",
           })
@@ -3738,6 +3887,9 @@ export function issueRoutes(
       if (await respondWithCapturedRevokedRunWrite(req, res, issue, options.captureRevokedRunWrite, denial)) {
         return false;
       }
+      if (await respondWithCapturedDeniedPeerWrite(req, res, issue, options.captureRevokedRunWrite, denial)) {
+        return false;
+      }
       res.status(denial.status).json({ error: denial.error, details: denial.details });
       return false;
     }
@@ -3780,6 +3932,23 @@ export function issueRoutes(
       record.assigneeUserId.trim().length > 0 &&
       record.status === "in_review"
     );
+  }
+
+  function isManagerReopenHandbackRequest(
+    issue: { status: string; assigneeAgentId: string | null },
+    body: unknown,
+  ) {
+    if (!isClosedIssueStatus(issue.status) || !issue.assigneeAgentId || !body || typeof body !== "object" || Array.isArray(body)) {
+      return false;
+    }
+    const record = body as Record<string, unknown>;
+    const allowedKeys = new Set(["assigneeAgentId", "status", "comment", "reopen", "resume"]);
+    if (Object.keys(record).some((key) => !allowedKeys.has(key))) return false;
+    if (record.reopen !== true && record.resume !== true) return false;
+    if (typeof record.comment !== "string" || record.comment.trim().length === 0) return false;
+    if (record.status !== undefined && record.status !== "todo") return false;
+    if (record.assigneeAgentId !== undefined && record.assigneeAgentId !== issue.assigneeAgentId) return false;
+    return true;
   }
 
   async function assertFreshTaskWatchdogSourceMutation(
@@ -7997,9 +8166,14 @@ export function issueRoutes(
     if (
       !(await assertAgentIssueMutationAllowed(req, res, existing, {
         allowCheckoutManagerBoundaryOverride: isHumanReviewRoutingCorrectionRequest(req.body),
+        managerReopenHandback: isManagerReopenHandbackRequest(existing, req.body),
         captureRevokedRunWrite: {
           commentBody: typeof capturableCommentBody === "string" ? capturableCommentBody : null,
-          requestedChanges: capturableUpdateFields,
+          requestedChanges: {
+            ...capturableUpdateFields,
+            reopen: _capturableReopen,
+            resume: _capturableResume,
+          },
         },
       }))
     ) return;
@@ -10086,6 +10260,7 @@ export function issueRoutes(
       !resumeRequested &&
       (isIssueMentionGrantDecision(commentAccessDecision) ||
         isDelegatedAncestorCommentDecision(commentAccessDecision) ||
+        isManagerChainDecision(commentAccessDecision) ||
         isRevokedRunCommentGraceDecision(commentAccessDecision));
     const effectiveReopenRequested = scopedPeerAgentCommentOnly ? false : reopenRequested;
     const effectiveResumeRequested = scopedPeerAgentCommentOnly ? false : resumeRequested;
@@ -10096,7 +10271,20 @@ export function issueRoutes(
       issue.assigneeAgentId !== req.actor.agentId &&
       !scopedPeerAgentCommentOnly
     ) {
-      if (!(await assertAgentIssueMutationAllowed(req, res, issue))) return;
+      if (!(await assertAgentIssueMutationAllowed(req, res, issue, {
+        managerReopenHandback: isManagerReopenHandbackRequest(issue, {
+          comment: req.body.body,
+          reopen: reopenRequested,
+          resume: resumeRequested,
+        }),
+        captureRevokedRunWrite: {
+          commentBody: typeof req.body.body === "string" ? req.body.body : null,
+          requestedChanges: {
+            reopen: reopenRequested ? true : undefined,
+            resume: resumeRequested ? true : undefined,
+          },
+        },
+      }))) return;
     }
     if (effectiveResumeRequested === true && !(await assertExplicitResumeIntentAllowed(req, res, issue))) return;
     if (effectiveResumeRequested !== true && effectiveReopenRequested === true && req.actor.type === "agent") {

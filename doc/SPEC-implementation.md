@@ -522,6 +522,8 @@ Detailed ownership, execution, blocker, active-run watchdog, crash-recovery, and
 - Agent key scope:
   - read org/task/company context for own company
   - read/write own assigned tasks and comments
+  - managers may append comments to issues assigned inside their reporting subtree
+  - managers may reopen a closed issue for its existing managed assignee only through an explicit, commented reopen/resume handback; this does not grant arbitrary peer-issue mutation
   - append comments to an assigned task's ancestors from that task's authenticated run; this does not grant ancestor mutation or reopen authority
   - create tasks/comments for delegation
   - report heartbeat status
@@ -530,6 +532,8 @@ Detailed ownership, execution, blocker, active-run watchdog, crash-recovery, and
   - bypass approval gates
   - modify company-wide budgets directly
   - mutate auth/keys
+
+Denied same-company peer writes from authenticated runs remain denied at the HTTP boundary. When the denial is a missing peer grant rather than a company or low-trust boundary, Paperclip preserves the attempted comment/work report and rejected field summary as a warning system-notice comment attributed to the originating agent/run. Identical retries are deduplicated by run and denied-write fingerprint.
 
 ## 9.3 Permission Matrix (V1)
 
