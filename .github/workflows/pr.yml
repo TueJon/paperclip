@@ -13,6 +13,11 @@ jobs:
   policy:
     runs-on: [self-hosted, Linux, X64, paperclip-ci]
     timeout-minutes: 5
+    # PR jobs may execute concurrently. Keep both pnpm's executable destination
+    # and content-addressed store in the runner's temporary directory so one job
+    # cannot mutate another job's installation or store while it is in use.
+    env:
+      NPM_CONFIG_STORE_DIR: ${{ runner.temp }}/pnpm-store/${{ github.run_id }}-${{ github.run_attempt }}-policy
     outputs:
       lockfile_regenerated: ${{ steps.regen_lockfile.outputs.regenerated }}
 
@@ -43,7 +48,7 @@ jobs:
         uses: pnpm/action-setup@v6
         with:
           version: 9.15.4
-          dest: ${{ runner.temp }}/setup-pnpm
+          dest: ${{ runner.temp }}/setup-pnpm/${{ github.run_id }}-${{ github.run_attempt }}-policy
           run_install: false
 
       - name: Setup Node.js
@@ -68,6 +73,9 @@ jobs:
 
       - name: Test standalone package build concurrency
         run: node --test ./scripts/__tests__/build-standalone-concurrency.test.mjs
+
+      - name: Test PR pnpm setup isolation
+        run: node --test ./scripts/__tests__/pr-workflow-pnpm-isolation.test.mjs
 
       - name: Test commitperclip quality-gate scripts
         run: node --test './.github/scripts/tests/*.test.mjs'
@@ -111,6 +119,8 @@ jobs:
     needs: [policy]
     runs-on: [self-hosted, Linux, X64, paperclip-ci]
     timeout-minutes: 20
+    env:
+      NPM_CONFIG_STORE_DIR: ${{ runner.temp }}/pnpm-store/${{ github.run_id }}-${{ github.run_attempt }}-typecheck-release-registry
 
     steps:
       - name: Checkout repository
@@ -120,7 +130,8 @@ jobs:
         uses: pnpm/action-setup@v6
         with:
           version: 9.15.4
-          dest: ${{ runner.temp }}/setup-pnpm
+          dest: ${{ runner.temp }}/setup-pnpm/${{ github.run_id }}-${{ github.run_attempt }}-typecheck-release-registry
+          run_install: false
 
       - name: Restore regenerated PR lockfile (if policy uploaded one)
         # Only the manifest-changing path uploads pr-lockfile (policy job,
@@ -155,6 +166,8 @@ jobs:
     needs: [policy]
     runs-on: [self-hosted, Linux, X64, paperclip-ci]
     timeout-minutes: 20
+    env:
+      NPM_CONFIG_STORE_DIR: ${{ runner.temp }}/pnpm-store/${{ github.run_id }}-${{ github.run_attempt }}-general-tests-${{ matrix.group }}-${{ matrix.shard_index || 'full' }}
     strategy:
       fail-fast: false
       matrix:
@@ -187,7 +200,8 @@ jobs:
         uses: pnpm/action-setup@v6
         with:
           version: 9.15.4
-          dest: ${{ runner.temp }}/setup-pnpm
+          dest: ${{ runner.temp }}/setup-pnpm/${{ github.run_id }}-${{ github.run_attempt }}-general-tests-${{ matrix.group }}-${{ matrix.shard_index || 'full' }}
+          run_install: false
 
       - name: Restore regenerated PR lockfile (if policy uploaded one)
         # Only the manifest-changing path uploads pr-lockfile (policy job,
@@ -244,6 +258,8 @@ jobs:
     needs: [policy]
     runs-on: [self-hosted, Linux, X64, paperclip-ci]
     timeout-minutes: 20
+    env:
+      NPM_CONFIG_STORE_DIR: ${{ runner.temp }}/pnpm-store/${{ github.run_id }}-${{ github.run_attempt }}-build
 
     steps:
       - name: Checkout repository
@@ -253,7 +269,8 @@ jobs:
         uses: pnpm/action-setup@v6
         with:
           version: 9.15.4
-          dest: ${{ runner.temp }}/setup-pnpm
+          dest: ${{ runner.temp }}/setup-pnpm/${{ github.run_id }}-${{ github.run_attempt }}-build
+          run_install: false
 
       - name: Restore regenerated PR lockfile (if policy uploaded one)
         # Only the manifest-changing path uploads pr-lockfile (policy job,
@@ -285,6 +302,8 @@ jobs:
     needs: [policy]
     runs-on: [self-hosted, Linux, X64, paperclip-ci]
     timeout-minutes: 20
+    env:
+      NPM_CONFIG_STORE_DIR: ${{ runner.temp }}/pnpm-store/${{ github.run_id }}-${{ github.run_attempt }}-serialized-server-${{ matrix.shard_index }}
     strategy:
       fail-fast: false
       matrix:
@@ -310,7 +329,8 @@ jobs:
         uses: pnpm/action-setup@v6
         with:
           version: 9.15.4
-          dest: ${{ runner.temp }}/setup-pnpm
+          dest: ${{ runner.temp }}/setup-pnpm/${{ github.run_id }}-${{ github.run_attempt }}-serialized-server-${{ matrix.shard_index }}
+          run_install: false
 
       - name: Restore regenerated PR lockfile (if policy uploaded one)
         # Only the manifest-changing path uploads pr-lockfile (policy job,
@@ -342,6 +362,8 @@ jobs:
     needs: [policy]
     runs-on: [self-hosted, Linux, X64, paperclip-ci]
     timeout-minutes: 20
+    env:
+      NPM_CONFIG_STORE_DIR: ${{ runner.temp }}/pnpm-store/${{ github.run_id }}-${{ github.run_attempt }}-canary-dry-run
 
     steps:
       - name: Checkout repository
@@ -351,7 +373,8 @@ jobs:
         uses: pnpm/action-setup@v6
         with:
           version: 9.15.4
-          dest: ${{ runner.temp }}/setup-pnpm
+          dest: ${{ runner.temp }}/setup-pnpm/${{ github.run_id }}-${{ github.run_attempt }}-canary-dry-run
+          run_install: false
 
       - name: Restore regenerated PR lockfile (if policy uploaded one)
         # Only the manifest-changing path uploads pr-lockfile (policy job,
@@ -406,6 +429,8 @@ jobs:
     concurrency:
       group: paperclip-browser-vd-fw
       cancel-in-progress: false
+    env:
+      NPM_CONFIG_STORE_DIR: ${{ runner.temp }}/pnpm-store/${{ github.run_id }}-${{ github.run_attempt }}-e2e
 
     steps:
       - name: Checkout repository
@@ -415,7 +440,8 @@ jobs:
         uses: pnpm/action-setup@v6
         with:
           version: 9.15.4
-          dest: ${{ runner.temp }}/setup-pnpm
+          dest: ${{ runner.temp }}/setup-pnpm/${{ github.run_id }}-${{ github.run_attempt }}-e2e
+          run_install: false
 
       - name: Restore regenerated PR lockfile (if policy uploaded one)
         # Only the manifest-changing path uploads pr-lockfile (policy job,
