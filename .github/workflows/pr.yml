@@ -16,8 +16,6 @@ jobs:
     # PR jobs may execute concurrently. Keep both pnpm's executable destination
     # and content-addressed store in the runner's temporary directory so one job
     # cannot mutate another job's installation or store while it is in use.
-    env:
-      NPM_CONFIG_STORE_DIR: ${{ runner.temp }}/pnpm-store/${{ github.run_id }}-${{ github.run_attempt }}-policy
     outputs:
       lockfile_regenerated: ${{ steps.regen_lockfile.outputs.regenerated }}
 
@@ -26,6 +24,9 @@ jobs:
         uses: actions/checkout@v7
         with:
           fetch-depth: 0
+
+      - name: Configure isolated pnpm store
+        run: echo "NPM_CONFIG_STORE_DIR=$RUNNER_TEMP/pnpm-store/$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-policy" >> "$GITHUB_ENV"
 
       - name: Block manual lockfile edits
         # manual-sync/* branches merge upstream/master wholesale and must carry
@@ -119,12 +120,12 @@ jobs:
     needs: [policy]
     runs-on: [self-hosted, Linux, X64, paperclip-ci]
     timeout-minutes: 20
-    env:
-      NPM_CONFIG_STORE_DIR: ${{ runner.temp }}/pnpm-store/${{ github.run_id }}-${{ github.run_attempt }}-typecheck-release-registry
-
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+
+      - name: Configure isolated pnpm store
+        run: echo "NPM_CONFIG_STORE_DIR=$RUNNER_TEMP/pnpm-store/$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-typecheck-release-registry" >> "$GITHUB_ENV"
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v6
@@ -166,8 +167,6 @@ jobs:
     needs: [policy]
     runs-on: [self-hosted, Linux, X64, paperclip-ci]
     timeout-minutes: 20
-    env:
-      NPM_CONFIG_STORE_DIR: ${{ runner.temp }}/pnpm-store/${{ github.run_id }}-${{ github.run_attempt }}-general-tests-${{ matrix.group }}-${{ matrix.shard_index || 'full' }}
     strategy:
       fail-fast: false
       matrix:
@@ -195,6 +194,9 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+
+      - name: Configure isolated pnpm store
+        run: echo "NPM_CONFIG_STORE_DIR=$RUNNER_TEMP/pnpm-store/$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-general-tests-${{ matrix.group }}-${{ matrix.shard_index || 'full' }}" >> "$GITHUB_ENV"
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v6
@@ -258,12 +260,12 @@ jobs:
     needs: [policy]
     runs-on: [self-hosted, Linux, X64, paperclip-ci]
     timeout-minutes: 20
-    env:
-      NPM_CONFIG_STORE_DIR: ${{ runner.temp }}/pnpm-store/${{ github.run_id }}-${{ github.run_attempt }}-build
-
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+
+      - name: Configure isolated pnpm store
+        run: echo "NPM_CONFIG_STORE_DIR=$RUNNER_TEMP/pnpm-store/$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-build" >> "$GITHUB_ENV"
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v6
@@ -302,8 +304,6 @@ jobs:
     needs: [policy]
     runs-on: [self-hosted, Linux, X64, paperclip-ci]
     timeout-minutes: 20
-    env:
-      NPM_CONFIG_STORE_DIR: ${{ runner.temp }}/pnpm-store/${{ github.run_id }}-${{ github.run_attempt }}-serialized-server-${{ matrix.shard_index }}
     strategy:
       fail-fast: false
       matrix:
@@ -324,6 +324,9 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+
+      - name: Configure isolated pnpm store
+        run: echo "NPM_CONFIG_STORE_DIR=$RUNNER_TEMP/pnpm-store/$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-serialized-server-${{ matrix.shard_index }}" >> "$GITHUB_ENV"
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v6
@@ -362,12 +365,12 @@ jobs:
     needs: [policy]
     runs-on: [self-hosted, Linux, X64, paperclip-ci]
     timeout-minutes: 20
-    env:
-      NPM_CONFIG_STORE_DIR: ${{ runner.temp }}/pnpm-store/${{ github.run_id }}-${{ github.run_attempt }}-canary-dry-run
-
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+
+      - name: Configure isolated pnpm store
+        run: echo "NPM_CONFIG_STORE_DIR=$RUNNER_TEMP/pnpm-store/$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-canary-dry-run" >> "$GITHUB_ENV"
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v6
@@ -429,12 +432,12 @@ jobs:
     concurrency:
       group: paperclip-browser-vd-fw
       cancel-in-progress: false
-    env:
-      NPM_CONFIG_STORE_DIR: ${{ runner.temp }}/pnpm-store/${{ github.run_id }}-${{ github.run_attempt }}-e2e
-
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+
+      - name: Configure isolated pnpm store
+        run: echo "NPM_CONFIG_STORE_DIR=$RUNNER_TEMP/pnpm-store/$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-e2e" >> "$GITHUB_ENV"
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v6
