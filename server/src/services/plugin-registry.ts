@@ -280,6 +280,13 @@ export function pluginRegistryService(db: Db) {
 
     // ----- Config ---------------------------------------------------------
 
+    /** Retrieve all company-scoped configuration rows for a plugin. */
+    listConfigs: (pluginId: string) =>
+      db
+        .select()
+        .from(pluginConfig)
+        .where(eq(pluginConfig.pluginId, pluginId)),
+
     /** Retrieve a plugin's company-scoped configuration. */
     getConfig: (pluginId: string, companyId: string) =>
       db

@@ -104,6 +104,17 @@ export interface HostServices {
       params: WorkerToHostMethods["config.get"][0],
       context?: WorkerHostCallContext,
     ): Promise<Record<string, unknown>>;
+    /**
+     * Optional host fallback for legacy worker SDKs that call `config.get`
+     * without a companyId outside any invocation scope (e.g. from `setup()`
+     * during worker initialize). Must return the plugin's configuration only
+     * when it is unambiguous across companies (identical rows, or `{}` when
+     * the plugin has no configuration), and `null` otherwise — a `null`
+     * result keeps the strict company-scope denial.
+     */
+    getLegacyUnscoped?(
+      context?: WorkerHostCallContext,
+    ): Promise<Record<string, unknown> | null>;
   };
 
   /** Provides trusted company-scoped local folder helpers. */
@@ -724,10 +735,45 @@ export function createHostClientHandlers(
   // Build the complete handler map
   // -------------------------------------------------------------------------
 
+  // Legacy worker SDKs (pre company-scoped config) call `config.get` with no
+  // companyId and no invocation scope — most notably from `setup()` during
+  // worker initialize, where no host invocation is active. Such calls carry an
+  // empty call context: any scope signal (an invocation scope, inferred
+  // scopes, or an invalid-scope marker) means the call is NOT the legacy case
+  // and keeps the strict denial.
+  function isLegacyUnscopedCall(
+    method: WorkerToHostMethodName,
+    params: unknown,
+    context?: WorkerHostCallContext,
+  ): boolean {
+    if (requestedCompanyScope(method, params).kind !== "none") return false;
+    if (!context) return true;
+    return (
+      !context.invalidInvocationScope &&
+      !context.invocationScope &&
+      !context.inferredAllCompanyScope &&
+      !(context.inferredCompanyScopes && context.inferredCompanyScopes.length > 0)
+    );
+  }
+
   return {
     // Config
     "config.get": gated("config.get", async (params, context) => {
-      const companyId = resolveRequiredCompanyId("config.get", params, context);
+      let companyId: string;
+      try {
+        companyId = resolveRequiredCompanyId("config.get", params, context);
+      } catch (error) {
+        if (
+          !(error instanceof InvocationScopeDeniedError) ||
+          !services.config.getLegacyUnscoped ||
+          !isLegacyUnscopedCall("config.get", params, context)
+        ) {
+          throw error;
+        }
+        const legacyConfig = await services.config.getLegacyUnscoped(context);
+        if (legacyConfig === null) throw error;
+        return legacyConfig;
+      }
       return services.config.get({ ...params, companyId }, context);
     }),
 

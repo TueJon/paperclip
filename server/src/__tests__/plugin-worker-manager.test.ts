@@ -680,6 +680,57 @@ describe("plugin host company context guards", () => {
     expect(secretsResolve).not.toHaveBeenCalled();
   });
 
+  it("serves legacy unscoped config.get through the host fallback when provided", async () => {
+    const configGet = vi.fn(async () => ({ scoped: "unreachable" }));
+    const getLegacyUnscoped = vi.fn(async () => ({ telegramBotToken: "token" }));
+    const handlers = createHostClientHandlers({
+      pluginId: "test.plugin",
+      capabilities: [],
+      services: {
+        config: { get: configGet, getLegacyUnscoped },
+      } as unknown as HostServices,
+    });
+
+    await expect(handlers["config.get"]({})).resolves.toEqual({ telegramBotToken: "token" });
+    expect(getLegacyUnscoped).toHaveBeenCalledTimes(1);
+    expect(configGet).not.toHaveBeenCalled();
+
+    // An explicit companyId without a host-issued scope is NOT the legacy
+    // shape and stays denied even with the fallback installed.
+    await expect(handlers["config.get"]({ companyId: "company-1" })).rejects.toMatchObject({
+      name: "InvocationScopeDeniedError",
+      message: expect.stringContaining("company context is required"),
+    });
+
+    // Any scope signal on the call context disables the fallback.
+    await expect(
+      handlers["config.get"]({}, { inferredCompanyScopes: ["company-1"] }),
+    ).rejects.toMatchObject({ name: "InvocationScopeDeniedError" });
+    await expect(
+      handlers["config.get"]({}, { invalidInvocationScope: true }),
+    ).rejects.toMatchObject({ name: "InvocationScopeDeniedError" });
+    expect(getLegacyUnscoped).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the denial when the legacy fallback reports ambiguous config", async () => {
+    const configGet = vi.fn(async () => ({ scoped: "unreachable" }));
+    const getLegacyUnscoped = vi.fn(async () => null);
+    const handlers = createHostClientHandlers({
+      pluginId: "test.plugin",
+      capabilities: [],
+      services: {
+        config: { get: configGet, getLegacyUnscoped },
+      } as unknown as HostServices,
+    });
+
+    await expect(handlers["config.get"]({})).rejects.toMatchObject({
+      name: "InvocationScopeDeniedError",
+      message: expect.stringContaining("company context is required"),
+    });
+    expect(getLegacyUnscoped).toHaveBeenCalledTimes(1);
+    expect(configGet).not.toHaveBeenCalled();
+  });
+
   it("rejects cross-company config and secret reads in scoped worker invocations before host services run", async () => {
     const configGet = vi.fn(async () => ({ apiKeyRef: "unreachable" }));
     const secretsResolve = vi.fn(async () => "unreachable");
