@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import {
   agents,
@@ -7,6 +8,7 @@ import {
   companyMemberships,
   createDb,
   crossCompanyAgentGrants,
+  heartbeatRuns,
   instanceUserRoles,
   issueComments,
   issues,
@@ -191,7 +193,7 @@ describeEmbeddedPostgres("authorization service", () => {
   afterEach(async () => {
     await db.delete(crossCompanyAgentGrants);
     await db.delete(issueComments);
-    await db.delete(issueComments);
+    await db.delete(heartbeatRuns);
     await db.delete(principalPermissionGrants);
     await db.delete(companyMemberships);
     await db.delete(instanceUserRoles);
@@ -210,6 +212,84 @@ describeEmbeddedPostgres("authorization service", () => {
         previousAllowedSourceCompanyIds;
     }
     await tempDb?.cleanup();
+  });
+
+  it("allows a fresh delegated child run to comment on its closed ancestor only", async () => {
+    const company = await createCompany(db, "DelegatedAncestorComment");
+    const actorAgent = await createAgent(db, company.id);
+    const ancestorOwner = await createAgent(db, company.id);
+    const root = await createIssue(db, company.id, {
+      title: "Closed delegated root",
+      assigneeAgentId: ancestorOwner.id,
+    });
+    await db.update(issues).set({ status: "done" }).where(eq(issues.id, root.id));
+    const child = await createIssue(db, company.id, {
+      title: "Fresh delegated child",
+      parentId: root.id,
+      assigneeAgentId: actorAgent.id,
+    });
+    const unrelated = await createIssue(db, company.id, {
+      title: "Unrelated closed issue",
+      assigneeAgentId: ancestorOwner.id,
+    });
+    await db.update(issues).set({ status: "done" }).where(eq(issues.id, unrelated.id));
+    const runId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: runId,
+      companyId: company.id,
+      agentId: actorAgent.id,
+      contextSnapshot: { issueId: child.id },
+    });
+
+    const authz = authorizationService(db);
+    const actor = {
+      type: "agent" as const,
+      agentId: actorAgent.id,
+      companyId: company.id,
+      source: "agent_jwt" as const,
+      runId,
+    };
+    const rootResource = {
+      type: "issue" as const,
+      companyId: company.id,
+      issueId: root.id,
+      assigneeAgentId: ancestorOwner.id,
+      status: "done",
+    };
+
+    await expect(authz.decide({ actor, action: "issue:comment", resource: rootResource })).resolves.toMatchObject({
+      allowed: true,
+      reason: "allow_delegated_ancestor_comment",
+    });
+    await expect(authz.decide({ actor, action: "issue:mutate", resource: rootResource })).resolves.toMatchObject({
+      allowed: false,
+      reason: "deny_missing_grant",
+    });
+    await expect(authz.decide({
+      actor: { ...actor, source: "agent_key" },
+      action: "issue:comment",
+      resource: rootResource,
+    })).resolves.toMatchObject({
+      allowed: false,
+      reason: "deny_missing_grant",
+    });
+    await expect(authz.decide({
+      actor,
+      action: "issue:comment",
+      resource: {
+        ...rootResource,
+        issueId: unrelated.id,
+      },
+    })).resolves.toMatchObject({
+      allowed: false,
+      reason: "deny_missing_grant",
+    });
+
+    await db.update(issues).set({ assigneeAgentId: ancestorOwner.id }).where(eq(issues.id, child.id));
+    await expect(authz.decide({ actor, action: "issue:comment", resource: rootResource })).resolves.toMatchObject({
+      allowed: false,
+      reason: "deny_missing_grant",
+    });
   });
 
   it("allows active user role grants and explains the grant source", async () => {
