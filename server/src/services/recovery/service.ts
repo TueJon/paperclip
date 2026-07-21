@@ -2846,6 +2846,7 @@ export function recoveryService(db: Db, deps: { enqueueWakeup: RecoveryWakeup })
     latestRun: LatestIssueRun;
     recoveryCause: StrandedRecoveryCause;
   }) {
+    if (input.action.attemptCount > 1) return;
     if (input.recoveryCause === "provider_quota" && !input.action.ownerAgentId) return;
     if (!input.action.ownerAgentId) return;
     await deps.enqueueWakeup(input.action.ownerAgentId, {
@@ -3019,8 +3020,11 @@ export function recoveryService(db: Db, deps: { enqueueWakeup: RecoveryWakeup })
       latestRun: input.latestRun,
       recoveryOwnerAgentId: input.issue.assigneeAgentId,
     });
+    const blockerIds = await existingUnresolvedBlockerIssueIds(input.issue.companyId, input.issue.id);
+    const targetStatus = blockerIds.length > 0 ? "blocked" as const : "in_review" as const;
     const updated = await issuesSvc.update(input.issue.id, {
-      status: "in_review",
+      status: targetStatus,
+      blockedByIssueIds: blockerIds,
       assigneeAgentId: recoveryAction.ownerAgentId ?? input.issue.assigneeAgentId,
     });
     if (!updated) return null;
@@ -3048,13 +3052,14 @@ export function recoveryService(db: Db, deps: { enqueueWakeup: RecoveryWakeup })
       entityId: input.issue.id,
       details: {
         identifier: input.issue.identifier,
-        status: "in_review",
+        status: targetStatus,
         previousStatus: input.previousStatus,
         source: "recovery.reconcile_stranded_recovery_issue",
         latestRunId: input.latestRun?.id ?? null,
         latestRunStatus: input.latestRun?.status ?? null,
         latestRunErrorCode: input.latestRun?.errorCode ?? null,
         recoveryActionId: recoveryAction.id,
+        blockerIssueIds: blockerIds,
         originKind: input.issue.originKind,
         originId: input.issue.originId,
       },
@@ -3196,10 +3201,20 @@ export function recoveryService(db: Db, deps: { enqueueWakeup: RecoveryWakeup })
         : recoveryAction.ownerAgentId
           ? "todo" as const
           : "in_review" as const;
+    const liveStatus = recoveryAction.attemptCount > 1
+      ? await db
+        .select({ status: issues.status })
+        .from(issues)
+        .where(and(eq(issues.companyId, input.issue.companyId), eq(issues.id, input.issue.id)))
+        .then((rows) => rows[0]?.status ?? null)
+      : null;
+    const statusForUpdate = blockerIds.length === 0 && liveStatus === "in_progress"
+      ? "in_progress" as const
+      : targetStatus;
     const updated = await issuesSvc.update(input.issue.id, {
-      status: targetStatus,
+      status: statusForUpdate,
       blockedByIssueIds: blockerIds,
-      assigneeAgentId: recoveryAction.ownerAgentId ?? (targetStatus === "in_review" ? null : input.issue.assigneeAgentId),
+      assigneeAgentId: recoveryAction.ownerAgentId ?? (statusForUpdate === "in_review" ? null : input.issue.assigneeAgentId),
     });
     if (!updated) return null;
     if (isProviderQuotaWait) return updated;
@@ -3276,6 +3291,18 @@ export function recoveryService(db: Db, deps: { enqueueWakeup: RecoveryWakeup })
       }
     }
 
+    await enqueueSourceScopedStrandedRecoveryWake({
+      action: recoveryAction,
+      issue: input.issue,
+      latestRun: input.latestRun,
+      recoveryCause,
+    });
+
+    const observedStatus = await db
+      .select({ status: issues.status })
+      .from(issues)
+      .where(and(eq(issues.companyId, input.issue.companyId), eq(issues.id, input.issue.id)))
+      .then((rows) => rows[0]?.status ?? targetStatus);
     await logActivity(db, {
       companyId: input.issue.companyId,
       actorType: "system",
@@ -3289,7 +3316,8 @@ export function recoveryService(db: Db, deps: { enqueueWakeup: RecoveryWakeup })
       entityId: input.issue.id,
       details: {
         identifier: input.issue.identifier,
-        status: targetStatus,
+        status: observedStatus,
+        recoveryDisposition: targetStatus,
         previousStatus: input.previousStatus,
         source: input.recoveryCause === SUCCESSFUL_RUN_MISSING_STATE_REASON
           ? "recovery.reconcile_successful_run_handoff_missing_state"
@@ -3310,13 +3338,6 @@ export function recoveryService(db: Db, deps: { enqueueWakeup: RecoveryWakeup })
         returnOwnerAgentId: recoveryAction.returnOwnerAgentId,
         blockerIssueIds: blockerIds,
       },
-    });
-
-    await enqueueSourceScopedStrandedRecoveryWake({
-      action: recoveryAction,
-      issue: input.issue,
-      latestRun: input.latestRun,
-      recoveryCause,
     });
 
     return updated;
@@ -3561,6 +3582,10 @@ export function recoveryService(db: Db, deps: { enqueueWakeup: RecoveryWakeup })
         } else {
           result.skipped += 1;
         }
+        continue;
+      }
+      if (await recoveryActionsSvc.getActiveForIssue(issue.companyId, issue.id)) {
+        result.skipped += 1;
         continue;
       }
 

@@ -649,7 +649,7 @@ async function expectContainedWorkspaceBranchFailure(input: {
   });
   const issueById = new Map(issueRows.map((issue) => [issue.id, issue]));
   expect(issueById.get(input.sourceIssueId)).toMatchObject({
-    status: "blocked",
+    status: "todo",
     executionRunId: null,
     checkoutRunId: null,
   });
@@ -672,10 +672,9 @@ async function expectContainedWorkspaceBranchFailure(input: {
     cause: "workspace_validation_failed",
     status: "active",
     fingerprint: expect.stringContaining(String(workspaceValidation.fingerprint)),
-    attemptCount: 1,
+    attemptCount: 2,
     evidence: expect.objectContaining({
       sourceIssueId: input.sourceIssueId,
-      latestRunId: input.runId,
       latestRunErrorCode: "workspace_validation_failed",
       recoveryCause: "workspace_validation_failed",
       workspaceValidation: expect.objectContaining({
