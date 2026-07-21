@@ -1217,6 +1217,85 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     expect(recoveryIssues[0]?.status).toBe("in_review");
   });
 
+  it("reconciles unchanged failed recovery work once and refreshes only for a newer failed run", async () => {
+    const { companyId, managerId, sourceIssueId, prefix } = await seedCompany();
+    const recoveryIssueId = randomUUID();
+    const firstRunId = randomUUID();
+    await db.insert(issues).values({
+      id: recoveryIssueId,
+      companyId,
+      title: "Recover stalled issue",
+      status: "in_progress",
+      priority: "medium",
+      assigneeAgentId: managerId,
+      parentId: sourceIssueId,
+      issueNumber: 2,
+      identifier: `${prefix}-2`,
+      originKind: "stranded_issue_recovery",
+      originId: sourceIssueId,
+      originFingerprint: `stranded_issue_recovery:${sourceIssueId}`,
+    });
+    await db.insert(heartbeatRuns).values({
+      id: firstRunId,
+      companyId,
+      agentId: managerId,
+      invocationSource: "automation",
+      status: "failed",
+      error: "adapter failed",
+      errorCode: "adapter_failed",
+      startedAt: new Date("2026-07-21T06:00:00.000Z"),
+      finishedAt: new Date("2026-07-21T06:01:00.000Z"),
+      contextSnapshot: {
+        issueId: recoveryIssueId,
+        retryReason: "issue_continuation_needed",
+      },
+    });
+    const recovery = recoveryService(db, { enqueueWakeup: vi.fn(async () => null) });
+
+    const first = await recovery.reconcileStrandedAssignedIssues();
+    const second = await recovery.reconcileStrandedAssignedIssues();
+
+    expect(first).toMatchObject({ escalated: 1, issueIds: [recoveryIssueId] });
+    expect(second).toMatchObject({ escalated: 0 });
+    expect(second.issueIds).not.toContain(recoveryIssueId);
+    const [actionAfterSecond] = await db.select().from(issueRecoveryActions);
+    expect(actionAfterSecond).toMatchObject({
+      sourceIssueId: recoveryIssueId,
+      attemptCount: 1,
+      evidence: expect.objectContaining({ latestRunId: firstRunId }),
+    });
+    expect(await db.select().from(issueComments).where(eq(issueComments.issueId, recoveryIssueId))).toHaveLength(1);
+
+    const newerRunId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: newerRunId,
+      companyId,
+      agentId: managerId,
+      invocationSource: "automation",
+      status: "failed",
+      error: "adapter failed again",
+      errorCode: "adapter_failed",
+      startedAt: new Date("2026-07-21T06:02:00.000Z"),
+      finishedAt: new Date("2026-07-21T06:03:00.000Z"),
+      contextSnapshot: {
+        issueId: recoveryIssueId,
+        retryReason: "issue_continuation_needed",
+      },
+    });
+
+    const third = await recovery.reconcileStrandedAssignedIssues();
+
+    expect(third).toMatchObject({ escalated: 1, issueIds: [recoveryIssueId] });
+    const [actionAfterThird] = await db.select().from(issueRecoveryActions);
+    expect(actionAfterThird).toMatchObject({
+      id: actionAfterSecond?.id,
+      sourceIssueId: recoveryIssueId,
+      attemptCount: 2,
+      evidence: expect.objectContaining({ latestRunId: newerRunId }),
+    });
+    expect(await db.select().from(issueComments).where(eq(issueComments.issueId, recoveryIssueId))).toHaveLength(2);
+  });
+
   it("preserves live blockers when issue-backed fallback work itself fails", async () => {
     const { companyId, managerId, sourceIssueId, prefix } = await seedCompany();
     const recoveryIssueId = randomUUID();

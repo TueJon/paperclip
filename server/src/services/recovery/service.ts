@@ -3571,6 +3571,12 @@ export function recoveryService(db: Db, deps: { enqueueWakeup: RecoveryWakeup })
         continue;
       }
       if (isStrandedIssueRecoveryIssue(issue) && isUnsuccessfulTerminalIssueRun(latestRun)) {
+        const activeRecoveryAction = await recoveryActionsSvc.getActiveForIssue(issue.companyId, issue.id);
+        const activeRecoveryRunId = readNonEmptyString(parseObject(activeRecoveryAction?.evidence).latestRunId);
+        if (activeRecoveryRunId === latestRun?.id) {
+          result.skipped += 1;
+          continue;
+        }
         const updated = await escalateStrandedRecoveryIssueInPlace({
           issue,
           previousStatus: issue.status as StrandedPreviousStatus,
