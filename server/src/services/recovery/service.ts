@@ -237,7 +237,7 @@ function buildExecutionReviewParticipantRecoveryComment(latestRun: LatestIssueRu
   return (
     "Paperclip retried the pending execution-review participant once, but the review stage still has no completed decision " +
     `or live reviewer run.${failureSummary ?? ""} ` +
-    "Moving it to `blocked` with a source-scoped recovery action so the recovery owner can repair the reviewer runtime, " +
+    "Routing it through a source-scoped recovery action so the recovery owner can repair the reviewer runtime, " +
     "restore the review stage, or record an intentional manual resolution."
   );
 }
@@ -247,7 +247,7 @@ function buildExecutionReviewParticipantUnavailableComment(latestRun: LatestIssu
   return (
     "Paperclip cannot continue the pending execution-review participant because the participant is not invokable " +
     `and the review stage has no completed decision or live reviewer run.${failureSummary ?? ""} ` +
-    "Moving it to `blocked` with a source-scoped recovery action so the recovery owner can repair the reviewer runtime, " +
+    "Routing it through a source-scoped recovery action so the recovery owner can repair the reviewer runtime, " +
     "restore the review stage, or record an intentional manual resolution."
   );
 }
@@ -2847,7 +2847,6 @@ export function recoveryService(db: Db, deps: { enqueueWakeup: RecoveryWakeup })
     recoveryCause: StrandedRecoveryCause;
   }) {
     if (input.recoveryCause === "provider_quota" && !input.action.ownerAgentId) return;
-    if (input.recoveryCause === "configuration_incomplete") return;
     if (!input.action.ownerAgentId) return;
     await deps.enqueueWakeup(input.action.ownerAgentId, {
       source: "assignment",
@@ -3005,7 +3004,7 @@ export function recoveryService(db: Db, deps: { enqueueWakeup: RecoveryWakeup })
       failureSummary ? `- Failure: ${failureSummary.trim()}` : "- Failure: none recorded",
       "- Guard: recovery issues do not create nested `stranded_issue_recovery` issues.",
       "",
-      "Next action: the current recovery owner should inspect the failed run evidence, restore a live execution path or record the manual resolution, then move this recovery issue out of `blocked`.",
+      "Next action: the current recovery owner should inspect the failed run evidence, restore a live execution path, or record the manual resolution on this recovery issue.",
     ].join("\n");
   }
 
@@ -3014,7 +3013,16 @@ export function recoveryService(db: Db, deps: { enqueueWakeup: RecoveryWakeup })
     previousStatus: StrandedPreviousStatus;
     latestRun: LatestIssueRun;
   }) {
-    const updated = await issuesSvc.update(input.issue.id, { status: "blocked" });
+    const recoveryAction = await ensureSourceScopedStrandedRecoveryAction({
+      issue: input.issue,
+      previousStatus: input.previousStatus,
+      latestRun: input.latestRun,
+      recoveryOwnerAgentId: input.issue.assigneeAgentId,
+    });
+    const updated = await issuesSvc.update(input.issue.id, {
+      status: "in_review",
+      assigneeAgentId: recoveryAction.ownerAgentId ?? input.issue.assigneeAgentId,
+    });
     if (!updated) return null;
 
     const prefix = await getCompanyIssuePrefix(input.issue.companyId);
@@ -3040,12 +3048,13 @@ export function recoveryService(db: Db, deps: { enqueueWakeup: RecoveryWakeup })
       entityId: input.issue.id,
       details: {
         identifier: input.issue.identifier,
-        status: "blocked",
+        status: "in_review",
         previousStatus: input.previousStatus,
         source: "recovery.reconcile_stranded_recovery_issue",
         latestRunId: input.latestRun?.id ?? null,
         latestRunStatus: input.latestRun?.status ?? null,
         latestRunErrorCode: input.latestRun?.errorCode ?? null,
+        recoveryActionId: recoveryAction.id,
         originKind: input.issue.originKind,
         originId: input.issue.originId,
       },
@@ -3180,10 +3189,17 @@ export function recoveryService(db: Db, deps: { enqueueWakeup: RecoveryWakeup })
       });
     }
     const blockerIds = await existingUnresolvedBlockerIssueIds(input.issue.companyId, input.issue.id);
+    const targetStatus = blockerIds.length > 0
+      ? "blocked" as const
+      : isProviderQuotaWait
+        ? input.issue.status
+        : recoveryAction.ownerAgentId
+          ? "todo" as const
+          : "in_review" as const;
     const updated = await issuesSvc.update(input.issue.id, {
-      status: "blocked",
+      status: targetStatus,
       blockedByIssueIds: blockerIds,
-      assigneeAgentId: recoveryAction.ownerAgentId ?? input.issue.assigneeAgentId,
+      assigneeAgentId: recoveryAction.ownerAgentId ?? (targetStatus === "in_review" ? null : input.issue.assigneeAgentId),
     });
     if (!updated) return null;
     if (isProviderQuotaWait) return updated;
@@ -3273,7 +3289,7 @@ export function recoveryService(db: Db, deps: { enqueueWakeup: RecoveryWakeup })
       entityId: input.issue.id,
       details: {
         identifier: input.issue.identifier,
-        status: "blocked",
+        status: targetStatus,
         previousStatus: input.previousStatus,
         source: input.recoveryCause === SUCCESSFUL_RUN_MISSING_STATE_REASON
           ? "recovery.reconcile_successful_run_handoff_missing_state"
@@ -3302,29 +3318,6 @@ export function recoveryService(db: Db, deps: { enqueueWakeup: RecoveryWakeup })
       latestRun: input.latestRun,
       recoveryCause,
     });
-
-    if (recoveryAction.ownerAgentId && recoveryAction.ownerAgentId === input.issue.assigneeAgentId) {
-      const [currentIssue] = await db
-        .select({
-          status: issues.status,
-          assigneeAgentId: issues.assigneeAgentId,
-        })
-        .from(issues)
-        .where(eq(issues.id, input.issue.id))
-        .limit(1);
-      if (
-        currentIssue &&
-        (currentIssue.status !== "blocked" ||
-          currentIssue.assigneeAgentId !== recoveryAction.ownerAgentId)
-      ) {
-        const reblocked = await issuesSvc.update(input.issue.id, {
-          status: "blocked",
-          blockedByIssueIds: blockerIds,
-          assigneeAgentId: recoveryAction.ownerAgentId,
-        });
-        if (reblocked) return reblocked;
-      }
-    }
 
     return updated;
   }
@@ -3603,7 +3596,7 @@ export function recoveryService(db: Db, deps: { enqueueWakeup: RecoveryWakeup })
             recoveryCause: "configuration_incomplete",
             comment:
               "Paperclip classified the latest adapter failure as `configuration_incomplete`. " +
-              "Moving the issue to `blocked` with the configuration fix recorded instead of creating a recovery takeover.",
+              "Routing the issue through a source-scoped recovery action with the configuration fix recorded.",
           });
           if (updated) {
             latestRun = await persistAdapterFailureRecoveryClassification(latestRun, adapterFailureClassification);
@@ -3673,7 +3666,7 @@ export function recoveryService(db: Db, deps: { enqueueWakeup: RecoveryWakeup })
               comment:
                 `Paperclip stopped requeueing accepted interaction \`${acceptedContinuationInteraction.id}\` after ` +
                 `${consecutive} consecutive continuation wakes were cancelled while waiting on review. ` +
-                "Moving the issue to `blocked` so the missing execution path is visible for intervention.",
+                "Routing the issue through a source-scoped recovery action so the missing execution path is visible for intervention.",
             });
             if (updated) {
               result.escalated += 1;
@@ -3769,8 +3762,8 @@ export function recoveryService(db: Db, deps: { enqueueWakeup: RecoveryWakeup })
             recoveryOwnerAgentId: participantAgentId,
             comment:
               "Paperclip classified the active review participant's latest adapter failure as " +
-              "`configuration_incomplete`. Moving the issue to `blocked` with the configuration fix " +
-              "recorded instead of repeatedly requeueing the reviewer.",
+              "`configuration_incomplete`. Routing the issue through a source-scoped recovery action with the " +
+              "configuration fix recorded instead of repeatedly requeueing the reviewer.",
           });
           if (updated) {
             latestRun = await persistAdapterFailureRecoveryClassification(
@@ -3890,7 +3883,7 @@ export function recoveryService(db: Db, deps: { enqueueWakeup: RecoveryWakeup })
             comment:
               "Paperclip automatically retried dispatch for this assigned `todo` issue after a lost wake/run, " +
               `but it still has no live execution path.${failureSummary ?? ""} ` +
-              "Moving it to `blocked` so it is visible for intervention.",
+              "Routing it through a source-scoped recovery action so it is visible for intervention.",
           });
           if (updated) {
             result.escalated += 1;
@@ -3976,7 +3969,7 @@ export function recoveryService(db: Db, deps: { enqueueWakeup: RecoveryWakeup })
               latestRun: successfulRun,
               comment:
                 "Paperclip automatically retried continuation for this assigned `in_progress` issue and the retry " +
-                "made progress, but it still has no live execution path. Moving it to `blocked` so it is visible for intervention.",
+                "made progress, but it still has no live execution path. Routing it through a source-scoped recovery action for intervention.",
             });
             if (updated) {
               result.escalated += 1;
@@ -4030,8 +4023,8 @@ export function recoveryService(db: Db, deps: { enqueueWakeup: RecoveryWakeup })
             latestRun,
             comment:
               "Paperclip detected a non-retryable failure on this issue's continuation run " +
-              `(\`${classification.errorCode}\`). Skipping automatic retries and moving it to \`blocked\` ` +
-              `so it is visible for intervention.${failureSummary ?? ""}`,
+              `(\`${classification.errorCode}\`). Skipping automatic retries and routing it through a ` +
+              `source-scoped recovery action so it is visible for intervention.${failureSummary ?? ""}`,
           });
           if (updated) {
             result.escalated += 1;
@@ -4062,7 +4055,7 @@ export function recoveryService(db: Db, deps: { enqueueWakeup: RecoveryWakeup })
               comment:
                 "Paperclip automatically retried continuation for this assigned `in_progress` issue after its live " +
                 `execution disappeared, but it still has no live execution path${attemptCopy}.${causeCopy}${failureSummary ?? ""} ` +
-                "Moving it to `blocked` so it is visible for intervention.",
+                "Routing it through a source-scoped recovery action so it is visible for intervention.",
             });
             if (updated) {
               result.escalated += 1;
