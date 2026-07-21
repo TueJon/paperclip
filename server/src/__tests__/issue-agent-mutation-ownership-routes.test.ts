@@ -756,14 +756,19 @@ describe("agent issue mutation checkout ownership", () => {
           .attach("file", Buffer.from("report"), { filename: "report.txt", contentType: "text/plain" }),
     ],
     ["attachment delete", (app: express.Express) => request(app).delete("/api/attachments/attachment-1")],
-  ])("rejects peer agent %s on another agent's active checkout", async (_name, sendRequest) => {
+  ])("rejects peer agent %s on another agent's active checkout", async (name, sendRequest) => {
     const res = await sendRequest(await createApp(peerActor()));
 
     expect(res.status, JSON.stringify(res.body)).toBe(409);
     expect(res.body.error).toBe("Issue is checked out by another agent");
     expect(mockIssueService.assertCheckoutOwner).not.toHaveBeenCalled();
     expect(mockIssueService.update).not.toHaveBeenCalled();
-    expect(mockIssueService.addComment).not.toHaveBeenCalled();
+    if (name === "patch") {
+      expect(res.body.details).toMatchObject({ deniedPeerWrite: true, preservedCommentId: expect.any(String) });
+      expect(mockIssueService.addComment).toHaveBeenCalled();
+    } else {
+      expect(mockIssueService.addComment).not.toHaveBeenCalled();
+    }
     expect(mockDocumentService.upsertIssueDocument).not.toHaveBeenCalled();
     expect(mockWorkProductService.createForIssue).not.toHaveBeenCalled();
     expect(mockWorkProductService.update).not.toHaveBeenCalled();
@@ -810,7 +815,8 @@ describe("agent issue mutation checkout ownership", () => {
 
     expect(res.status, JSON.stringify(res.body)).toBe(403);
     expect(res.body.error).toBe("Issue is outside this actor's authorization boundary");
-    expect(mockIssueService.addComment).not.toHaveBeenCalled();
+    expect(res.body.details).toMatchObject({ deniedPeerWrite: true, preservedCommentId: expect.any(String) });
+    expect(mockIssueService.addComment).toHaveBeenCalled();
   });
 
   it("rejects peer agents from listing comments when issue read is outside their boundary", async () => {
@@ -1600,7 +1606,8 @@ describe("agent issue mutation checkout ownership", () => {
     expect(res.body.error).toBe("Agent cannot mutate another agent's issue");
     expect(mockIssueService.assertCheckoutOwner).not.toHaveBeenCalled();
     expect(mockIssueService.update).not.toHaveBeenCalled();
-    expect(mockIssueService.addComment).not.toHaveBeenCalled();
+    expect(res.body.details).toMatchObject({ deniedPeerWrite: true, preservedCommentId: expect.any(String) });
+    expect(mockIssueService.addComment).toHaveBeenCalled();
   });
 
   it("allows same-company agent mutations on unassigned in-progress issues", async () => {

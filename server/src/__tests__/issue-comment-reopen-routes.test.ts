@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import express from "express";
 import request from "supertest";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -244,6 +245,8 @@ describe.sequential("issue comment reopen routes", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     mockIssueService.getById.mockReset();
+    mockIssueService.consumeCheckoutRevocationGrace.mockReset();
+    mockIssueService.listComments.mockReset();
     mockIssueService.assertCheckoutOwner.mockReset();
     mockIssueService.update.mockReset();
     mockIssueService.addComment.mockReset();
@@ -339,6 +342,8 @@ describe.sequential("issue comment reopen routes", () => {
     mockIssueService.listWakeableBlockedDependents.mockResolvedValue([]);
     mockIssueService.getWakeableParentAfterChildCompletion.mockResolvedValue(null);
     mockIssueService.assertCheckoutOwner.mockResolvedValue({ adoptedFromRunId: null });
+    mockIssueService.consumeCheckoutRevocationGrace.mockResolvedValue(false);
+    mockIssueService.listComments.mockResolvedValue([]);
     mockAccessService.canUser.mockResolvedValue(false);
     mockAccessService.decide.mockImplementation(async (input: { action?: string }) => {
       const allowed = input.action !== "tasks:manage_active_checkouts";
@@ -544,7 +549,7 @@ describe.sequential("issue comment reopen routes", () => {
     ));
   });
 
-  it("rejects non-assignee agent POST comments on closed issues", async () => {
+  it("rejects but preserves non-assignee agent POST comments on closed issues", async () => {
     mockIssueService.getById.mockResolvedValue(makeIssue("done"));
     mockIssueService.addComment.mockResolvedValue({
       id: "comment-1",
@@ -570,8 +575,48 @@ describe.sequential("issue comment reopen routes", () => {
     expect(res.status).toBe(403);
     expect(res.body.error).toBe("Agent cannot mutate another agent's issue");
     expect(mockIssueService.update).not.toHaveBeenCalled();
-    expect(mockIssueService.addComment).not.toHaveBeenCalled();
+    expect(res.body.details).toMatchObject({ deniedPeerWrite: true, preservedCommentId: "comment-1" });
+    expect(mockIssueService.addComment).toHaveBeenCalledWith(
+      "11111111-1111-4111-8111-111111111111",
+      "hello",
+      expect.objectContaining({ agentId: "33333333-3333-4333-8333-333333333333" }),
+      expect.objectContaining({ presentation: expect.objectContaining({ kind: "system_notice" }) }),
+    );
     expect(mockHeartbeatService.wakeup).not.toHaveBeenCalled();
+  });
+
+  it("deduplicates retried denied peer comments from the same run and request", async () => {
+    const fingerprint = createHash("sha256").update("{}").digest("base64url").slice(0, 16);
+    mockIssueService.getById.mockResolvedValue(makeIssue("todo"));
+    mockIssueService.listComments.mockResolvedValue([{
+      id: "preserved-comment-1",
+      createdByRunId: "run-1",
+      body: "Retrying the same denied update.",
+      metadata: {
+        version: 1,
+        sections: [{
+          rows: [{ type: "key_value", label: "Denied write fingerprint", value: fingerprint }],
+        }],
+      },
+    }]);
+    mockAccessService.decide.mockResolvedValue({
+      allowed: false,
+      action: "issue:comment",
+      reason: "deny_missing_grant",
+      explanation: "Missing peer grant.",
+    });
+
+    const res = await request(await installActor(createApp(), agentActor("33333333-3333-4333-8333-333333333333")))
+      .post("/api/issues/11111111-1111-4111-8111-111111111111/comments")
+      .send({ body: "Retrying the same denied update." });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(403);
+    expect(res.body.details).toMatchObject({
+      deniedPeerWrite: true,
+      preservedCommentId: "preserved-comment-1",
+      preservedCommentDeduped: true,
+    });
+    expect(mockIssueService.addComment).not.toHaveBeenCalled();
   });
 
   it("allows mention-granted non-assignee agent POST comments on closed issues without reopening", async () => {
@@ -642,6 +687,80 @@ describe.sequential("issue comment reopen routes", () => {
     expect(mockAccessService.decide).not.toHaveBeenCalledWith(expect.objectContaining({ action: "issue:mutate" }));
   });
 
+  it("allows managers to comment on a managed assignee's closed issue without reopening it", async () => {
+    const managerId = "33333333-3333-4333-8333-333333333333";
+    mockIssueService.getById.mockResolvedValue(makeIssue("done"));
+    mockIssueService.addComment.mockResolvedValue({
+      id: "comment-1",
+      issueId: "11111111-1111-4111-8111-111111111111",
+      companyId: "company-1",
+      body: "Review verdict from the manager.",
+      createdAt: new Date(),
+      updatedAt: new Date(),
+      authorAgentId: managerId,
+      authorUserId: null,
+    });
+    mockAccessService.decide.mockImplementation(async (input: { action?: string }) => ({
+      allowed: input.action === "issue:comment",
+      action: input.action,
+      reason: input.action === "issue:comment" ? "allow_manager_chain" : "deny_missing_grant",
+      explanation: input.action === "issue:comment" ? "Allowed by manager chain." : "Missing permission.",
+    }));
+
+    const res = await request(await installActor(createApp(), agentActor(managerId)))
+      .post("/api/issues/11111111-1111-4111-8111-111111111111/comments")
+      .send({ body: "Review verdict from the manager." });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(201);
+    expect(mockIssueService.addComment).toHaveBeenCalled();
+    expect(mockIssueService.update).not.toHaveBeenCalled();
+    expect(mockAccessService.decide).not.toHaveBeenCalledWith(expect.objectContaining({ action: "issue:mutate" }));
+  });
+
+  it("allows a manager to reopen and hand back a closed issue to its managed assignee", async () => {
+    const managerId = "33333333-3333-4333-8333-333333333333";
+    const assigneeId = "22222222-2222-4222-8222-222222222222";
+    mockIssueService.getById.mockResolvedValue(makeIssue("done"));
+    mockIssueService.update.mockImplementation(async (_id: string, patch: Record<string, unknown>) => ({
+      ...makeIssue("done"),
+      ...patch,
+    }));
+    mockAccessService.decide.mockImplementation(async (input: { action?: string; scope?: Record<string, unknown> }) => {
+      const managerMutation = input.action === "issue:mutate" && input.scope?.managerReopenHandback === true;
+      const allowed = input.action === "issue:comment" || input.action === "tasks:assign" ||
+        input.action === "tasks:manage_active_checkouts" || managerMutation;
+      return {
+        allowed,
+        action: input.action,
+        reason: managerMutation || input.action === "issue:comment" || input.action === "tasks:manage_active_checkouts"
+          ? "allow_manager_chain"
+          : allowed
+            ? "allow_simple_company_member"
+            : "deny_missing_grant",
+        explanation: allowed ? "Allowed for manager reopen handback." : "Missing permission.",
+      };
+    });
+
+    const res = await request(await installActor(createApp(), agentActor(managerId)))
+      .patch("/api/issues/11111111-1111-4111-8111-111111111111")
+      .send({
+        comment: "Please address the review findings.",
+        status: "todo",
+        resume: true,
+        assigneeAgentId: assigneeId,
+      });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(mockAccessService.decide).toHaveBeenCalledWith(expect.objectContaining({
+      action: "issue:mutate",
+      scope: expect.objectContaining({ managerReopenHandback: true }),
+    }));
+    expect(mockIssueService.update).toHaveBeenCalledWith(
+      "11111111-1111-4111-8111-111111111111",
+      expect.objectContaining({ status: "todo", assigneeAgentId: assigneeId }),
+    );
+  });
+
   it.each([
     ["mention", "allow_issue_mention_grant", "resume", { resume: true }],
     ["mention", "allow_issue_mention_grant", "reopen", { reopen: true }],
@@ -678,11 +797,14 @@ describe.sequential("issue comment reopen routes", () => {
         .send({ body: "Please continue this closed issue.", ...intent });
 
       expect(res.status, JSON.stringify(res.body)).toBe(403);
-      expect(res.body).toEqual({ error: "Issue is outside this actor's authorization boundary" });
+      expect(res.body).toMatchObject({
+        error: "Issue is outside this actor's authorization boundary",
+        details: { deniedPeerWrite: true, preservedCommentId: "comment-1" },
+      });
       expect(mockAccessService.decide).toHaveBeenCalledWith(expect.objectContaining({ action: "issue:comment" }));
       expect(mockAccessService.decide).toHaveBeenCalledWith(expect.objectContaining({ action: "issue:mutate" }));
       expect(mockIssueService.update).not.toHaveBeenCalled();
-      expect(mockIssueService.addComment).not.toHaveBeenCalled();
+      expect(mockIssueService.addComment).toHaveBeenCalled();
       expect(mockHeartbeatService.wakeup).not.toHaveBeenCalled();
     },
   );
@@ -1381,7 +1503,7 @@ describe.sequential("issue comment reopen routes", () => {
     );
   });
 
-  it("rejects non-assignee agent PATCH comments on closed issues", async () => {
+  it("rejects but preserves non-assignee agent PATCH comments on closed issues", async () => {
     mockIssueService.getById.mockResolvedValue(makeIssue("done"));
     mockIssueService.addComment.mockResolvedValue({
       id: "comment-1",
@@ -1411,7 +1533,8 @@ describe.sequential("issue comment reopen routes", () => {
     expect(res.status).toBe(403);
     expect(res.body.error).toBe("Agent cannot mutate another agent's issue");
     expect(mockIssueService.update).not.toHaveBeenCalled();
-    expect(mockIssueService.addComment).not.toHaveBeenCalled();
+    expect(res.body.details).toMatchObject({ deniedPeerWrite: true, preservedCommentId: "comment-1" });
+    expect(mockIssueService.addComment).toHaveBeenCalled();
     expect(mockHeartbeatService.wakeup).not.toHaveBeenCalled();
   });
 
@@ -1631,7 +1754,8 @@ describe.sequential("issue comment reopen routes", () => {
     expect(res.status).toBe(403);
     expect(res.body.error).toBe("Agent cannot mutate another agent's issue");
     expect(mockIssueService.update).not.toHaveBeenCalled();
-    expect(mockIssueService.addComment).not.toHaveBeenCalled();
+    expect(res.body.details).toMatchObject({ deniedPeerWrite: true, preservedCommentId: "comment-1" });
+    expect(mockIssueService.addComment).toHaveBeenCalled();
     expect(mockHeartbeatService.wakeup).not.toHaveBeenCalled();
   });
 

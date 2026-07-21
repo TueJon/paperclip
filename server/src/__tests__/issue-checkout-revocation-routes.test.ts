@@ -514,7 +514,7 @@ describe.sequential("issue checkout revocation grace routes (TWX-1313)", () => {
     expect(mockIssueService.addComment).toHaveBeenCalled();
   });
 
-  it("keeps the plain denial for PATCHes from runs without a recorded revocation", async () => {
+  it("preserves peer PATCH denials from runs without a recorded revocation", async () => {
     mockIssueService.getById.mockResolvedValue(makeIssue("in_progress"));
     mockIssueService.consumeCheckoutRevocationGrace.mockResolvedValue(false);
 
@@ -524,7 +524,19 @@ describe.sequential("issue checkout revocation grace routes (TWX-1313)", () => {
 
     expect(res.status).toBe(409);
     expect(res.body.details?.midRunReassignment).toBeUndefined();
-    expect(mockIssueService.addComment).not.toHaveBeenCalled();
+    expect(res.body.details).toMatchObject({
+      deniedPeerWrite: true,
+      preservedCommentId: "comment-1",
+      preservedCommentDeduped: false,
+    });
+    expect(mockIssueService.addComment).toHaveBeenCalledWith(
+      ISSUE_ID,
+      "final work report",
+      expect.objectContaining({ agentId: REVOKED_AGENT_ID, runId: REVOKED_RUN_ID }),
+      expect.objectContaining({
+        presentation: expect.objectContaining({ kind: "system_notice", tone: "warning" }),
+      }),
+    );
   });
 
   it("dedupes repeated captures of the same rejected work report", async () => {
