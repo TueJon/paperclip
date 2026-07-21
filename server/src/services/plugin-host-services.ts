@@ -1094,6 +1094,23 @@ export function buildHostServices(
         const configRow = await registry.getConfig(pluginId, companyId);
         return configRow?.configJson ?? {};
       },
+
+      // Legacy fallback for pre-company-scope worker SDKs (see
+      // HostServices.config.getLegacyUnscoped). Serves the plugin's config
+      // only when it is identical across every company row — the state
+      // migration 0171 leaves legacy instance-global configs in — so no
+      // company-specific data can leak to an unscoped caller. Returns `null`
+      // (deny) when rows diverge.
+      async getLegacyUnscoped() {
+        const rows = await registry.listConfigs(pluginId);
+        if (rows.length === 0) return {};
+        const [first, ...rest] = rows;
+        const reference = JSON.stringify(first.configJson ?? {});
+        for (const row of rest) {
+          if (JSON.stringify(row.configJson ?? {}) !== reference) return null;
+        }
+        return first.configJson ?? {};
+      },
     },
 
     localFolders: {
