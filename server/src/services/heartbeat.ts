@@ -12692,6 +12692,23 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
             issueContext.assigneeAdapterOverrides,
           )
         : null;
+    // An issue-level adapter override is authored for the source adapter.  When
+    // master-runtime failover changes adapters, merging that override unchanged
+    // below can reintroduce a source-only model (for example a Claude model into
+    // a Codex run) after the agent config was correctly sanitized.
+    const executionIssueAssigneeOverrides =
+      executionAdapterType === sourceAdapterType || !issueAssigneeOverrides
+        ? issueAssigneeOverrides
+        : {
+            ...issueAssigneeOverrides,
+            adapterConfig: issueAssigneeOverrides.adapterConfig
+              ? coerceMasterRuntimeFallbackConfig({
+                  config: issueAssigneeOverrides.adapterConfig,
+                  sourceAdapterType,
+                  targetAdapterType: executionAdapterType,
+                })
+              : null,
+          };
     if (masterRuntimeResolution.blocked) {
       const message =
         "Both master runtimes are currently marked limited. Paperclip will not route this run to non-master adapters.";
@@ -12870,7 +12887,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
     const resolvedExecutionWorkspaceMode = resolveExecutionWorkspaceMode({
       projectPolicy: projectExecutionWorkspacePolicy,
       issueSettings: issueExecutionWorkspaceSettings,
-      legacyUseProjectWorkspace: issueAssigneeOverrides?.useProjectWorkspace ?? null,
+      legacyUseProjectWorkspace: executionIssueAssigneeOverrides?.useProjectWorkspace ?? null,
     });
     const requestedExecutionWorkspaceMode =
       trustPreset.kind === "low_trust_review" && resolvedExecutionWorkspaceMode === "shared_workspace"
@@ -13087,7 +13104,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
       projectPolicy: projectExecutionWorkspacePolicy,
       issueSettings: issueExecutionWorkspaceSettings,
       mode: requestedExecutionWorkspaceMode,
-      legacyUseProjectWorkspace: issueAssigneeOverrides?.useProjectWorkspace ?? null,
+      legacyUseProjectWorkspace: executionIssueAssigneeOverrides?.useProjectWorkspace ?? null,
     });
     let adapterModelProfiles: AdapterModelProfileDefinition[] = [];
     let profileResolutionFallbackReason: string | null = null;
@@ -13109,7 +13126,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
     const modelProfileApplication = resolveModelProfileApplication({
       adapterModelProfiles,
       agentRuntimeConfig: agent.runtimeConfig,
-      issueModelProfile: issueAssigneeOverrides?.modelProfile ?? null,
+      issueModelProfile: executionIssueAssigneeOverrides?.modelProfile ?? null,
       contextSnapshot: context,
       profileResolutionFallbackReason,
     });
@@ -13123,7 +13140,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
     const mergedConfig = mergeModelProfileAdapterConfig({
       baseConfig: workspaceManagedConfig,
       modelProfile: modelProfileApplication,
-      issueAdapterConfig: issueAssigneeOverrides?.adapterConfig ?? null,
+      issueAdapterConfig: executionIssueAssigneeOverrides?.adapterConfig ?? null,
     });
     const configSnapshot = buildExecutionWorkspaceConfigSnapshot(mergedConfig, selectedEnvironmentId);
     const executionRunConfig = stripWorkspaceRuntimeFromExecutionRunConfig(mergedConfig);
@@ -13193,7 +13210,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
       effectiveAdapterConfig: runtimeConfig,
       agentRuntimeConfig: agent.runtimeConfig,
       modelProfile: modelProfileMetadata,
-      issueOverrides: issueAssigneeOverrides,
+      issueOverrides: executionIssueAssigneeOverrides,
       workspaceConfig: buildTaskSessionWorkspaceConfigFingerprintValue({
         requestedMode: requestedExecutionWorkspaceMode,
         effectiveMode: effectiveExecutionWorkspaceMode,

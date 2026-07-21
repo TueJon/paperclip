@@ -101,20 +101,37 @@ describeEmbeddedPostgres("heartbeat bounded retry scheduling", () => {
   });
 
   async function cleanupRetryFixture() {
-    await db.delete(activityLog);
-    await db.delete(environmentLeases);
-    await db.delete(issueRelations);
-    await db.delete(issues);
-    await db.delete(executionWorkspaces);
-    await db.delete(projects);
-    await db.delete(heartbeatRunEvents);
-    await db.delete(heartbeatRuns);
-    await db.delete(agentWakeupRequests);
-    await db.delete(agentRuntimeState);
-    await db.delete(budgetPolicies);
-    await db.delete(agents);
-    await db.delete(companySkills);
-    await db.delete(companies);
+    for (let attempt = 0; attempt < 10; attempt += 1) {
+      try {
+        await db.delete(activityLog);
+        await db.delete(environmentLeases);
+        await db.delete(issueRelations);
+        await db.delete(issues);
+        await db.delete(executionWorkspaces);
+        await db.delete(projects);
+        await db.delete(heartbeatRunEvents);
+        await db.delete(heartbeatRuns);
+        await db.delete(agentWakeupRequests);
+        await db.delete(agentRuntimeState);
+        await db.delete(budgetPolicies);
+        await db.delete(agents);
+        await db.delete(companySkills);
+        await db.delete(companies);
+        return;
+      } catch (error) {
+        const errorMessage =
+          error instanceof Error ? `${error.message} ${String(error.cause ?? "")}` : String(error);
+        const isLateActivityLogRace = errorMessage.includes("activity_log_run_id_heartbeat_runs_id_fk");
+        if (!isLateActivityLogRace || attempt === 9) {
+          throw error;
+        }
+
+        // Async heartbeat execution can insert activity_log rows (FK to
+        // heartbeat_runs, no onDelete action) between the dependent deletes.
+        // Retry until those late writes land (up to the bounded attempt limit).
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+    }
   }
 
   async function seedRetryFixture(input: {

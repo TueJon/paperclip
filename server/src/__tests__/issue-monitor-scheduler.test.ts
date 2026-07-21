@@ -119,17 +119,25 @@ describeEmbeddedPostgres("issue monitor scheduler", () => {
 
   afterEach(async () => {
     seededAgentIds.clear();
-    let lastError: unknown = null;
-    for (let attempt = 0; attempt < 3; attempt += 1) {
+    for (let attempt = 0; attempt < 10; attempt += 1) {
       try {
         await cleanupRows();
         return;
       } catch (error) {
-        lastError = error;
+        const errorMessage =
+          error instanceof Error ? `${error.message} ${String(error.cause ?? "")}` : String(error);
+        const isLateActivityLogRace = errorMessage.includes("activity_log_run_id_heartbeat_runs_id_fk");
+        if (!isLateActivityLogRace || attempt === 9) {
+          throw error;
+        }
+
+        // Async heartbeat execution can insert activity_log rows (FK to
+        // heartbeat_runs, no onDelete action) after the side-effect quiet
+        // window and between dependent cleanup deletes. Retry until those
+        // late writes land (up to the bounded attempt limit).
         await new Promise((resolve) => setTimeout(resolve, 100));
       }
     }
-    throw lastError;
   });
 
   afterAll(async () => {

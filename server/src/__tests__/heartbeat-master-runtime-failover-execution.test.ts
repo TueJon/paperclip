@@ -100,6 +100,7 @@ describeEmbeddedPostgres("heartbeat master runtime failover execution", () => {
   it("executes a limited Claude agent through Codex while preserving source ownership", async () => {
     const companyId = randomUUID();
     const agentId = randomUUID();
+    const issueId = randomUUID();
 
     await db.insert(companies).values({
       id: companyId,
@@ -132,12 +133,30 @@ describeEmbeddedPostgres("heartbeat master runtime failover execution", () => {
         claudeLimitedUntil: "2099-01-01T00:00:00.000Z",
       },
     });
+    // This is the production regression: a Claude-specific issue override used
+    // to be merged after failover had sanitized the agent config, passing the
+    // invalid Claude model to Codex.
+    await db.insert(issues).values({
+      id: issueId,
+      companyId,
+      title: "Run through the fallback runtime",
+      status: "todo",
+      priority: "medium",
+      responsibleUserId: "responsible-user",
+      assigneeAgentId: agentId,
+      assigneeAdapterOverrides: {
+        adapterConfig: {
+          model: "claude-haiku-4-5-20251001",
+          effort: "high",
+        },
+      },
+    });
 
     const heartbeat = heartbeatService(db);
     const run = await heartbeat.wakeup(agentId, {
       source: "on_demand",
       triggerDetail: "manual",
-      contextSnapshot: {},
+      contextSnapshot: { issueId },
     });
 
     expect(run).not.toBeNull();
@@ -156,32 +175,29 @@ describeEmbeddedPostgres("heartbeat master runtime failover execution", () => {
 
     expect(requestedAdapterTypes).toContain("codex_local");
     expect(adapterExecute).toHaveBeenCalledTimes(1);
-    expect(adapterExecute.mock.calls[0]?.[0]).toMatchObject({
-      agent: {
-        id: agentId,
-        adapterType: "codex_local",
-        adapterConfig: {
-          promptTemplate: "Follow the heartbeat.",
-          timeoutSec: 90,
-          model: "gpt-5.6-terra",
-          modelReasoningEffort: "medium",
-        },
-      },
-      config: {
-        promptTemplate: "Follow the heartbeat.",
-        timeoutSec: 90,
-        model: "gpt-5.6-terra",
-        modelReasoningEffort: "medium",
-      },
-      context: {
-        paperclipMasterRuntime: {
-          sourceAdapterType: "claude_local",
-          executionAdapterType: "codex_local",
-          sourceRuntime: "claude",
-          targetRuntime: "codex",
-          reason: "claude_limited_failover_to_codex",
-        },
-      },
+    const executeInput = adapterExecute.mock.calls[0]?.[0];
+    expect(executeInput?.agent).toMatchObject({
+      id: agentId,
+      adapterType: "codex_local",
+    });
+    expect(executeInput?.agent.adapterConfig).toEqual({
+      promptTemplate: "Follow the heartbeat.",
+      timeoutSec: 90,
+      model: "gpt-5.6-terra",
+      modelReasoningEffort: "medium",
+    });
+    expect(executeInput?.config).toEqual({
+      promptTemplate: "Follow the heartbeat.",
+      timeoutSec: 90,
+      model: "gpt-5.6-terra",
+      modelReasoningEffort: "medium",
+    });
+    expect(executeInput?.context.paperclipMasterRuntime).toEqual({
+      sourceAdapterType: "claude_local",
+      executionAdapterType: "codex_local",
+      sourceRuntime: "claude",
+      targetRuntime: "codex",
+      reason: "claude_limited_failover_to_codex",
     });
 
     const sourceAgent = await db
