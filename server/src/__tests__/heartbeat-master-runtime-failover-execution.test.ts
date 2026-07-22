@@ -249,7 +249,7 @@ describeEmbeddedPostgres("heartbeat master runtime failover execution", () => {
     });
   }, 15_000);
 
-  it("uses the target adapter profile default instead of the source agent runtime profile during failover", async () => {
+  it("uses target profile defaults while preserving disabled agent profile policy during failover", async () => {
     const companyId = randomUUID();
     const agentId = randomUUID();
     const issueId = randomUUID();
@@ -334,6 +334,61 @@ describeEmbeddedPostgres("heartbeat master runtime failover execution", () => {
       modelReasoningEffort: "low",
     });
     expect(executeInput?.config).not.toMatchObject({
+      model: "claude-haiku-4-5-20251001",
+    });
+
+    await heartbeat.waitForRunExecutionDrain(run!.id, { timeoutMs: 5_000 });
+    adapterExecute.mockClear();
+    const disabledIssueId = randomUUID();
+    await db.update(agents).set({
+      runtimeConfig: {
+        modelProfiles: {
+          cheap: {
+            enabled: false,
+            adapterConfig: {
+              model: "claude-haiku-4-5-20251001",
+              effort: "low",
+            },
+          },
+        },
+      },
+    }).where(eq(agents.id, agentId));
+    await db.insert(issues).values({
+      id: disabledIssueId,
+      companyId,
+      title: "Keep the disabled profile policy during failover",
+      status: "todo",
+      priority: "medium",
+      responsibleUserId: "responsible-user",
+      assigneeAgentId: agentId,
+      assigneeAdapterOverrides: { modelProfile: "cheap" },
+    });
+
+    const disabledRun = await heartbeat.wakeup(agentId, {
+      source: "on_demand",
+      triggerDetail: "finish_successful_run_handoff",
+      contextSnapshot: { issueId: disabledIssueId },
+    });
+
+    expect(disabledRun).not.toBeNull();
+    await vi.waitFor(async () => {
+      const latest = await heartbeat.getRun(disabledRun!.id);
+      expect(latest?.status).toBe("succeeded");
+    }, { timeout: 5_000 });
+
+    expect(adapterExecute).toHaveBeenCalledTimes(1);
+    const disabledExecuteInput = adapterExecute.mock.calls[0]?.[0];
+    expect(disabledExecuteInput?.context.paperclipModelProfile).toMatchObject({
+      requested: "cheap",
+      applied: null,
+      configSource: null,
+      fallbackReason: "agent_runtime_profile_disabled",
+    });
+    expect(disabledExecuteInput?.config).toMatchObject({
+      model: "gpt-5.6-terra",
+      modelReasoningEffort: "medium",
+    });
+    expect(disabledExecuteInput?.config).not.toMatchObject({
       model: "claude-haiku-4-5-20251001",
     });
   }, 15_000);

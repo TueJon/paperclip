@@ -2594,6 +2594,7 @@ function readAgentRuntimeModelProfile(
 export function resolveModelProfileApplication(input: {
   adapterModelProfiles: AdapterModelProfileDefinition[];
   agentRuntimeConfig: unknown;
+  applyAgentRuntimeAdapterConfig?: boolean;
   issueModelProfile: ModelProfileKey | null | undefined;
   contextSnapshot: Record<string, unknown> | null | undefined;
   profileResolutionFallbackReason?: string | null;
@@ -2642,15 +2643,19 @@ export function resolveModelProfileApplication(input: {
     };
   }
 
+  const applyAgentRuntimeAdapterConfig = input.applyAgentRuntimeAdapterConfig !== false;
   return {
     requested,
     requestedBy,
     applied: requested,
-    configSource: runtimeProfile.configured ? "agent_runtime" : "adapter_default",
+    configSource:
+      runtimeProfile.configured && applyAgentRuntimeAdapterConfig
+        ? "agent_runtime"
+        : "adapter_default",
     fallbackReason: null,
     adapterConfig: {
       ...parseObject(adapterProfile.adapterConfig),
-      ...runtimeProfile.adapterConfig,
+      ...(applyAgentRuntimeAdapterConfig ? runtimeProfile.adapterConfig : {}),
     },
   };
 }
@@ -13125,12 +13130,11 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
     }
     const modelProfileApplication = resolveModelProfileApplication({
       adapterModelProfiles,
-      // Runtime profile adapterConfig is authored for the agent's source
-      // adapter. Preserve the requested profile key across failover so the
-      // target adapter can apply its own default, but never overlay the source
-      // adapter's model/effort config onto a different execution adapter.
-      agentRuntimeConfig:
-        executionAdapterType === sourceAdapterType ? agent.runtimeConfig : {},
+      agentRuntimeConfig: agent.runtimeConfig,
+      // Generic profile policy (for example enabled=false) belongs to the
+      // agent and remains authoritative across failover. Only adapterConfig is
+      // source-adapter-specific and must not cross the adapter boundary.
+      applyAgentRuntimeAdapterConfig: executionAdapterType === sourceAdapterType,
       issueModelProfile: executionIssueAssigneeOverrides?.modelProfile ?? null,
       contextSnapshot: context,
       profileResolutionFallbackReason,
