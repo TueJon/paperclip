@@ -58,7 +58,7 @@ For every candidate, the script re-fetches the current head SHA and records:
 
 - open/draft state and mergeability/conflicts;
 - `statusCheckRollup` check-run and legacy status inventory;
-- a completed Greptile check-run on the exact head, clean only for `success` or `neutral` — enforced only when Greptile is installed or the repo requires it (org policy list or a Greptile required status check on the base branch); absent-and-not-required Greptile is reported, not blocking;
+- a completed Greptile check-run on the exact head, clean only for `success` or `neutral` — enforced when the current head or historical Greptile-authored PR activity shows the integration is installed, or when the repo requires it (org policy list or a Greptile required status check on the base branch); absent-and-not-required Greptile is reported, not blocking;
 - `reviewDecision`;
 - commits behind the base branch.
 

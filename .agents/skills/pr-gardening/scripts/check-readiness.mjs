@@ -52,13 +52,20 @@ function fetchRequiredCheckContexts(repository, baseRef) {
   }
 }
 
-function assessGreptile(checkRuns, { required = false } = {}) {
+export function hasGreptileReviewEvidence(pullRequest) {
+  return [...(pullRequest.reviews ?? []), ...(pullRequest.comments ?? [])].some((entry) =>
+    /greptile/i.test(String(entry?.author?.login ?? entry?.user?.login ?? "")),
+  );
+}
+
+function assessGreptile(checkRuns, { required = false, historicalEvidence = false } = {}) {
   const runs = checkRuns.filter((run) => /greptile/i.test(run.name));
   const completed = runs.filter((run) => run.status === "completed");
   const clean = completed.filter((run) => run.conclusion === "success" || run.conclusion === "neutral");
   const blocking = completed.filter((run) => run.conclusion !== "success" && run.conclusion !== "neutral");
   return {
     present: runs.length > 0,
+    installed: runs.length > 0 || historicalEvidence,
     required,
     pending: runs.some((run) => run.status !== "completed"),
     clean: clean.length > 0 && blocking.length === 0,
@@ -102,8 +109,8 @@ export function readinessVerdict({ pullRequest, checks, greptile, behindBy, orig
     // Only block on missing Greptile when the repository actually requires it.
     // When Greptile is not installed and not repo-required, fall through to CI
     // plus the independent Reviewer path instead of demanding a third-party app.
-    if (greptile.required) {
-      reasons.push(reason("greptile_missing", "Repository requires Greptile but no check-run exists at the current head"));
+    if (greptile.required || greptile.installed) {
+      reasons.push(reason("greptile_missing", "Greptile is installed or required but no check-run exists at the current head"));
     } else {
       reasons.push(reason("greptile_unavailable", "Greptile is not installed or required for this repository; relying on CI and independent review", "reporting"));
     }
@@ -157,7 +164,7 @@ export async function checkReadiness(candidatesDocument, options = {}) {
       "--repo",
       repository,
       "--json",
-      "number,url,title,state,isDraft,headRefOid,baseRefName,headRefName,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup,updatedAt",
+      "number,url,title,state,isDraft,headRefOid,baseRefName,headRefName,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup,reviews,comments,updatedAt",
     ]);
     const checkRuns = fetchCheckRuns(repository, pullRequest.headRefOid);
     const comparison = ghJson([
@@ -168,6 +175,7 @@ export async function checkReadiness(candidatesDocument, options = {}) {
     const requiredContexts = fetchRequiredCheckContexts(repository, pullRequest.baseRefName);
     const greptile = assessGreptile(checkRuns, {
       required: isGreptileRequired({ repository, requiredContexts }),
+      historicalEvidence: hasGreptileReviewEvidence(pullRequest),
     });
     const assessment = readinessVerdict({
       pullRequest,

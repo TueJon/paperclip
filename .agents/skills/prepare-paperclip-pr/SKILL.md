@@ -64,7 +64,8 @@ each one).
 The Greptile loop is **capability-aware**: run it only when Greptile is
 installed for the target repo **or** repository policy requires it. Check with
 the same signals `check-pr` §4 uses — a Greptile check-run at the current head,
-a Greptile-required status check on the base branch, or the repo appearing in
+historical Greptile-authored review/comment evidence on the PR, a
+Greptile-required status check on the base branch, or the repo appearing in
 `GREPTILE_REQUIRED_REPOS` in
 `.agents/skills/pr-gardening/scripts/check-readiness.mjs` (currently
 `paperclipai/paperclip`).
