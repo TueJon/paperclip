@@ -153,6 +153,7 @@ type LatestIssueRun = Pick<
   resultJson?: unknown;
 } | null;
 type SuccessfulLatestIssueRun = NonNullable<LatestIssueRun> & { status: "succeeded" };
+type RecoveryTransaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
 
 type StrandedRecoveryCause =
   | "stranded_assigned_issue"
@@ -729,7 +730,41 @@ export function recoveryService(db: Db, deps: { enqueueWakeup: RecoveryWakeup })
   const budgets = budgetService(db);
   const instanceSettings = instanceSettingsService(db);
   const runLogStore = getRunLogStore();
+  const nestedRecoveryReconciliationQueues = new Map<string, Promise<void>>();
   let resolvedDependencyWakeBackstopCandidateCursor: string | null = null;
+
+  async function runSerializedNestedRecoveryReconciliation<T>(
+    companyId: string,
+    issueId: string,
+    task: (tx: RecoveryTransaction) => Promise<T>,
+  ): Promise<T> {
+    const key = `${companyId}:${issueId}`;
+    const previous = nestedRecoveryReconciliationQueues.get(key) ?? Promise.resolve();
+    let release: () => void = () => {};
+    const current = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const next = previous.catch(() => undefined).then(() => current);
+    nestedRecoveryReconciliationQueues.set(key, next);
+
+    await previous.catch(() => undefined);
+    try {
+      return await db.transaction(async (tx) => {
+        // The local queue bounds connection use for concurrent scans in this process;
+        // the advisory lock extends the same per-company issue serialization across
+        // independently constructed recovery services and server processes.
+        await tx.execute(
+          sql`SELECT pg_advisory_xact_lock(hashtextextended(${`nested_recovery_reconciliation:${key}`}, 0))`,
+        );
+        return task(tx);
+      });
+    } finally {
+      release();
+      if (nestedRecoveryReconciliationQueues.get(key) === next) {
+        nestedRecoveryReconciliationQueues.delete(key);
+      }
+    }
+  }
 
   const getCurrentUserRedactionOptions = async () => ({
     enabled: (await instanceSettings.getGeneral()).censorUsernameInLogs,
@@ -3126,6 +3161,69 @@ export function recoveryService(db: Db, deps: { enqueueWakeup: RecoveryWakeup })
     return updated;
   }
 
+  async function reconcileStrandedRecoveryIssueInPlace(companyId: string, issueId: string) {
+    return runSerializedNestedRecoveryReconciliation(companyId, issueId, async (tx) => {
+      const issue = await tx
+        .select()
+        .from(issues)
+        .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)))
+        .then((rows) => rows[0] ?? null);
+      if (
+        !issue ||
+        !isStrandedIssueRecoveryIssue(issue) ||
+        issue.assigneeUserId ||
+        !["todo", "in_progress", "in_review"].includes(issue.status)
+      ) {
+        return null;
+      }
+
+      const latestRun = await tx
+        .select({
+          id: heartbeatRuns.id,
+          agentId: heartbeatRuns.agentId,
+          status: heartbeatRuns.status,
+          error: heartbeatRuns.error,
+          errorCode: heartbeatRuns.errorCode,
+          contextSnapshot: heartbeatRuns.contextSnapshot,
+          livenessState: heartbeatRuns.livenessState,
+          resultJson: heartbeatRuns.resultJson,
+        })
+        .from(heartbeatRuns)
+        .where(
+          and(
+            eq(heartbeatRuns.companyId, companyId),
+            sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}`,
+          ),
+        )
+        .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id))
+        .limit(1)
+        .then((rows) => rows[0] ?? null);
+      if (!isUnsuccessfulTerminalIssueRun(latestRun)) return null;
+
+      const activeRecoveryAction = await tx
+        .select({ evidence: issueRecoveryActions.evidence })
+        .from(issueRecoveryActions)
+        .where(
+          and(
+            eq(issueRecoveryActions.companyId, companyId),
+            eq(issueRecoveryActions.sourceIssueId, issueId),
+            inArray(issueRecoveryActions.status, ["active", "escalated"]),
+          ),
+        )
+        .orderBy(desc(issueRecoveryActions.updatedAt))
+        .limit(1)
+        .then((rows) => rows[0] ?? null);
+      const activeRecoveryRunId = readNonEmptyString(parseObject(activeRecoveryAction?.evidence).latestRunId);
+      if (activeRecoveryRunId === latestRun.id) return null;
+
+      return escalateStrandedRecoveryIssueInPlace({
+        issue,
+        previousStatus: issue.status as StrandedPreviousStatus,
+        latestRun,
+      });
+    });
+  }
+
   async function existingBlockerIssueIds(companyId: string, issueId: string) {
     return db
       .select({ blockerIssueId: issueRelations.issueId })
@@ -3630,17 +3728,7 @@ export function recoveryService(db: Db, deps: { enqueueWakeup: RecoveryWakeup })
         continue;
       }
       if (isStrandedIssueRecoveryIssue(issue) && isUnsuccessfulTerminalIssueRun(latestRun)) {
-        const activeRecoveryAction = await recoveryActionsSvc.getActiveForIssue(issue.companyId, issue.id);
-        const activeRecoveryRunId = readNonEmptyString(parseObject(activeRecoveryAction?.evidence).latestRunId);
-        if (activeRecoveryRunId === latestRun?.id) {
-          result.skipped += 1;
-          continue;
-        }
-        const updated = await escalateStrandedRecoveryIssueInPlace({
-          issue,
-          previousStatus: issue.status as StrandedPreviousStatus,
-          latestRun,
-        });
+        const updated = await reconcileStrandedRecoveryIssueInPlace(issue.companyId, issue.id);
         if (updated) {
           result.escalated += 1;
           result.issueIds.push(issue.id);
