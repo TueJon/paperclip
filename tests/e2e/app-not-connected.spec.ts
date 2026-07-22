@@ -102,7 +102,10 @@ test.describe.serial("not-connected app page", () => {
   test("not-connected row opens the app page, not the generic wizard", async ({ page }) => {
     await page.goto(`/${seed.prefix}/apps`);
     const row = page.locator("tbody tr", { hasText: "Bla" });
-    await expect(row).toBeVisible({ timeout: 30_000 });
+    // This is the first default e2e spec alphabetically. On a cold CI runner,
+    // Vite can still be optimizing the UI dependency graph after the API
+    // health check has passed, leaving the root blank for more than 30s.
+    await expect(row).toBeVisible({ timeout: 45_000 });
     await expect(row.getByText("Not connected")).toBeVisible();
     await expect(row.getByRole("button", { name: "Connect" })).toBeVisible();
 
