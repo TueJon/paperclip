@@ -21,13 +21,45 @@ function assessChecks(contexts) {
   };
 }
 
-function assessGreptile(checkRuns) {
+// Repositories whose policy requires a clean Greptile result regardless of
+// whether the app happens to be responding on a given head. Keep this list
+// tight: absence of Greptile only blocks for repos that genuinely require it
+// (see TWX-2155 — do not hard-require Greptile in forks that never installed it).
+const GREPTILE_REQUIRED_REPOS = new Set(["paperclipai/paperclip"]);
+
+// Greptile is "required" for a repo when either the org policy list names it, or
+// the base branch's protection rules list a Greptile status check as required.
+export function isGreptileRequired({ repository, requiredContexts = [] }) {
+  if (GREPTILE_REQUIRED_REPOS.has(repository)) return true;
+  return requiredContexts.some((context) => /greptile/i.test(String(context)));
+}
+
+// Read-only lookup of the base branch's required status-check contexts. Returns
+// [] when protection is absent or the token lacks visibility (never throws), so
+// a permission gap degrades to "not required by branch protection" rather than
+// failing the whole readiness pass.
+function fetchRequiredCheckContexts(repository, baseRef) {
+  try {
+    const protection = ghJson([
+      "api",
+      `repos/${repository}/branches/${encodeURIComponent(baseRef)}/protection/required_status_checks`,
+    ]);
+    const contexts = protection?.contexts ?? [];
+    const checkContexts = (protection?.checks ?? []).map((check) => check?.context).filter(Boolean);
+    return [...contexts, ...checkContexts];
+  } catch {
+    return [];
+  }
+}
+
+function assessGreptile(checkRuns, { required = false } = {}) {
   const runs = checkRuns.filter((run) => /greptile/i.test(run.name));
   const completed = runs.filter((run) => run.status === "completed");
   const clean = completed.filter((run) => run.conclusion === "success" || run.conclusion === "neutral");
   const blocking = completed.filter((run) => run.conclusion !== "success" && run.conclusion !== "neutral");
   return {
     present: runs.length > 0,
+    required,
     pending: runs.some((run) => run.status !== "completed"),
     clean: clean.length > 0 && blocking.length === 0,
     runs: runs.map((run) => ({
@@ -66,8 +98,16 @@ export function readinessVerdict({ pullRequest, checks, greptile, behindBy, orig
     reasons.push(reason("checks_failing", `${checks.failing.length} check(s) are not green`, "blocking", { names: checks.failing.map((check) => check.name) }));
   }
   if (checks.checks.length === 0) reasons.push(reason("checks_missing", "No status checks were found at the current head"));
-  if (!greptile.present) reasons.push(reason("greptile_missing", "No Greptile check-run exists at the current head"));
-  else if (greptile.pending) reasons.push(reason("greptile_pending", "Greptile has not completed at the current head"));
+  if (!greptile.present) {
+    // Only block on missing Greptile when the repository actually requires it.
+    // When Greptile is not installed and not repo-required, fall through to CI
+    // plus the independent Reviewer path instead of demanding a third-party app.
+    if (greptile.required) {
+      reasons.push(reason("greptile_missing", "Repository requires Greptile but no check-run exists at the current head"));
+    } else {
+      reasons.push(reason("greptile_unavailable", "Greptile is not installed or required for this repository; relying on CI and independent review", "reporting"));
+    }
+  } else if (greptile.pending) reasons.push(reason("greptile_pending", "Greptile has not completed at the current head"));
   else if (!greptile.clean) reasons.push(reason("greptile_not_clean", "Greptile did not conclude success or neutral at the current head"));
   if (pullRequest.reviewDecision === "CHANGES_REQUESTED") reasons.push(reason("changes_requested", "A review requests changes"));
   if (pullRequest.reviewDecision === "REVIEW_REQUIRED") reasons.push(reason("review_required", "Required review approval is missing"));
@@ -99,6 +139,9 @@ export function confidenceFor(entry) {
   if (lowConfidenceCodes.some((code) => codes.has(code))) {
     return "low";
   }
+  // Greptile unavailable-but-not-required does not block, but without an
+  // independent AI-review signal we cap merge confidence at medium.
+  if (codes.has("greptile_unavailable")) return "medium";
   if (entry.verdict === "ready" && !codes.has("originating_issue_active")) return "high";
   return "medium";
 }
@@ -122,7 +165,10 @@ export async function checkReadiness(candidatesDocument, options = {}) {
       `repos/${repository}/compare/${encodeURIComponent(pullRequest.baseRefName)}...${encodeURIComponent(pullRequest.headRefOid)}`,
     ]);
     const checks = assessChecks(pullRequest.statusCheckRollup ?? []);
-    const greptile = assessGreptile(checkRuns);
+    const requiredContexts = fetchRequiredCheckContexts(repository, pullRequest.baseRefName);
+    const greptile = assessGreptile(checkRuns, {
+      required: isGreptileRequired({ repository, requiredContexts }),
+    });
     const assessment = readinessVerdict({
       pullRequest,
       checks,

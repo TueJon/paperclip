@@ -124,9 +124,37 @@ Pipeline statuses: `running`, `pending`, `success`, `failed`, `canceled`, `skipp
 
 **Perforce:** Perforce doesn't have built-in CI checks natively. If the team uses a review tool (Swarm, etc.) or an external CI triggered by shelve events, check the relevant system. Otherwise, proceed to analysis immediately.
 
-### 4. Require a fresh Greptile review for the current head
+### 4. Require a fresh Greptile review — only when Greptile is present or repo-required
 
-For GitHub PRs, do not treat an existing Greptile review, comment, or summary as current unless it is tied to the PR's exact current `headRefOid`. This is especially important after pushing a new commit to an existing PR: a Greptile review on an older commit is stale, even if the PR still has a Greptile comment or prior review.
+Greptile is a **capability-aware** gate, not an unconditional one. Enforce it only when the repository actually has Greptile installed **or** repository policy requires it. If Greptile is neither installed nor required for this repo, skip this gate and rely on the available CI status checks (Section 3/5.A) plus an independent Reviewer pass — **do not** ask a human to install or authorize a third-party app merely to satisfy this default.
+
+First determine capability for the current head:
+
+```bash
+OWNER_REPO=$(gh repo view --json nameWithOwner -q .nameWithOwner)
+HEAD_SHA=$(gh pr view <PR_NUMBER> --json headRefOid -q .headRefOid)
+BASE_REF=$(gh pr view <PR_NUMBER> --json baseRefName -q .baseRefName)
+
+# Present: a Greptile check-run exists at the current head.
+GREPTILE_PRESENT=$(gh api "repos/$OWNER_REPO/commits/$HEAD_SHA/check-runs?per_page=100" \
+  --jq '[.check_runs[] | select(.name | test("greptile"; "i"))] | length')
+
+# Required: Greptile is a required status check on the base branch. (Read-only;
+# returns 0 if branch protection is absent or not visible to the token.)
+GREPTILE_REQUIRED=$(gh api "repos/$OWNER_REPO/branches/$BASE_REF/protection/required_status_checks" 2>/dev/null \
+  | jq '[.contexts[]?, (.checks[]?.context)] | map(select(test("greptile"; "i"))) | length' 2>/dev/null || echo 0)
+
+if [ "${GREPTILE_PRESENT:-0}" = "0" ] && [ "${GREPTILE_REQUIRED:-0}" = "0" ]; then
+  echo "Greptile is not installed for $OWNER_REPO and not required on $BASE_REF."
+  echo "Skipping the Greptile gate: rely on CI status checks plus an independent Reviewer pass."
+  echo "Do NOT open a human task to install a third-party app just to satisfy this default."
+  # -> skip the freshness gate below; continue to Section 5.
+fi
+```
+
+The org's Greptile-required repositories are tracked in `GREPTILE_REQUIRED_REPOS` in `.agents/skills/pr-gardening/scripts/check-readiness.mjs` (currently `paperclipai/paperclip`); treat a repo on that list as required even if branch protection does not name the check.
+
+When Greptile **is** present or required, enforce the exact-head freshness gate below. Do not treat an existing Greptile review, comment, or summary as current unless it is tied to the PR's exact current `headRefOid`. This is especially important after pushing a new commit to an existing PR: a Greptile review on an older commit is stale, even if the PR still has a Greptile comment or prior review.
 
 Fetch the current head SHA immediately before the Greptile gate:
 
@@ -167,7 +195,7 @@ if [ "$FRESH_GREPTILE_BLOCKING" != "0" ] || [ "$FRESH_GREPTILE_CLEAN" = "0" ]; t
 fi
 ```
 
-If a Greptile check exists for the current head but is still pending or in progress, wait for it with the same polling pattern used by `greploop` rather than proceeding from older review material. If no Greptile check appears for the current head after a reasonable wait, report the PR as blocked on a fresh Greptile review for `HEAD_SHA` and stop. Do not mark the check complete from PR comments, PR reviews, or Greptile summaries that cannot be associated with the current head SHA.
+If a Greptile check exists for the current head but is still pending or in progress, wait for it with the same polling pattern used by `greploop` rather than proceeding from older review material. If no Greptile check appears for the current head after a reasonable wait **and the repo requires Greptile** (`GREPTILE_REQUIRED != 0`), report the PR as blocked on a fresh Greptile review for `HEAD_SHA` and stop. If Greptile is not required and never appears, do not block and do not open a human app-authorization task — fall through to CI plus an independent Reviewer pass. Do not mark the check complete from PR comments, PR reviews, or Greptile summaries that cannot be associated with the current head SHA.
 
 For GitLab installations with Greptile integration, apply the same freshness rule against the MR's current head SHA:
 

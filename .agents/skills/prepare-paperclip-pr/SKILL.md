@@ -47,8 +47,9 @@ each one).
 * **Migrations**: numbered incrementally with no conflicts against master. If
   master moved and took your number, renumber on top. Make migrations
   **idempotent** so users who already applied the old number are safe.
-* **Greptile file limit**: keep each PR under **100 changed files**; if a PR
-  exceeds that, split it into two.
+* **Greptile file limit** (when Greptile is installed/required for the repo):
+  keep each PR under **100 changed files**; if a PR exceeds that, split it into
+  two. Where Greptile is not in use, this limit is advisory PR-hygiene only.
 
 ## 4. Open the PR
 
@@ -60,13 +61,29 @@ each one).
 
 ## 5. Review loops
 
-* Run the **/greploop** company skill: trigger Greptile review, address its
-  comments, push, and repeat until Greptile gives **5/5 with zero unresolved
-  comments** (max 20 turns). Do not stop early while turns remain.
+The Greptile loop is **capability-aware**: run it only when Greptile is
+installed for the target repo **or** repository policy requires it. Check with
+the same signals `check-pr` §4 uses — a Greptile check-run at the current head,
+a Greptile-required status check on the base branch, or the repo appearing in
+`GREPTILE_REQUIRED_REPOS` in
+`.agents/skills/pr-gardening/scripts/check-readiness.mjs` (currently
+`paperclipai/paperclip`).
+
+* **If Greptile is present or repo-required:** run the **/greploop** company
+  skill — trigger Greptile review, address its comments, push, and repeat until
+  Greptile gives **5/5 with zero unresolved comments** (max 20 turns), tied to
+  the exact current head. Do not stop early while turns remain. RUN GREPTILE
+  UNTIL IT GETS TO 5/5 — do not stop until Greptile is 5/5, all tests pass, all
+  verification checks pass, and there are no merge conflicts.
+* **If Greptile is not installed and not required:** skip greploop. Do **not**
+  open a human task to install or authorize Greptile just to satisfy this
+  default. Instead rely on the available CI plus an independent Reviewer pass
+  (run `/check-pr` and hand off to the Reviewer for a second opinion), and
+  record in the PR report that Greptile was unavailable/not-required so review
+  evidence rests on CI + Reviewer.
 * Then run the **/prcheckloop** company skill and address any verification /
-  CI failures you can.
-* RUN GREPTILE UNTIL IT GETS TO 5/5 - DO NOT STOP UNTIL GREPTILE IS 5/5, all
-  tests pass, all verification checks pass, and there are no merge conflicts.
+  CI failures you can. Do not stop until all tests pass, all verification checks
+  pass, and there are no merge conflicts.
 
 ## 6. Report back and hand off
 
