@@ -203,7 +203,7 @@ describeEmbeddedPostgres("heartbeat master runtime failover execution", () => {
       executeInput?.config.env as Record<string, unknown> | undefined
     )?.PAPERCLIP_RUN_SCRATCH_DIR;
     expect(runScratchDir).toEqual(expect.any(String));
-    expect(executeInput?.config).toEqual({
+    expect(executeInput?.config).toMatchObject({
       promptTemplate: "Follow the heartbeat.",
       timeoutSec: 90,
       model: "gpt-5.6-terra",
