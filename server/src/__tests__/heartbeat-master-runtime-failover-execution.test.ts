@@ -423,6 +423,69 @@ describeEmbeddedPostgres("heartbeat master runtime failover execution", () => {
     });
   }, 15_000);
 
+  it("records a forwarded Claude limit against Claude instead of the selected Codex adapter", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const issueId = randomUUID();
+
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Paperclip",
+      issuePrefix: `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+      requireBoardApprovalForNewAgents: false,
+      defaultResponsibleUserId: "responsible-user",
+    });
+    await db.insert(agents).values({
+      id: agentId,
+      companyId,
+      name: "CodexCoder",
+      role: "engineer",
+      status: "idle",
+      adapterType: "codex_local",
+      adapterConfig: {},
+      runtimeConfig: {},
+      permissions: {},
+    });
+    await db.insert(issues).values({
+      id: issueId,
+      companyId,
+      title: "Attribute the provider limit",
+      status: "todo",
+      priority: "medium",
+      responsibleUserId: "responsible-user",
+      assigneeAgentId: agentId,
+    });
+    const retryNotBefore = new Date(Date.now() + 2 * 60 * 60 * 1_000).toISOString();
+    adapterExecute.mockResolvedValueOnce({
+      exitCode: 1,
+      signal: null,
+      timedOut: false,
+      provider: "openai",
+      errorCode: "provider_quota",
+      errorFamily: "provider_quota",
+      errorMessage:
+        "Claude run failed: subtype=success: You've hit your session limit; resets 4:30pm (UTC)",
+      retryNotBefore,
+      resultJson: { errorFamily: "provider_quota", retryNotBefore },
+    });
+
+    const heartbeat = heartbeatService(db);
+    const run = await heartbeat.wakeup(agentId, {
+      source: "on_demand",
+      triggerDetail: "manual",
+      contextSnapshot: { issueId },
+    });
+    expect(run).not.toBeNull();
+    await vi.waitFor(async () => {
+      expect(await heartbeat.getRun(run!.id)).toMatchObject({ status: "failed" });
+      expect((await instanceSettingsService(db).getExperimental()).masterRuntimeFailover).toMatchObject({
+        claudeLimitedUntil: retryNotBefore,
+        codexLimitedUntil: null,
+        reason: "claude_hard_limit",
+      });
+    }, { timeout: 5_000 });
+  }, 15_000);
+
   it("queues a durable retry for an all-limited wake without blocking the issue", async () => {
     const companyId = randomUUID();
     const agentId = randomUUID();

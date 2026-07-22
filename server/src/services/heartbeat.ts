@@ -2140,7 +2140,11 @@ const MASTER_RUNTIME_LIMIT_DEFAULT_MS = 6 * 60 * 60 * 1000;
 const MASTER_RUNTIME_ALL_LIMITED_COMMENT_COOLDOWN_MS = 6 * 60 * 60 * 1000;
 const MASTER_RUNTIME_FAILOVER_RETRY_MAX_ATTEMPTS = 1;
 const MASTER_RUNTIME_HARD_LIMIT_RE =
-  /(?:usage\s+limit|usage\s+cap|weekly\s+limit|5[-\s]?hour\s+limit|out\s+of\s+extra\s+usage|hit\s+your\s+usage\s+limit|try\s+again\s+at)/i;
+  /(?:session\s+limit|usage\s+limit|usage\s+cap|weekly\s+limit|5[-\s]?hour\s+limit|out\s+of\s+extra\s+usage|hit\s+your\s+(?:session|usage)\s+limit|servicequotaexceededexception)/i;
+const MASTER_RUNTIME_CLAUDE_IDENTITY_RE =
+  /(?:\bclaude\b|\banthropic\b|session\s+limit|5[-\s]?hour\s+limit|out\s+of\s+extra\s+usage)/i;
+const MASTER_RUNTIME_CODEX_IDENTITY_RE =
+  /(?:\bcodex\b|\bopenai\b|\bchatgpt\b|\bgpt-[a-z0-9.-]+\b)/i;
 const MASTER_RUNTIME_SHARED_CONFIG_KEYS = [
   "cwd", "instructionsFilePath", "promptTemplate", "env", "workspaceStrategy",
   "workspaceRuntime", "timeoutSec", "graceSec",
@@ -2273,14 +2277,31 @@ export function coerceMasterRuntimeFallbackConfig(input: {
   return config;
 }
 
-export function isHardMasterRuntimeLimitResult(adapterType: string, result: AdapterExecutionResult) {
-  if (!masterRuntimeForAdapter(adapterType)) return false;
-  if (readNonEmptyString(result.retryNotBefore)) return true;
-  return MASTER_RUNTIME_HARD_LIMIT_RE.test([
+export function hardMasterRuntimeLimitForResult(
+  adapterType: string,
+  result: AdapterExecutionResult,
+): MasterRuntimeKey | null {
+  const adapterRuntime = masterRuntimeForAdapter(adapterType);
+  if (!adapterRuntime) return null;
+  const haystack = [
     result.errorMessage ?? "",
     readNonEmptyString(result.errorCode) ?? "",
     JSON.stringify(parseObject(result.resultJson)),
-  ].join("\n"));
+  ].join("\n");
+  if (!MASTER_RUNTIME_HARD_LIMIT_RE.test(haystack)) return null;
+
+  const identifiesClaude = MASTER_RUNTIME_CLAUDE_IDENTITY_RE.test(haystack);
+  const identifiesCodex = MASTER_RUNTIME_CODEX_IDENTITY_RE.test(haystack);
+  if (identifiesClaude !== identifiesCodex) return identifiesClaude ? "claude" : "codex";
+
+  const provider = readNonEmptyString(result.provider)?.toLowerCase() ?? "";
+  if (provider === "anthropic") return "claude";
+  if (provider === "openai" || provider === "chatgpt") return "codex";
+  return adapterRuntime;
+}
+
+export function isHardMasterRuntimeLimitResult(adapterType: string, result: AdapterExecutionResult) {
+  return hardMasterRuntimeLimitForResult(adapterType, result) !== null;
 }
 
 function masterRuntimeLimitUntil(result: AdapterExecutionResult, now = new Date()) {
@@ -14862,8 +14883,8 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
               },
             });
           }
-        } else if (outcome === "failed" && isHardMasterRuntimeLimitResult(executionAdapterType, adapterResult)) {
-          const limitedRuntime = masterRuntimeForAdapter(executionAdapterType);
+        } else if (outcome === "failed") {
+          const limitedRuntime = hardMasterRuntimeLimitForResult(executionAdapterType, adapterResult);
           if (limitedRuntime) {
             const limitRecord = await recordMasterRuntimeLimit({
               run: livenessRun,
@@ -14907,9 +14928,9 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
                   "Paperclip parked this work instead of retrying the known-limited forced runtime.",
               });
             }
+          } else if (readTransientRecoveryContractFromRun(livenessRun)) {
+            await scheduleBoundedRetryForRun(livenessRun, agent);
           }
-        } else if (outcome === "failed" && readTransientRecoveryContractFromRun(livenessRun)) {
-          await scheduleBoundedRetryForRun(livenessRun, agent);
         }
         const issueCommentPolicyResult = await finalizeIssueCommentPolicy(livenessRun, agent);
         await releaseIssueExecutionAndPromote(livenessRun);
