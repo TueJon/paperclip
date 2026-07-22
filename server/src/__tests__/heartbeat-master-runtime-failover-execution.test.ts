@@ -53,7 +53,20 @@ vi.mock("../adapters/index.js", () => ({
       supportsLocalAgentJwt: false,
     };
   },
-  listAdapterModelProfiles: async () => [],
+  listAdapterModelProfiles: async (adapterType: string) =>
+    adapterType === "codex_local"
+      ? [
+          {
+            key: "cheap",
+            label: "Cheap",
+            adapterConfig: {
+              model: "codex-cheap-default",
+              modelReasoningEffort: "low",
+            },
+            source: "adapter_default",
+          },
+        ]
+      : [],
   // No registered "active" server adapter in this mock: secret-field normalization
   // (secrets.listAdapterSchemaSecretFieldKeys) optional-chains getConfigSchema and
   // falls back, matching how an unregistered adapter type behaves at runtime.
@@ -186,13 +199,13 @@ describeEmbeddedPostgres("heartbeat master runtime failover execution", () => {
       model: "gpt-5.6-terra",
       modelReasoningEffort: "medium",
     });
-    expect(executeInput?.config).toEqual({
+    expect(executeInput?.config).toMatchObject({
       promptTemplate: "Follow the heartbeat.",
       timeoutSec: 90,
       model: "gpt-5.6-terra",
       modelReasoningEffort: "medium",
     });
-    expect(executeInput?.context.paperclipMasterRuntime).toEqual({
+    expect(executeInput?.context.paperclipMasterRuntime).toMatchObject({
       sourceAdapterType: "claude_local",
       executionAdapterType: "codex_local",
       sourceRuntime: "claude",
@@ -233,6 +246,95 @@ describeEmbeddedPostgres("heartbeat master runtime failover execution", () => {
       paperclipMasterRuntime: {
         executionAdapterType: "codex_local",
       },
+    });
+  }, 15_000);
+
+  it("uses the target adapter profile default instead of the source agent runtime profile during failover", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const issueId = randomUUID();
+
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Paperclip",
+      issuePrefix: `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+      requireBoardApprovalForNewAgents: false,
+      defaultResponsibleUserId: "responsible-user",
+    });
+    await db.insert(agents).values({
+      id: agentId,
+      companyId,
+      name: "ClaudeCoder",
+      role: "engineer",
+      status: "idle",
+      adapterType: "claude_local",
+      adapterConfig: {
+        promptTemplate: "Follow the heartbeat.",
+        timeoutSec: 90,
+        model: "claude-primary",
+      },
+      runtimeConfig: {
+        modelProfiles: {
+          cheap: {
+            adapterConfig: {
+              model: "claude-haiku-4-5-20251001",
+              effort: "low",
+            },
+          },
+        },
+      },
+      permissions: {},
+    });
+    await db.insert(issues).values({
+      id: issueId,
+      companyId,
+      title: "Finish the successful-run handoff",
+      status: "todo",
+      priority: "medium",
+      responsibleUserId: "responsible-user",
+      assigneeAgentId: agentId,
+      assigneeAdapterOverrides: { modelProfile: "cheap" },
+    });
+    await instanceSettingsService(db).updateExperimental({
+      masterRuntimeFailover: {
+        ...DEFAULT_MASTER_RUNTIME_FAILOVER,
+        claudeLimitedUntil: "2099-01-01T00:00:00.000Z",
+      },
+    });
+
+    const heartbeat = heartbeatService(db);
+    const run = await heartbeat.wakeup(agentId, {
+      source: "on_demand",
+      triggerDetail: "finish_successful_run_handoff",
+      contextSnapshot: { issueId },
+    });
+
+    expect(run).not.toBeNull();
+    await vi.waitFor(async () => {
+      const latest = await heartbeat.getRun(run!.id);
+      expect(latest?.status).toBe("succeeded");
+    }, { timeout: 5_000 });
+
+    expect(adapterExecute).toHaveBeenCalledTimes(1);
+    const executeInput = adapterExecute.mock.calls[0]?.[0];
+    expect(executeInput?.agent).toMatchObject({
+      adapterType: "codex_local",
+      adapterConfig: {
+        model: "gpt-5.6-terra",
+        modelReasoningEffort: "medium",
+      },
+    });
+    expect(executeInput?.context.paperclipModelProfile).toMatchObject({
+      requested: "cheap",
+      applied: "cheap",
+      configSource: "adapter_default",
+    });
+    expect(executeInput?.config).toMatchObject({
+      model: "codex-cheap-default",
+      modelReasoningEffort: "low",
+    });
+    expect(executeInput?.config).not.toMatchObject({
+      model: "claude-haiku-4-5-20251001",
     });
   }, 15_000);
 

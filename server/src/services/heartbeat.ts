@@ -13125,7 +13125,12 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
     }
     const modelProfileApplication = resolveModelProfileApplication({
       adapterModelProfiles,
-      agentRuntimeConfig: agent.runtimeConfig,
+      // Runtime profile adapterConfig is authored for the agent's source
+      // adapter. Preserve the requested profile key across failover so the
+      // target adapter can apply its own default, but never overlay the source
+      // adapter's model/effort config onto a different execution adapter.
+      agentRuntimeConfig:
+        executionAdapterType === sourceAdapterType ? agent.runtimeConfig : {},
       issueModelProfile: executionIssueAssigneeOverrides?.modelProfile ?? null,
       contextSnapshot: context,
       profileResolutionFallbackReason,
