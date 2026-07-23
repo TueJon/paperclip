@@ -313,14 +313,20 @@ describeEmbeddedPostgres("issue recovery actions", () => {
 
     const [updatedIssue] = await db.select().from(issues).where(eq(issues.id, sourceIssue.id));
     expect(updatedIssue).toMatchObject({
-      status: "blocked",
+      status: "todo",
+      assigneeAgentId: managerId,
     });
+    const blockerRelations = await db
+      .select()
+      .from(issueRelations)
+      .where(and(eq(issueRelations.companyId, companyId), eq(issueRelations.relatedIssueId, sourceIssue.id)));
+    expect(blockerRelations).toHaveLength(0);
     const recoveryIssues = await db
       .select()
       .from(issues)
       .where(and(eq(issues.companyId, companyId), eq(issues.originKind, "stranded_issue_recovery")));
     expect(recoveryIssues).toHaveLength(0);
-    expect(enqueueWakeup).toHaveBeenCalledTimes(2);
+    expect(enqueueWakeup).toHaveBeenCalledTimes(1);
     expect(enqueueWakeup.mock.calls[0]?.[1]?.payload).toMatchObject({
       issueId: sourceIssue.id,
       sourceIssueId: sourceIssue.id,
@@ -755,7 +761,7 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     }));
   });
 
-  it("blocks a cross-agent review participant with incomplete configuration", async () => {
+  it("routes a cross-agent review participant with incomplete configuration to owned recovery", async () => {
     const { companyId, managerId, coderId, sourceIssueId } = await seedCompany();
     const stageId = randomUUID();
     await db.update(issues).set({
@@ -804,7 +810,7 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     expect(result).toMatchObject({ escalated: 1, reviewParticipantRequeued: 0 });
     const [updatedIssue] = await db.select().from(issues).where(eq(issues.id, sourceIssueId));
     expect(updatedIssue).toMatchObject({
-      status: "blocked",
+      status: "todo",
       assigneeAgentId: managerId,
     });
     const [updatedRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
@@ -817,7 +823,13 @@ describeEmbeddedPostgres("issue recovery actions", () => {
       cause: "configuration_incomplete",
       recoveryIssueId: null,
     });
-    expect(enqueueWakeup).not.toHaveBeenCalled();
+    expect(enqueueWakeup).toHaveBeenCalledWith(
+      managerId,
+      expect.objectContaining({
+        reason: "source_scoped_recovery_action",
+        payload: expect.objectContaining({ recoveryCause: "configuration_incomplete" }),
+      }),
+    );
   });
 
   it("uses the default quota backoff when the provider does not state a reset time", async () => {
@@ -848,7 +860,7 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     expect(await db.select().from(issueRecoveryActions)).toHaveLength(0);
   });
 
-  it("classifies model lookup failures as configuration incomplete without waking a recovery owner", async () => {
+  it("classifies model lookup failures as configuration incomplete and wakes the recovery owner", async () => {
     const { companyId, coderId, sourceIssueId } = await seedCompany();
     const runId = randomUUID();
     await db.insert(heartbeatRuns).values({
@@ -870,7 +882,7 @@ describeEmbeddedPostgres("issue recovery actions", () => {
 
     expect(result).toMatchObject({ escalated: 1, skipped: 0 });
     const [updatedIssue] = await db.select().from(issues).where(eq(issues.id, sourceIssueId));
-    expect(updatedIssue?.status).toBe("blocked");
+    expect(updatedIssue?.status).toBe("todo");
     const [updatedRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
     expect(updatedRun?.errorCode).toBe("configuration_incomplete");
     const [action] = await db.select().from(issueRecoveryActions);
@@ -879,7 +891,13 @@ describeEmbeddedPostgres("issue recovery actions", () => {
       cause: "configuration_incomplete",
       recoveryIssueId: null,
     });
-    expect(enqueueWakeup).not.toHaveBeenCalled();
+    expect(enqueueWakeup).toHaveBeenCalledWith(
+      expect.any(String),
+      expect.objectContaining({
+        reason: "source_scoped_recovery_action",
+        payload: expect.objectContaining({ recoveryCause: "configuration_incomplete" }),
+      }),
+    );
   });
 
   it("does not classify stale configuration failures from a non-assignee run", async () => {
@@ -915,7 +933,7 @@ describeEmbeddedPostgres("issue recovery actions", () => {
   });
 
   it("reuses the same source-scoped action when latest run IDs change while the cause stays the same", async () => {
-    const { companyId, managerId, coderId, sourceIssue } = await seedCompany();
+    const { companyId, coderId, sourceIssue } = await seedCompany();
     const enqueueWakeup = vi.fn(async () => null);
     const recovery = recoveryService(db, { enqueueWakeup });
     const firstLatestRun = {
@@ -960,11 +978,11 @@ describeEmbeddedPostgres("issue recovery actions", () => {
       attemptCount: 2,
     });
     expect(actionRows[0]?.evidence).toMatchObject({ latestRunId: secondLatestRun.id });
-    expect(enqueueWakeup).toHaveBeenCalledTimes(2);
-    expect(enqueueWakeup.mock.calls[1]?.[1]?.payload).toMatchObject({
+    expect(enqueueWakeup).toHaveBeenCalledTimes(1);
+    expect(enqueueWakeup.mock.calls[0]?.[1]?.payload).toMatchObject({
       issueId: sourceIssue.id,
       sourceIssueId: sourceIssue.id,
-      strandedRunId: secondLatestRun.id,
+      strandedRunId: firstLatestRun.id,
       recoveryCause: "stranded_assigned_issue",
     });
   });
@@ -1062,7 +1080,7 @@ describeEmbeddedPostgres("issue recovery actions", () => {
 
     const comments = await db.select().from(issueComments).where(eq(issueComments.issueId, sourceIssue.id));
     expect(comments.filter((comment) => comment.body.includes(`Recovery action: \`${actionRows[0]?.id}\``))).toHaveLength(1);
-    expect(enqueueWakeup).toHaveBeenCalledTimes(2);
+    expect(enqueueWakeup).toHaveBeenCalledTimes(1);
     expect(enqueueWakeup).toHaveBeenCalledWith(
       expect.any(String),
       expect.objectContaining({
@@ -1072,7 +1090,7 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     );
   });
 
-  it("keeps the source issue blocked when source-scoped wakeup is claimed synchronously", async () => {
+  it("does not overwrite a source-scoped recovery wake claimed synchronously", async () => {
     const { companyId, managerId, coderId, sourceIssue } = await seedCompany();
     await db.update(agents).set({ status: "paused" }).where(eq(agents.id, managerId));
     const enqueueWakeup = vi.fn(async () => {
@@ -1101,7 +1119,7 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     });
 
     const [afterFirst] = await db.select().from(issues).where(eq(issues.id, sourceIssue.id));
-    expect(afterFirst?.status).toBe("blocked");
+    expect(afterFirst?.status).toBe("in_progress");
     expect(afterFirst?.assigneeAgentId).toBe(coderId);
 
     const secondLatestRun = {
@@ -1130,14 +1148,28 @@ describeEmbeddedPostgres("issue recovery actions", () => {
       attemptCount: 2,
     });
     const [afterSecond] = await db.select().from(issues).where(eq(issues.id, sourceIssue.id));
-    expect(afterSecond?.status).toBe("blocked");
+    expect(afterSecond?.status).toBe("in_progress");
+
+    const activity = await db.select().from(activityLog).where(eq(activityLog.entityId, sourceIssue.id));
+    expect(activity.some((event) => {
+      const details = event.details as Record<string, unknown> | null;
+      return details?.status === "in_progress" && details?.recoveryDisposition === "todo";
+    })).toBe(true);
+
+    const reconcileResult = await recovery.reconcileStrandedAssignedIssues();
+    expect(reconcileResult).toMatchObject({ escalated: 0, skipped: 1 });
+    const [actionAfterReconcile] = await db
+      .select()
+      .from(issueRecoveryActions)
+      .where(eq(issueRecoveryActions.sourceIssueId, sourceIssue.id));
+    expect(actionAfterReconcile?.attemptCount).toBe(2);
 
     const comments = await db.select().from(issueComments).where(eq(issueComments.issueId, sourceIssue.id));
     expect(comments).toHaveLength(1);
     expect(comments[0]?.body).toContain("Recovery action:");
   });
 
-  it("does not create nested recovery artifacts when issue-backed fallback work itself fails", async () => {
+  it("does not create a nested recovery issue when issue-backed fallback work itself fails", async () => {
     const { companyId, managerId, sourceIssueId, prefix } = await seedCompany();
     const recoveryIssueId = randomUUID();
     await db.insert(issues).values({
@@ -1172,13 +1204,222 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     });
 
     const actionRows = await db.select().from(issueRecoveryActions);
-    expect(actionRows).toHaveLength(0);
+    expect(actionRows).toHaveLength(1);
+    expect(actionRows[0]).toMatchObject({
+      sourceIssueId: recoveryIssueId,
+      status: "active",
+    });
     const recoveryIssues = await db
       .select()
       .from(issues)
       .where(and(eq(issues.companyId, companyId), eq(issues.originKind, "stranded_issue_recovery")));
     expect(recoveryIssues).toHaveLength(1);
-    expect(recoveryIssues[0]?.status).toBe("blocked");
+    expect(recoveryIssues[0]?.status).toBe("in_review");
+  });
+
+  it("reconciles unchanged failed recovery work once and refreshes only for a newer failed run", async () => {
+    const { companyId, managerId, sourceIssueId, prefix } = await seedCompany();
+    const recoveryIssueId = randomUUID();
+    const firstRunId = randomUUID();
+    await db.insert(issues).values({
+      id: recoveryIssueId,
+      companyId,
+      title: "Recover stalled issue",
+      status: "in_progress",
+      priority: "medium",
+      assigneeAgentId: managerId,
+      parentId: sourceIssueId,
+      issueNumber: 2,
+      identifier: `${prefix}-2`,
+      originKind: "stranded_issue_recovery",
+      originId: sourceIssueId,
+      originFingerprint: `stranded_issue_recovery:${sourceIssueId}`,
+    });
+    await db.insert(heartbeatRuns).values({
+      id: firstRunId,
+      companyId,
+      agentId: managerId,
+      invocationSource: "automation",
+      status: "failed",
+      error: "adapter failed",
+      errorCode: "adapter_failed",
+      startedAt: new Date("2026-07-21T06:00:00.000Z"),
+      finishedAt: new Date("2026-07-21T06:01:00.000Z"),
+      contextSnapshot: {
+        issueId: recoveryIssueId,
+        retryReason: "issue_continuation_needed",
+      },
+    });
+    const recovery = recoveryService(db, { enqueueWakeup: vi.fn(async () => null) });
+
+    const first = await recovery.reconcileStrandedAssignedIssues();
+    const second = await recovery.reconcileStrandedAssignedIssues();
+
+    expect(first).toMatchObject({ escalated: 1, issueIds: [recoveryIssueId] });
+    expect(second).toMatchObject({ escalated: 0 });
+    expect(second.issueIds).not.toContain(recoveryIssueId);
+    const [actionAfterSecond] = await db.select().from(issueRecoveryActions);
+    expect(actionAfterSecond).toMatchObject({
+      sourceIssueId: recoveryIssueId,
+      attemptCount: 1,
+      evidence: expect.objectContaining({ latestRunId: firstRunId }),
+    });
+    expect(await db.select().from(issueComments).where(eq(issueComments.issueId, recoveryIssueId))).toHaveLength(1);
+
+    const newerRunId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: newerRunId,
+      companyId,
+      agentId: managerId,
+      invocationSource: "automation",
+      status: "failed",
+      error: "adapter failed again",
+      errorCode: "adapter_failed",
+      startedAt: new Date("2026-07-21T06:02:00.000Z"),
+      finishedAt: new Date("2026-07-21T06:03:00.000Z"),
+      contextSnapshot: {
+        issueId: recoveryIssueId,
+        retryReason: "issue_continuation_needed",
+      },
+    });
+
+    const third = await recovery.reconcileStrandedAssignedIssues();
+
+    expect(third).toMatchObject({ escalated: 1, issueIds: [recoveryIssueId] });
+    const [actionAfterThird] = await db.select().from(issueRecoveryActions);
+    expect(actionAfterThird).toMatchObject({
+      id: actionAfterSecond?.id,
+      sourceIssueId: recoveryIssueId,
+      attemptCount: 2,
+      evidence: expect.objectContaining({ latestRunId: newerRunId }),
+    });
+    expect(await db.select().from(issueComments).where(eq(issueComments.issueId, recoveryIssueId))).toHaveLength(2);
+  });
+
+  it("preserves live blockers when issue-backed fallback work itself fails", async () => {
+    const { companyId, managerId, sourceIssueId, prefix } = await seedCompany();
+    const recoveryIssueId = randomUUID();
+    const blockerIssueId = randomUUID();
+    await db.insert(issues).values([
+      {
+        id: recoveryIssueId,
+        companyId,
+        title: "Recover stalled issue",
+        status: "in_progress",
+        priority: "medium",
+        assigneeAgentId: managerId,
+        parentId: sourceIssueId,
+        issueNumber: 2,
+        identifier: `${prefix}-2`,
+        originKind: "stranded_issue_recovery",
+        originId: sourceIssueId,
+        originFingerprint: `stranded_issue_recovery:${sourceIssueId}`,
+      },
+      {
+        id: blockerIssueId,
+        companyId,
+        title: "Repair recovery runtime",
+        status: "in_progress",
+        priority: "medium",
+        assigneeAgentId: managerId,
+        issueNumber: 3,
+        identifier: `${prefix}-3`,
+      },
+    ]);
+    await db.insert(issueRelations).values({
+      companyId,
+      issueId: blockerIssueId,
+      relatedIssueId: recoveryIssueId,
+      type: "blocks",
+    });
+    const [recoveryIssue] = await db.select().from(issues).where(eq(issues.id, recoveryIssueId));
+    const recovery = recoveryService(db, { enqueueWakeup: vi.fn(async () => null) });
+
+    await recovery.escalateStrandedAssignedIssue({
+      issue: recoveryIssue!,
+      previousStatus: "in_progress",
+      latestRun: {
+        id: randomUUID(),
+        agentId: managerId,
+        status: "failed",
+        error: "adapter failed",
+        errorCode: "adapter_failed",
+        contextSnapshot: { retryReason: "issue_continuation_needed" },
+        livenessState: "needs_followup",
+      },
+    });
+
+    const [updatedRecoveryIssue] = await db.select().from(issues).where(eq(issues.id, recoveryIssueId));
+    expect(updatedRecoveryIssue).toMatchObject({
+      status: "blocked",
+      assigneeAgentId: managerId,
+    });
+    const blockerRelations = await db
+      .select()
+      .from(issueRelations)
+      .where(and(eq(issueRelations.companyId, companyId), eq(issueRelations.relatedIssueId, recoveryIssueId)));
+    expect(blockerRelations.map((relation) => relation.issueId)).toEqual([blockerIssueId]);
+    const nestedRecoveryIssues = await db
+      .select()
+      .from(issues)
+      .where(and(eq(issues.companyId, companyId), eq(issues.originKind, "stranded_issue_recovery")));
+    expect(nestedRecoveryIssues.map((issue) => issue.id)).toEqual([recoveryIssueId]);
+  });
+
+  it("keeps board escalation visible and out of repeated stranded reconciliation", async () => {
+    const { companyId, coderId, sourceIssue } = await seedCompany();
+    await db.update(agents).set({ status: "paused" }).where(eq(agents.companyId, companyId));
+    const enqueueWakeup = vi.fn(async () => null);
+    const recovery = recoveryService(db, { enqueueWakeup });
+    const latestRun = {
+      id: randomUUID(),
+      agentId: coderId,
+      status: "failed",
+      error: "adapter failed",
+      errorCode: "adapter_failed",
+      contextSnapshot: { retryReason: "issue_continuation_needed" },
+      livenessState: "needs_followup",
+    } as const;
+
+    await recovery.escalateStrandedAssignedIssue({
+      issue: sourceIssue,
+      previousStatus: "in_progress",
+      latestRun,
+    });
+
+    const [updatedIssue] = await db.select().from(issues).where(eq(issues.id, sourceIssue.id));
+    expect(updatedIssue).toMatchObject({
+      status: "in_review",
+      assigneeAgentId: null,
+      assigneeUserId: null,
+    });
+    const [actionBeforeReconcile] = await db.select().from(issueRecoveryActions);
+    expect(actionBeforeReconcile).toMatchObject({
+      sourceIssueId: sourceIssue.id,
+      ownerType: "board",
+      ownerAgentId: null,
+      status: "active",
+      attemptCount: 1,
+      wakePolicy: expect.objectContaining({ type: "board_escalation" }),
+    });
+    expect(enqueueWakeup).not.toHaveBeenCalled();
+
+    const reconcileResult = await recovery.reconcileStrandedAssignedIssues();
+    expect(reconcileResult).toMatchObject({ escalated: 0, skipped: 1 });
+    const [actionAfterReconcile] = await db.select().from(issueRecoveryActions);
+    expect(actionAfterReconcile?.attemptCount).toBe(1);
+
+    const detail = await request(createApp()).get(`/api/issues/${sourceIssue.id}`).expect(200);
+    expect(detail.body).toMatchObject({
+      id: sourceIssue.id,
+      status: "in_review",
+      assigneeAgentId: null,
+      activeRecoveryAction: {
+        id: actionBeforeReconcile?.id,
+        ownerType: "board",
+        status: "active",
+      },
+    });
   });
 
   it("exposes active recovery actions on the issue read API", async () => {

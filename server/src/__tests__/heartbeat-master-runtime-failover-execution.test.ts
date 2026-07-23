@@ -199,13 +199,43 @@ describeEmbeddedPostgres("heartbeat master runtime failover execution", () => {
       model: "gpt-5.6-terra",
       modelReasoningEffort: "medium",
     });
-    expect(executeInput?.config).toMatchObject({
+    const runScratchDir = (
+      executeInput?.config.env as Record<string, unknown> | undefined
+    )?.PAPERCLIP_RUN_SCRATCH_DIR;
+    expect(runScratchDir).toEqual(expect.any(String));
+    expect(executeInput?.config).toEqual({
       promptTemplate: "Follow the heartbeat.",
       timeoutSec: 90,
       model: "gpt-5.6-terra",
       modelReasoningEffort: "medium",
+      env: {
+        PAPERCLIP_RUN_SCRATCH_DIR: runScratchDir,
+        PAPERCLIP_SCRATCH_DIR: runScratchDir,
+        PAPERCLIP_TASK_SCRATCH_DIR: runScratchDir,
+        PAPERCLIP_TMPDIR: runScratchDir,
+        TEMP: runScratchDir,
+        TMP: runScratchDir,
+        TMPDIR: runScratchDir,
+      },
+      paperclipRuntimeSkills: expect.arrayContaining(
+        [
+          "paperclip",
+          "paperclip-board",
+          "paperclip-converting-plans-to-tasks",
+          "paperclip-create-agent",
+          "para-memory-files",
+        ].map((runtimeName) =>
+          expect.objectContaining({
+            key: `paperclipai/paperclip/${runtimeName}`,
+            runtimeName,
+            source: expect.stringMatching(new RegExp(`/skills/${runtimeName}$`)),
+            sourceStatus: "available",
+          }),
+        ),
+      ),
     });
-    expect(executeInput?.context.paperclipMasterRuntime).toMatchObject({
+    expect(executeInput?.context.paperclipMasterRuntime).toEqual({
+      mode: "auto",
       sourceAdapterType: "claude_local",
       executionAdapterType: "codex_local",
       sourceRuntime: "claude",

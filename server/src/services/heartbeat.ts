@@ -8524,6 +8524,10 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
   }
 
   async function clearDetachedRunWarning(runId: string) {
+    // Synthetic run ids (e.g. "manual-<user>-review-static" from manually minted
+    // run JWTs) are not heartbeat_runs PKs; querying the uuid column with them
+    // throws before the filter can miss (TWX-2191).
+    if (!isUuidLike(runId)) return null;
     const updated = await db
       .update(heartbeatRuns)
       .set({
