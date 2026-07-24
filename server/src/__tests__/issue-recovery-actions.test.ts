@@ -1566,6 +1566,56 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     });
   });
 
+  it("marks a successful_run_missing_state action as process-only when its evidence carries the unmanaged-background-task marker (TWB-4997)", async () => {
+    const { companyId, managerId, sourceIssueId } = await seedCompany();
+    const recoveryActionSvc = issueRecoveryActionService(db);
+    const action = await recoveryActionSvc.upsertSourceScoped({
+      companyId,
+      sourceIssueId,
+      kind: "missing_disposition",
+      ownerType: "agent",
+      ownerAgentId: managerId,
+      cause: "successful_run_missing_state",
+      fingerprint: "successful-run-missing-state:fingerprint",
+      // The gate used to be a `cause === "process_lost"` allowlist, which missed exactly the
+      // incident that motivated it: a detached host watcher observed under a different cause.
+      evidence: { hasUnmanagedBackgroundTaskEvidence: true },
+      nextAction: "Choose and record a valid issue disposition.",
+      wakePolicy: { type: "wake_owner" },
+    });
+    const app = createApp();
+
+    const detail = await request(app).get(`/api/issues/${sourceIssueId}`).expect(200);
+    expect(detail.body.activeRecoveryAction).toMatchObject({
+      id: action.id,
+      hasProcessOnlyEvidence: true,
+    });
+  });
+
+  it("does not mark a successful_run_missing_state action as process-only when its evidence has no unmanaged-background-task marker", async () => {
+    const { companyId, managerId, sourceIssueId } = await seedCompany();
+    const recoveryActionSvc = issueRecoveryActionService(db);
+    const action = await recoveryActionSvc.upsertSourceScoped({
+      companyId,
+      sourceIssueId,
+      kind: "missing_disposition",
+      ownerType: "agent",
+      ownerAgentId: managerId,
+      cause: "successful_run_missing_state",
+      fingerprint: "successful-run-missing-state:no-evidence:fingerprint",
+      evidence: { hasUnmanagedBackgroundTaskEvidence: false },
+      nextAction: "Choose and record a valid issue disposition.",
+      wakePolicy: { type: "wake_owner" },
+    });
+    const app = createApp();
+
+    const detail = await request(app).get(`/api/issues/${sourceIssueId}`).expect(200);
+    expect(detail.body.activeRecoveryAction).toMatchObject({
+      id: action.id,
+      hasProcessOnlyEvidence: false,
+    });
+  });
+
   it("computes nextEligibleRetryAt from the provider-quota monitor backoff", async () => {
     const { companyId, sourceIssueId } = await seedCompany();
     const lastAttemptAt = new Date("2026-05-09T19:30:00.000Z");

@@ -10,12 +10,25 @@ import type {
 } from "@paperclipai/shared";
 import { PROVIDER_QUOTA_RECOVERY_DEFAULT_BACKOFF_MS } from "./recovery/backoff-constants.js";
 
-// Causes whose recovery evidence actually includes a detached PID, log tail,
-// or shell-watcher observation -- see `hasProcessOnlyEvidence` on
-// IssueRecoveryAction. Every other cause (workspace validation, missing
-// disposition, configuration, ...) carries no process evidence, so the
-// explanation would be irrelevant noise on those cards.
+// Legacy fallback for recovery-action rows persisted before TWB-4997 threaded
+// `hasUnmanagedBackgroundTaskEvidence` into the evidence payload itself (see
+// `hasProcessOnlyEvidenceForRow` below). Once no active rows predate that
+// change this allowlist can be dropped.
 const PROCESS_ONLY_EVIDENCE_CAUSES = new Set(["process_lost"]);
+
+// `hasProcessOnlyEvidence` on IssueRecoveryAction should reflect what the evidence actually
+// shows -- a detached PID/log-tail/unmanaged-background-task observation -- not just which
+// cause fired. That evidence can surface on any stranded cause (e.g.
+// `successful_run_missing_state`, not only `process_lost`), so read the marker
+// `recovery/service.ts` now records on the evidence payload, falling back to the old
+// cause-based allowlist for rows written before that marker existed.
+function hasProcessOnlyEvidenceForRow(row: IssueRecoveryActionRow): boolean {
+  const evidence = row.evidence as Record<string, unknown> | null;
+  if (evidence && typeof evidence.hasUnmanagedBackgroundTaskEvidence === "boolean") {
+    return evidence.hasUnmanagedBackgroundTaskEvidence;
+  }
+  return PROCESS_ONLY_EVIDENCE_CAUSES.has(row.cause);
+}
 
 const ACTIVE_RECOVERY_ACTION_STATUSES = ["active", "escalated"] as const satisfies readonly IssueRecoveryActionStatus[];
 const MAX_UPSERT_RETRIES = 3;
@@ -98,7 +111,7 @@ function toReadModel(row: IssueRecoveryActionRow): IssueRecoveryAction {
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
     nextEligibleRetryAt: nextEligibleRetryAtForRow(row),
-    hasProcessOnlyEvidence: PROCESS_ONLY_EVIDENCE_CAUSES.has(row.cause),
+    hasProcessOnlyEvidence: hasProcessOnlyEvidenceForRow(row),
   };
 }
 
