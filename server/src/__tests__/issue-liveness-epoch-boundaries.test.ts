@@ -259,6 +259,46 @@ describeEmbeddedPostgres("durable issue liveness epoch boundaries", () => {
     expect(await epoch(to.issueId)).toBe(1);
   });
 
+  it("re-points an approval link's approval_id (issue unchanged) and evaluates each side's pending state independently (TWB-5000 R8)", async () => {
+    const { companyId, issueId } = await seedIssue();
+    const oldApprovalId = randomUUID();
+    const newApprovalId = randomUUID();
+    await db.insert(approvals).values([
+      { id: oldApprovalId, companyId, type: "plan", status: "pending", payload: {} },
+      { id: newApprovalId, companyId, type: "plan", status: "pending", payload: {} },
+    ]);
+    await db.insert(issueApprovals).values({ companyId, issueId, approvalId: oldApprovalId });
+    expect(await epoch(issueId)).toBe(1);
+
+    // Re-point the same link's approval_id (issue_id untouched) to another
+    // pending approval — the OLD side must still bump for unlinking a
+    // pending approval, and the NEW side must bump for linking one, both
+    // against the same (unchanged) issue, so the epoch advances twice.
+    await db
+      .update(issueApprovals)
+      .set({ approvalId: newApprovalId })
+      .where(eq(issueApprovals.issueId, issueId));
+    expect(await epoch(issueId)).toBe(3);
+
+    // Re-point again to a decided (non-pending) approval. Only the OLD side
+    // (unlinking the still-pending newApprovalId) should bump; the NEW side
+    // must not, since the target approval is not pending.
+    const decidedApprovalId = randomUUID();
+    await db.insert(approvals).values({
+      id: decidedApprovalId,
+      companyId,
+      type: "plan",
+      status: "approved",
+      payload: {},
+      decidedAt: new Date(),
+    });
+    await db
+      .update(issueApprovals)
+      .set({ approvalId: decidedApprovalId })
+      .where(eq(issueApprovals.issueId, issueId));
+    expect(await epoch(issueId)).toBe(4);
+  });
+
   it("advances when a linked pending approval is deleted", async () => {
     const { companyId, issueId } = await seedIssue();
     const approvalId = randomUUID();
@@ -424,6 +464,33 @@ describeEmbeddedPostgres("durable issue liveness epoch boundaries", () => {
       .set({ status: "paused", updatedAt: new Date() })
       .where(eq(routines.id, routineId));
     expect(await epoch(execution.issueId)).toBe(executionEpochBefore + 1);
+  });
+
+  it("does not reset the retry bound on a routine's open execution issues for an inert-to-inert status change (TWB-5000 R4)", async () => {
+    const parent = await seedIssue();
+    const routineId = randomUUID();
+    await db.insert(routines).values({
+      id: routineId,
+      companyId: parent.companyId,
+      parentIssueId: parent.issueId,
+      title: "Bound routine",
+      status: "paused",
+    });
+    const execution = await seedIssueInCompany(parent.companyId, {
+      originKind: "routine_execution",
+      originId: routineId,
+    });
+    const executionEpochBefore = await epoch(execution.issueId);
+
+    // Neither side of a paused -> archived transition is 'active', so the
+    // bound execution issues' retry bound must be left untouched — a bare
+    // OLD.status IS DISTINCT FROM NEW.status check regressed this by bumping
+    // on every inert status transition, not just ones touching 'active'.
+    await db
+      .update(routines)
+      .set({ status: "archived", updatedAt: new Date() })
+      .where(eq(routines.id, routineId));
+    expect(await epoch(execution.issueId)).toBe(executionEpochBefore);
   });
 
   it("advances for app-layer issue status and assignee mutations", async () => {

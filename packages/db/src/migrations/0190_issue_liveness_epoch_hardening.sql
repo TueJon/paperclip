@@ -14,12 +14,17 @@
 -- other liveness trigger being AFTER) — see the comments at each CREATE TRIGGER
 -- below; switching them to AFTER looks like a consistency fix but breaks the
 -- cascade-delete case, where the linked rows are already gone by AFTER time.
+-- The DROP/CREATE TRIGGER statements below take ACCESS EXCLUSIVE on five
+-- tables (metadata-only, sub-millisecond) — bound how long they can queue
+-- behind a long-running transaction instead of stalling the migration.
+SET lock_timeout = '3s';--> statement-breakpoint
+
 CREATE OR REPLACE FUNCTION paperclip_bump_issue_liveness_epoch(
   target_company_id uuid,
   target_issue_id uuid
 ) RETURNS void
 LANGUAGE sql
-SET search_path = public
+SET search_path = pg_catalog, public, pg_temp
 AS $$
   UPDATE issues
   SET liveness_epoch = liveness_epoch + 1
@@ -30,7 +35,7 @@ $$;--> statement-breakpoint
 CREATE OR REPLACE FUNCTION paperclip_bump_interaction_liveness_epoch()
 RETURNS trigger
 LANGUAGE plpgsql
-SET search_path = public
+SET search_path = pg_catalog, public, pg_temp
 AS $$
 BEGIN
   IF TG_OP = 'INSERT' THEN
@@ -69,7 +74,7 @@ $$;--> statement-breakpoint
 CREATE OR REPLACE FUNCTION paperclip_bump_issue_approval_link_liveness_epoch()
 RETURNS trigger
 LANGUAGE plpgsql
-SET search_path = public
+SET search_path = pg_catalog, public, pg_temp
 AS $$
 BEGIN
   IF TG_OP = 'INSERT' THEN
@@ -130,7 +135,7 @@ FOR EACH ROW EXECUTE FUNCTION paperclip_bump_issue_approval_link_liveness_epoch(
 CREATE OR REPLACE FUNCTION paperclip_bump_approval_decision_liveness_epoch()
 RETURNS trigger
 LANGUAGE plpgsql
-SET search_path = public
+SET search_path = pg_catalog, public, pg_temp
 AS $$
 BEGIN
   IF TG_OP = 'DELETE' THEN
@@ -141,6 +146,7 @@ BEGIN
         WHERE company_id = OLD.company_id
           AND approval_id = OLD.id
         ORDER BY issue_id
+        FOR UPDATE
       )
       UPDATE issues
       SET liveness_epoch = liveness_epoch + 1
@@ -158,6 +164,7 @@ BEGIN
       WHERE company_id = NEW.company_id
         AND approval_id = NEW.id
       ORDER BY issue_id
+      FOR UPDATE
     )
     UPDATE issues
     SET liveness_epoch = liveness_epoch + 1
@@ -181,7 +188,7 @@ FOR EACH ROW EXECUTE FUNCTION paperclip_bump_approval_decision_liveness_epoch();
 CREATE OR REPLACE FUNCTION paperclip_bump_hold_member_liveness_epoch()
 RETURNS trigger
 LANGUAGE plpgsql
-SET search_path = public
+SET search_path = pg_catalog, public, pg_temp
 AS $$
 BEGIN
   IF TG_OP = 'INSERT' THEN
@@ -221,7 +228,7 @@ FOR EACH ROW EXECUTE FUNCTION paperclip_bump_hold_member_liveness_epoch();--> st
 CREATE OR REPLACE FUNCTION paperclip_bump_hold_release_liveness_epoch()
 RETURNS trigger
 LANGUAGE plpgsql
-SET search_path = public
+SET search_path = pg_catalog, public, pg_temp
 AS $$
 BEGIN
   IF OLD.mode = 'pause'
@@ -232,6 +239,7 @@ BEGIN
       WHERE company_id = OLD.company_id
         AND hold_id = OLD.id
       ORDER BY issue_id
+      FOR UPDATE
     )
     UPDATE issues
     SET liveness_epoch = liveness_epoch + 1
@@ -257,7 +265,7 @@ FOR EACH ROW EXECUTE FUNCTION paperclip_bump_hold_release_liveness_epoch();--> s
 CREATE OR REPLACE FUNCTION paperclip_bump_routine_binding_liveness_epoch()
 RETURNS trigger
 LANGUAGE plpgsql
-SET search_path = public
+SET search_path = pg_catalog, public, pg_temp
 AS $$
 BEGIN
   IF TG_OP = 'INSERT' THEN
@@ -295,8 +303,12 @@ BEGIN
 
   -- A user-patchable re-parent/rename that leaves the routine's own status
   -- unchanged must not reset the retry bound on every open execution issue
-  -- bound to it (TWB-4985 M2) — only an actual status transition does.
-  IF OLD.status IS DISTINCT FROM NEW.status THEN
+  -- bound to it (TWB-4985 M2) — only an actual status transition where at
+  -- least one side is 'active' does (TWB-5000 R4: a bare status-changed
+  -- check also bumped inert-to-inert transitions like paused -> archived,
+  -- widening the same fleet-wide blast radius M2 set out to shrink).
+  IF OLD.status IS DISTINCT FROM NEW.status
+    AND (OLD.status = 'active' OR NEW.status = 'active') THEN
     WITH targets AS (
       SELECT id
       FROM issues
@@ -306,11 +318,13 @@ BEGIN
         AND hidden_at IS NULL
         AND status NOT IN ('done', 'cancelled')
       ORDER BY id
+      FOR UPDATE
     )
     UPDATE issues
     SET liveness_epoch = liveness_epoch + 1
     FROM targets
-    WHERE issues.id = targets.id;
+    WHERE issues.company_id = NEW.company_id
+      AND issues.id = targets.id;
   END IF;
 
   RETURN NEW;
