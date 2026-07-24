@@ -63,4 +63,22 @@ describe("pause durability: continuation retry classification", () => {
       { errorCode: "timeout", livenessEpoch: 9 },
     ).consecutive).toBe(1);
   });
+
+  it("counts legacy retries without epoch metadata only in the initial epoch", () => {
+    const legacyFailure = {
+      status: "failed",
+      errorCode: "timeout",
+      contextSnapshot: { retryReason: "issue_continuation_needed" },
+      finishedAt: new Date("2026-07-24T18:00:00.000Z"),
+    };
+
+    expect(summarizeContinuationRetriesForEpoch(
+      [legacyFailure],
+      { errorCode: "timeout", livenessEpoch: 0 },
+    ).consecutive).toBe(1);
+    expect(summarizeContinuationRetriesForEpoch(
+      [legacyFailure],
+      { errorCode: "timeout", livenessEpoch: 1 },
+    ).consecutive).toBe(0);
+  });
 });

@@ -326,7 +326,9 @@ export function summarizeContinuationRetriesForEpoch(
     const rowLivenessEpoch =
       typeof ctx.livenessEpoch === "number" && Number.isInteger(ctx.livenessEpoch)
         ? ctx.livenessEpoch
-        : null;
+        // Runs persisted before liveness epochs existed belong to the initial
+        // issue epoch; they must not receive a fresh retry after migration.
+        : 0;
     if (rowLivenessEpoch !== input.livenessEpoch) break;
     if (
       !UNSUCCESSFUL_HEARTBEAT_RUN_TERMINAL_STATUSES.includes(
