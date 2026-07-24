@@ -11,7 +11,7 @@ export type IssueLivenessPrimitiveResolverIssueRow = {
   originKind: string | null;
   originId: string | null;
   monitorNextCheckAt: Date | null;
-  executionState: { currentParticipant?: unknown } | null;
+  executionState: { status?: unknown; currentParticipant?: unknown } | null;
 };
 
 // TWB-4849 (Phase 4A of TWB-4753): route-facing resolver for
@@ -35,6 +35,12 @@ export async function resolveIssueLivenessPrimitive(
   db: Db,
   issue: IssueLivenessPrimitiveResolverIssueRow,
   signals: {
+    // Must already be filtered to non-terminal, non-hidden blockers (e.g.
+    // via `hasLiveBlockingIssue`/`svc.hasLiveBlocker` in issues.ts) -- this
+    // resolver does not re-derive liveness from a raw relation count, so a
+    // caller passing an unfiltered "blockedBy.length > 0" will over-report
+    // `blocker` on issues whose blocker is actually done/cancelled/hidden
+    // (TWB-4984).
     hasLiveBlocker: boolean;
     activeRecoveryAction: { id: string } | null;
   },
@@ -59,7 +65,10 @@ export async function resolveIssueLivenessPrimitive(
     hasActiveRun: false,
     hasPendingWake: false,
     hasLiveBlocker: signals.hasLiveBlocker,
-    hasExecutionParticipant: Boolean(issue.executionState?.currentParticipant),
+    hasExecutionParticipant: Boolean(
+      issue.executionState?.status === "pending" &&
+        issue.executionState.currentParticipant,
+    ),
     activeRecoveryAction: signals.activeRecoveryAction,
   });
 }

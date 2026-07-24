@@ -5567,7 +5567,7 @@ export function issueRoutes(
       activeRecoveryAction,
     });
     const livenessPrimitive = await resolveIssueLivenessPrimitive(db, issue, {
-      hasLiveBlocker: relationsWithRecoveryActions.blockedBy.length > 0,
+      hasLiveBlocker: await svc.hasLiveBlocker(issue.companyId, issue.id, db),
       activeRecoveryAction: revalidatedActiveRecoveryAction
         ? { id: revalidatedActiveRecoveryAction.id }
         : null,
@@ -5864,7 +5864,7 @@ export function issueRoutes(
       activeRecoveryAction,
     });
     const livenessPrimitive = await resolveIssueLivenessPrimitive(db, issue, {
-      hasLiveBlocker: relationsWithRecoveryActions.blockedBy.length > 0,
+      hasLiveBlocker: await svc.hasLiveBlocker(issue.companyId, issue.id, db),
       activeRecoveryAction: revalidatedActiveRecoveryAction
         ? { id: revalidatedActiveRecoveryAction.id }
         : null,
