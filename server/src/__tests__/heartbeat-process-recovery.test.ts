@@ -39,6 +39,8 @@ import {
   issues,
   projects,
   projectWorkspaces,
+  routineRuns,
+  routines,
   workspaceOperations,
 } from "@paperclipai/db";
 import {
@@ -380,6 +382,8 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
     await db.delete(issueRecoveryActions);
     await db.delete(issueTreeHoldMembers);
     await db.delete(issueTreeHolds);
+    await db.delete(routineRuns);
+    await db.delete(routines);
     for (let attempt = 0; attempt < 5; attempt += 1) {
       await db.delete(issueComments);
       await db.delete(issueDocuments);
@@ -1181,6 +1185,44 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
     });
 
     return { companyId, agentId, runId, wakeupRequestId, issueId };
+  }
+
+  async function bindRoutineContinuation(input: {
+    companyId: string;
+    agentId: string;
+    issueId: string;
+    kind: "tracker" | "execution";
+    status?: string;
+    concurrencyPolicy?: string;
+    originIdOverride?: string;
+  }) {
+    const routineId = randomUUID();
+    await db.insert(routines).values({
+      id: routineId,
+      companyId: input.companyId,
+      parentIssueId: input.kind === "tracker" ? input.issueId : null,
+      title: "Routine continuation",
+      assigneeAgentId: input.agentId,
+      status: input.status ?? "active",
+      concurrencyPolicy: input.concurrencyPolicy ?? "coalesce_if_active",
+    });
+    if (input.kind === "execution") {
+      await db
+        .update(issues)
+        .set({
+          originKind: "routine_execution",
+          originId: input.originIdOverride ?? routineId,
+        })
+        .where(eq(issues.id, input.issueId));
+      await db.insert(routineRuns).values({
+        companyId: input.companyId,
+        routineId,
+        source: "schedule",
+        status: "issue_created",
+        linkedIssueId: input.issueId,
+      });
+    }
+    return routineId;
   }
 
   it("keeps a local run active when the recorded pid is still alive", async () => {
@@ -2895,6 +2937,132 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
       .from(activityLog)
       .where(eq(activityLog.entityId, issueId));
     expect(activity.some((event) => event.action === "issue.successful_run_handoff_required")).toBe(true);
+  });
+
+  it.each(["tracker", "execution"] as const)(
+    "recognizes an active routine %s end-to-end without recovery side effects",
+    async (kind) => {
+      const { companyId, agentId, runId, issueId } = await seedQueuedIssueRunFixture();
+      await bindRoutineContinuation({ companyId, agentId, issueId, kind });
+      mockAdapterExecute.mockImplementationOnce(async (ctx: { runId: string }) => {
+        await db.insert(issueComments).values({
+          companyId,
+          issueId,
+          authorAgentId: agentId,
+          createdByRunId: ctx.runId,
+          body: "Routine-owned work remains in progress until the next scheduled fire.",
+        });
+        return {
+          exitCode: 0,
+          signal: null,
+          timedOut: false,
+          errorMessage: null,
+          summary: "Routine-owned work remains in progress.",
+          provider: "test",
+          model: "test-model",
+        };
+      });
+      const heartbeat = heartbeatService(db);
+
+      await heartbeat.resumeQueuedRuns();
+      await waitForRunToSettle(heartbeat, runId, 5_000);
+      await waitForHeartbeatIdle(db, 5_000);
+      const reconciliation = await heartbeat.reconcileStrandedAssignedIssues();
+
+      expect(reconciliation.issueIds).not.toContain(issueId);
+      expect(reconciliation.escalated).toBe(0);
+      expect(reconciliation.continuationRequeued).toBe(0);
+
+      const wakeups = await db
+        .select()
+        .from(agentWakeupRequests)
+        .where(eq(agentWakeupRequests.companyId, companyId));
+      expect(wakeups.some((wakeup) => wakeup.reason === "finish_successful_run_handoff")).toBe(false);
+
+      const comments = await db.select().from(issueComments).where(eq(issueComments.issueId, issueId));
+      expect(comments.some((comment) => comment.body === SUCCESSFUL_RUN_HANDOFF_REQUIRED_NOTICE_BODY)).toBe(false);
+      expect(comments.some((comment) => comment.body === SUCCESSFUL_RUN_HANDOFF_EXHAUSTED_NOTICE_BODY)).toBe(false);
+
+      await expect(
+        db
+          .select()
+          .from(issueRecoveryActions)
+          .where(eq(issueRecoveryActions.sourceIssueId, issueId)),
+      ).resolves.toHaveLength(0);
+      await expect(sourceBlockerIssueIds(companyId, issueId)).resolves.toEqual([]);
+      await expect(
+        db.select({ status: issues.status }).from(issues).where(eq(issues.id, issueId)),
+      ).resolves.toEqual([{ status: "in_progress" }]);
+    },
+  );
+
+  it("keeps paused, archived, mismatched, and always-enqueue routine executions uncovered", async () => {
+    const cases = [
+      { status: "paused" },
+      { status: "archived" },
+      { originIdOverride: randomUUID() },
+      { concurrencyPolicy: "always_enqueue" },
+    ];
+    const fixtures = [];
+    for (const routineCase of cases) {
+      const fixture = await seedQueuedIssueRunFixture();
+      await bindRoutineContinuation({
+        companyId: fixture.companyId,
+        agentId: fixture.agentId,
+        issueId: fixture.issueId,
+        kind: "execution",
+        ...routineCase,
+      });
+      fixtures.push(fixture);
+    }
+    mockAdapterExecute.mockImplementation(async (ctx: { runId: string }) => {
+      const run = await db
+        .select({
+          companyId: heartbeatRuns.companyId,
+          agentId: heartbeatRuns.agentId,
+          context: heartbeatRuns.contextSnapshot,
+        })
+        .from(heartbeatRuns)
+        .where(eq(heartbeatRuns.id, ctx.runId))
+        .then((rows) => rows[0]!);
+      const issueId = String((run.context as Record<string, unknown>).issueId);
+      await db.insert(issueComments).values({
+        companyId: run.companyId,
+        issueId,
+        authorAgentId: run.agentId,
+        createdByRunId: ctx.runId,
+        body: "No durable routine continuation owns this issue.",
+      });
+      return {
+        exitCode: 0,
+        signal: null,
+        timedOut: false,
+        errorMessage: null,
+        summary: "Issue remains in progress without a durable path.",
+        provider: "test",
+        model: "test-model",
+      };
+    });
+    const heartbeat = heartbeatService(db);
+
+    await heartbeat.resumeQueuedRuns();
+    for (const fixture of fixtures) {
+      await waitForRunToSettle(heartbeat, fixture.runId, 5_000);
+    }
+    const handoffWakeups = await waitForValue(async () => {
+      const rows = await db.select().from(agentWakeupRequests);
+      const matches = rows.filter((wakeup) => wakeup.reason === "finish_successful_run_handoff");
+      return matches.length === fixtures.length ? matches : null;
+    }, 5_000);
+
+    expect(handoffWakeups).toHaveLength(fixtures.length);
+    for (const fixture of fixtures) {
+      const handoffComment = await waitForValue(async () => {
+        const comments = await db.select().from(issueComments).where(eq(issueComments.issueId, fixture.issueId));
+        return comments.find((comment) => comment.body === SUCCESSFUL_RUN_HANDOFF_REQUIRED_NOTICE_BODY) ?? null;
+      }, 5_000);
+      expect(handoffComment).toBeTruthy();
+    }
   });
 
   it("requeues a missing-disposition handoff when the previous corrective wake was cancelled", async () => {

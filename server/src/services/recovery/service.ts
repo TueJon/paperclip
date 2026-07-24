@@ -24,6 +24,7 @@ import {
   issueRelations,
   issueThreadInteractions,
   issues,
+  routines,
 } from "@paperclipai/db";
 import { parseObject, asBoolean, asNumber } from "../../adapters/utils.js";
 import { runningProcesses } from "../../adapters/index.js";
@@ -55,6 +56,7 @@ import {
   DEFAULT_MAX_SUCCESSFUL_RUN_HANDOFF_ATTEMPTS,
   FINISH_SUCCESSFUL_RUN_HANDOFF_REASON,
   SUCCESSFUL_RUN_MISSING_STATE_REASON,
+  activeRoutineContinuationWhere,
   buildSuccessfulRunHandoffExhaustedNotice,
   noticeMetadataReferencesRecoveryAction,
   type SuccessfulRunHandoffNotice,
@@ -857,22 +859,39 @@ export function recoveryService(db: Db, deps: { enqueueWakeup: RecoveryWakeup })
   async function hasPersistedDurableWaitPath(issue: typeof issues.$inferSelect) {
     if (issue.monitorNextCheckAt) return true;
 
-    return db
-      .select({ id: issueRelations.issueId })
-      .from(issueRelations)
-      .innerJoin(issues, eq(issueRelations.issueId, issues.id))
-      .where(
-        and(
-          eq(issueRelations.companyId, issue.companyId),
-          eq(issueRelations.relatedIssueId, issue.id),
-          eq(issueRelations.type, "blocks"),
-          eq(issues.companyId, issue.companyId),
-          notInArray(issues.status, ["done", "cancelled"]),
-          isNull(issues.hiddenAt),
-        ),
-      )
-      .limit(1)
-      .then((rows) => Boolean(rows[0]));
+    const [activeRoutine, blocker] = await Promise.all([
+      db
+        .select({ id: routines.id })
+        .from(routines)
+        .where(
+          activeRoutineContinuationWhere({
+            companyId: issue.companyId,
+            issueId: issue.id,
+            originKind: issue.originKind,
+            originId: issue.originId,
+          }),
+        )
+        .limit(1)
+        .then((rows) => rows[0] ?? null),
+      db
+        .select({ id: issueRelations.issueId })
+        .from(issueRelations)
+        .innerJoin(issues, eq(issueRelations.issueId, issues.id))
+        .where(
+          and(
+            eq(issueRelations.companyId, issue.companyId),
+            eq(issueRelations.relatedIssueId, issue.id),
+            eq(issueRelations.type, "blocks"),
+            eq(issues.companyId, issue.companyId),
+            notInArray(issues.status, ["done", "cancelled"]),
+            isNull(issues.hiddenAt),
+          ),
+        )
+        .limit(1)
+        .then((rows) => rows[0] ?? null),
+    ]);
+
+    return Boolean(activeRoutine || blocker);
   }
 
   async function hasQueuedIssueWake(companyId: string, issueId: string, agentId?: string | null) {

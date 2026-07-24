@@ -1,6 +1,6 @@
-import { and, eq, inArray, or } from "drizzle-orm";
+import { and, eq, inArray, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { agentWakeupRequests, agents, heartbeatRuns, issues, routines } from "@paperclipai/db";
+import { agentWakeupRequests, agents, heartbeatRuns, issues, routineRuns, routines } from "@paperclipai/db";
 import type { IssueCommentMetadata, IssueCommentPresentation, RunLivenessState } from "@paperclipai/shared";
 import { withRecoveryModelProfileHint } from "./model-profile-hint.js";
 
@@ -47,18 +47,18 @@ export const ROUTINE_EXECUTION_ORIGIN_KIND = "routine_execution";
 /**
  * Drizzle `where` for "an active routine drives this issue's next action".
  *
- * A routine's continuation path binds to an issue in two ways, and BOTH must be
- * treated as routine-driven so the successful-run-handoff resolver and the
- * stranded-issue-recovery sweep skip them (TWX-1228):
+ * A routine's continuation path binds to an issue in two ways:
  *   1. the issue is the routine's parent tracker (`routines.parentIssueId`), or
- *   2. the issue is a live routine-execution instance (`originKind ===
- *      "routine_execution"`, `originId === routine.id`) that the routine
- *      re-wakes / coalesces into on each fire.
+ *   2. the issue is the current reusable routine-execution target.
  *
- * Case 2 was previously missed: a routine-execution issue left `in_progress`
- * (the intended posture between fires) was nagged for a disposition, which
- * agents mis-resolved as `blocked`, triggering CEO recovery — the loop this
- * helper closes.
+ * Execution provenance alone is not liveness. The routine must use a reusable
+ * concurrency policy and its latest persisted dispatch must link this exact
+ * issue. `always_enqueue`, historical, superseded, failed, and still-unlinked
+ * executions therefore fail closed.
+ *
+ * Keep both successful-run handoff and stranded-work reconciliation on this
+ * predicate. Splitting the query was the integration regression behind
+ * TWB-4753.
  */
 export function activeRoutineContinuationWhere(input: {
   companyId: string;
@@ -67,14 +67,32 @@ export function activeRoutineContinuationWhere(input: {
   originId: string | null;
 }) {
   const boundToTracker = eq(routines.parentIssueId, input.issueId);
-  const boundToExecutionInstance =
+  const boundToReusableExecution =
     input.originKind === ROUTINE_EXECUTION_ORIGIN_KIND && input.originId
-      ? eq(routines.id, input.originId)
+      ? and(
+          eq(routines.id, input.originId),
+          inArray(routines.concurrencyPolicy, ["coalesce_if_active", "skip_if_active"]),
+          sql`exists (
+            select 1
+            from (
+              select
+                latest_routine_run.linked_issue_id,
+                latest_routine_run.status
+              from ${routineRuns} latest_routine_run
+              where latest_routine_run.company_id = ${routines.companyId}
+                and latest_routine_run.routine_id = ${routines.id}
+              order by latest_routine_run.created_at desc, latest_routine_run.id desc
+              limit 1
+            ) current_routine_target
+            where current_routine_target.linked_issue_id = ${input.issueId}
+              and current_routine_target.status in ('issue_created', 'coalesced', 'skipped')
+          )`,
+        )
       : null;
   return and(
     eq(routines.companyId, input.companyId),
     eq(routines.status, "active"),
-    boundToExecutionInstance ? or(boundToTracker, boundToExecutionInstance) : boundToTracker,
+    boundToReusableExecution ? or(boundToTracker, boundToReusableExecution) : boundToTracker,
   );
 }
 
