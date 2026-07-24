@@ -240,6 +240,7 @@ import {
   type RuntimeStatusUpdate,
   type SessionCompactionPolicy,
 } from "@paperclipai/adapter-utils";
+import { isPaperclipApiPreflightError } from "@paperclipai/adapter-utils/execution-target";
 import {
   readPaperclipSkillSyncPreference,
   UNMANAGED_BACKGROUND_TASK_LIVENESS_REASON,
@@ -8177,8 +8178,6 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
         monitorAttemptCount: issues.monitorAttemptCount,
         monitorScheduledBy: issues.monitorScheduledBy,
         projectId: issues.projectId,
-        originKind: issues.originKind,
-        originId: issues.originId,
       })
       .from(issues)
       .where(and(eq(issues.id, issueId), eq(issues.companyId, run.companyId)))
@@ -14487,7 +14486,17 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
 
       let adapterResult: Awaited<ReturnType<typeof adapter.execute>>;
       try {
-        const adapterContext = { ...context };
+        const adapterContext: Record<string, unknown> = {
+          ...context,
+          ...(adapter.supportsLocalAgentJwt
+            ? {
+                paperclipApiPreflight: {
+                  required: true,
+                  endpoint: "/api/agents/me",
+                },
+              }
+            : {}),
+        };
         const runtimeMcpServers = await buildPaperclipRuntimeMcpServers({
           db,
           agent,
@@ -14989,11 +14998,13 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
       );
       const workspaceValidationFailure = isWorkspaceValidationFailure(err) ? err : null;
       const configurationIncompleteFailure = isConfigurationIncompleteFailure(err) ? err : null;
+      const paperclipApiPreflightFailure = isPaperclipApiPreflightError(err) ? err : null;
       const recordedResponsibleUserDenialCode =
         normalizeResponsibleUserDenialCode((await getRun(run.id).catch(() => null))?.errorCode);
       const failureErrorCode =
         workspaceValidationFailure?.code
         ?? configurationIncompleteFailure?.code
+        ?? paperclipApiPreflightFailure?.code
         ?? recordedResponsibleUserDenialCode
         ?? "adapter_failed";
       logger.error({ err, runId }, "heartbeat execution failed");
@@ -15021,7 +15032,11 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
         resultJson: mergeRunStopMetadataForAgent(agent, "failed", {
           errorCode: failureErrorCode,
           errorMessage: message,
-          resultJson: workspaceValidationFailure?.resultJson ?? configurationIncompleteFailure?.resultJson ?? null,
+          resultJson:
+            workspaceValidationFailure?.resultJson
+            ?? configurationIncompleteFailure?.resultJson
+            ?? paperclipApiPreflightFailure?.resultJson
+            ?? null,
         }),
         stdoutExcerpt,
         stderrExcerpt,

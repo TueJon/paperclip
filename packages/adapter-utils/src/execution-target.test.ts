@@ -1,13 +1,36 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import * as ssh from "./ssh.js";
 import * as serverUtils from "./server-utils.js";
 import {
   adapterExecutionTargetUsesManagedHome,
   ensureAdapterExecutionTargetRuntimeCommandInstalled,
+  preflightPaperclipApiReachability,
   resolveAdapterExecutionTargetCwd,
   runAdapterExecutionTargetProcess,
   runAdapterExecutionTargetShellCommand,
 } from "./execution-target.js";
+
+async function listenTestServer(
+  handler: (request: IncomingMessage, response: ServerResponse) => void,
+): Promise<{ url: string; close: () => Promise<void> }> {
+  const server = createServer(handler);
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      server.off("error", reject);
+      resolve();
+    });
+  });
+  const address = server.address();
+  if (!address || typeof address === "string") throw new Error("Test server did not expose a port");
+  return {
+    url: `http://127.0.0.1:${address.port}`,
+    close: () => new Promise<void>((resolve, reject) => {
+      server.close((error) => error ? reject(error) : resolve());
+    }),
+  };
+}
 
 describe("runAdapterExecutionTargetShellCommand", () => {
   afterEach(() => {
@@ -279,6 +302,167 @@ describe("runAdapterExecutionTargetProcess", () => {
         },
       }),
     );
+  });
+
+  it("launches the executor only after the authenticated API preflight succeeds", async () => {
+    const onLog = vi.fn(async () => {});
+    const runChildProcessSpy = vi
+      .spyOn(serverUtils, "runChildProcess")
+      .mockResolvedValueOnce({
+        exitCode: 0,
+        signal: null,
+        timedOut: false,
+        stdout: JSON.stringify({ ok: true }),
+        stderr: "",
+        pid: 101,
+        startedAt: new Date().toISOString(),
+      })
+      .mockResolvedValueOnce({
+        exitCode: 0,
+        signal: null,
+        timedOut: false,
+        stdout: "executor output",
+        stderr: "",
+        pid: 102,
+        startedAt: new Date().toISOString(),
+      });
+
+    const result = await runAdapterExecutionTargetProcess(
+      "run-preflight-ok",
+      null,
+      "agent-cli",
+      ["--json"],
+      {
+        cwd: "/tmp/local",
+        env: {
+          PAPERCLIP_API_URL: "http://paperclip.test",
+          PAPERCLIP_API_KEY: "secret-run-token",
+        },
+        timeoutSec: 60,
+        graceSec: 2,
+        onLog,
+        paperclipApiPreflight: {
+          expectedAgentId: "agent-1",
+          timeoutSec: 3,
+        },
+      },
+    );
+
+    expect(result.stdout).toBe("executor output");
+    expect(runChildProcessSpy).toHaveBeenCalledTimes(2);
+    expect(runChildProcessSpy.mock.calls[0]?.[1]).toBe("node");
+    expect(runChildProcessSpy.mock.calls[1]?.[1]).toBe("agent-cli");
+    expect(onLog).toHaveBeenCalledWith(
+      "stdout",
+      "[paperclip] Paperclip API preflight passed (authenticated GET /api/agents/me from executor surface).\n",
+    );
+  });
+
+  it("classifies an unreachable API and does not launch the executor or expose credentials", async () => {
+    const onLog = vi.fn(async () => {});
+    const runChildProcessSpy = vi
+      .spyOn(serverUtils, "runChildProcess")
+      .mockResolvedValueOnce({
+        exitCode: 6,
+        signal: null,
+        timedOut: false,
+        stdout: JSON.stringify({ ok: false, classification: "unreachable" }),
+        stderr: "",
+        pid: 103,
+        startedAt: new Date().toISOString(),
+      });
+
+    const error = await runAdapterExecutionTargetProcess(
+      "run-preflight-failed",
+      null,
+      "agent-cli",
+      ["--json"],
+      {
+        cwd: "/tmp/local",
+        env: {
+          PAPERCLIP_API_URL: "http://paperclip.test",
+          PAPERCLIP_API_KEY: "secret-run-token",
+        },
+        timeoutSec: 60,
+        graceSec: 2,
+        onLog,
+        paperclipApiPreflight: {
+          expectedAgentId: "agent-1",
+          timeoutSec: 3,
+        },
+      },
+    ).catch((caught: unknown) => caught);
+
+    expect(error).toMatchObject({
+      name: "PaperclipApiPreflightError",
+      code: "paperclip_api_unreachable",
+      classification: "unreachable",
+      resultJson: {
+        paperclipApiPreflight: {
+          phase: "executor_start",
+          endpoint: "/api/agents/me",
+          authenticated: true,
+          classification: "unreachable",
+        },
+      },
+    });
+    expect(String(error)).not.toContain("secret-run-token");
+    expect(String(error)).not.toContain("http://paperclip.test");
+    expect(JSON.stringify(onLog.mock.calls)).not.toContain("secret-run-token");
+    expect(JSON.stringify(onLog.mock.calls)).not.toContain("http://paperclip.test");
+    expect(runChildProcessSpy).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("preflightPaperclipApiReachability", () => {
+  it("authenticates and verifies the expected agent against a reachable API", async () => {
+    const server = await listenTestServer((request, response) => {
+      expect(request.url).toBe("/api/agents/me");
+      expect(request.headers.authorization).toBe("Bearer run-token");
+      response.writeHead(200, { "content-type": "application/json" });
+      response.end(JSON.stringify({ id: "agent-1" }));
+    });
+    try {
+      await expect(preflightPaperclipApiReachability({
+        runId: "run-live-preflight",
+        target: null,
+        cwd: process.cwd(),
+        env: {
+          ...process.env,
+          PAPERCLIP_API_URL: server.url,
+          PAPERCLIP_API_KEY: "run-token",
+        } as Record<string, string>,
+        expectedAgentId: "agent-1",
+        timeoutSec: 2,
+      })).resolves.toBeUndefined();
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("fails promptly with paperclip_api_unreachable when the API cannot be reached", async () => {
+    const server = await listenTestServer((_request, response) => response.end());
+    const unreachableUrl = server.url;
+    await server.close();
+
+    const error = await preflightPaperclipApiReachability({
+      runId: "run-live-preflight-unreachable",
+      target: null,
+      cwd: process.cwd(),
+      env: {
+        ...process.env,
+        PAPERCLIP_API_URL: unreachableUrl,
+        PAPERCLIP_API_KEY: "run-token",
+      } as Record<string, string>,
+      expectedAgentId: "agent-1",
+      timeoutSec: 1,
+    }).catch((caught: unknown) => caught);
+
+    expect(error).toMatchObject({
+      name: "PaperclipApiPreflightError",
+      code: "paperclip_api_unreachable",
+      classification: "unreachable",
+    });
   });
 });
 

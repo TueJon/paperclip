@@ -1,3 +1,4 @@
+import { createServer } from "node:http";
 import { randomUUID } from "node:crypto";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { eq, sql } from "drizzle-orm";
@@ -24,6 +25,7 @@ import {
 } from "./helpers/embedded-postgres.js";
 import { heartbeatService, resolveHeartbeatSchedulingSuppression } from "../services/heartbeat.ts";
 import { instanceSettingsService } from "../services/instance-settings.ts";
+import { verifyLocalAgentJwt } from "../agent-auth-jwt.js";
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
@@ -297,33 +299,91 @@ describeEmbeddedPostgres("heartbeat worktree suppression", () => {
 
   it("still creates live-plane assignment runs when suppression is not active", async () => {
     const { agentId, issueId } = await insertAgentAndIssue();
-    await db
-      .update(issues)
-      .set({ status: "in_review", updatedAt: new Date() })
-      .where(eq(issues.id, issueId));
+    const previousJwtSecret = process.env.PAPERCLIP_AGENT_JWT_SECRET;
+    const previousApiUrl = process.env.PAPERCLIP_API_URL;
+    const previousRuntimeApiUrl = process.env.PAPERCLIP_RUNTIME_API_URL;
+    const restoreEnvironment = () => {
+      if (previousJwtSecret === undefined) delete process.env.PAPERCLIP_AGENT_JWT_SECRET;
+      else process.env.PAPERCLIP_AGENT_JWT_SECRET = previousJwtSecret;
+      if (previousApiUrl === undefined) delete process.env.PAPERCLIP_API_URL;
+      else process.env.PAPERCLIP_API_URL = previousApiUrl;
+      if (previousRuntimeApiUrl === undefined) delete process.env.PAPERCLIP_RUNTIME_API_URL;
+      else process.env.PAPERCLIP_RUNTIME_API_URL = previousRuntimeApiUrl;
+    };
+    process.env.PAPERCLIP_AGENT_JWT_SECRET = "heartbeat-worktree-suppression-live-plane-secret";
 
-    const heartbeat = heartbeatService(db, { runtimeEnv: {} });
-
-    const run = await heartbeat.wakeup(agentId, {
-      source: "assignment",
-      triggerDetail: "system",
-      reason: "issue_assigned",
-      payload: { issueId },
-      contextSnapshot: { issueId, wakeReason: "issue_assigned", skipIssueComment: true },
-      requestedByActorType: "system",
-      requestedByActorId: "issue_assignment",
+    const preflightServer = createServer((request, response) => {
+      if (request.url !== "/api/agents/me" || request.method !== "GET") {
+        response.writeHead(404, { "content-type": "application/json" });
+        response.end("{}");
+        return;
+      }
+      const authorization = request.headers.authorization;
+      const token =
+        typeof authorization === "string" && authorization.startsWith("Bearer ")
+          ? authorization.slice("Bearer ".length)
+          : "";
+      const tokenClaims = token ? verifyLocalAgentJwt(token) : null;
+      if (!tokenClaims || tokenClaims.sub !== agentId) {
+        response.writeHead(401, { "content-type": "application/json" });
+        response.end(JSON.stringify({ error: "invalid_api_token" }));
+        return;
+      }
+      response.writeHead(200, { "content-type": "application/json" });
+      response.end(JSON.stringify({ id: tokenClaims.sub }));
     });
+    await new Promise<void>((resolve, reject) => {
+      preflightServer.once("error", reject);
+      preflightServer.listen(0, "127.0.0.1", () => {
+        preflightServer.off("error", reject);
+        resolve();
+      });
+    });
+    const address = preflightServer.address();
+    if (!address || typeof address === "string") {
+      await new Promise<void>((resolve, reject) => {
+        preflightServer.close((error) => error ? reject(error) : resolve());
+      });
+      restoreEnvironment();
+      throw new Error("Failed to determine preflight server address");
+    }
+    process.env.PAPERCLIP_API_URL = `http://127.0.0.1:${address.port}`;
+    process.env.PAPERCLIP_RUNTIME_API_URL = `http://127.0.0.1:${address.port}`;
 
-    expect(run).not.toBeNull();
-    const terminalStatus = await waitForCompletedRun(run!.id, agentId);
-    await heartbeat.waitForRunExecutionDrain(run!.id);
-    expect(terminalStatus).toBe("succeeded");
+    try {
+      await db
+        .update(issues)
+        .set({ status: "in_review", updatedAt: new Date() })
+        .where(eq(issues.id, issueId));
 
-    const runCount = await db
-      .select({ count: sql<number>`count(*)::int` })
-      .from(heartbeatRuns)
-      .then((rows) => rows[0]?.count ?? 0);
-    expect(runCount).toBe(1);
+      const heartbeat = heartbeatService(db, { runtimeEnv: {} });
+
+      const run = await heartbeat.wakeup(agentId, {
+        source: "assignment",
+        triggerDetail: "system",
+        reason: "issue_assigned",
+        payload: { issueId },
+        contextSnapshot: { issueId, wakeReason: "issue_assigned", skipIssueComment: true },
+        requestedByActorType: "system",
+        requestedByActorId: "issue_assignment",
+      });
+
+      expect(run).not.toBeNull();
+      const terminalStatus = await waitForCompletedRun(run!.id, agentId);
+      await heartbeat.waitForRunExecutionDrain(run!.id);
+      expect(terminalStatus).toBe("succeeded");
+
+      const runCount = await db
+        .select({ count: sql<number>`count(*)::int` })
+        .from(heartbeatRuns)
+        .then((rows) => rows[0]?.count ?? 0);
+      expect(runCount).toBe(1);
+    } finally {
+      await new Promise<void>((resolve, reject) => {
+        preflightServer.close((error) => error ? reject(error) : resolve());
+      });
+      restoreEnvironment();
+    }
   }, 10_000);
 
   it("recognizes explicit restore-in-progress suppression", () => {

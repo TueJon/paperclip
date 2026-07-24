@@ -194,6 +194,64 @@ describe("sandbox adapter execution targets", () => {
     });
   });
 
+  it("runs the authenticated API preflight inside the sandbox before the executor", async () => {
+    const runner = {
+      execute: vi.fn(async (request: { command: string }) => ({
+        exitCode: 0,
+        signal: null,
+        timedOut: false,
+        stdout: request.command === "node" ? JSON.stringify({ ok: true }) : "agent complete\n",
+        stderr: "",
+        pid: null,
+        startedAt: new Date().toISOString(),
+      })),
+    };
+    const target: AdapterSandboxExecutionTarget = {
+      kind: "remote",
+      transport: "sandbox",
+      providerKey: "acme-sandbox",
+      remoteCwd: "/workspace",
+      runner,
+    };
+
+    const result = await runAdapterExecutionTargetProcess(
+      "run-sandbox-preflight",
+      target,
+      "agent-cli",
+      ["--json"],
+      {
+        cwd: "/local/workspace",
+        env: {
+          PAPERCLIP_API_URL: "http://127.0.0.1:41234",
+          PAPERCLIP_API_KEY: "bridge-token",
+        },
+        timeoutSec: 60,
+        graceSec: 1,
+        onLog: async () => {},
+        paperclipApiPreflight: {
+          expectedAgentId: "agent-1",
+        },
+      },
+    );
+
+    expect(result.stdout).toBe("agent complete\n");
+    expect(runner.execute).toHaveBeenCalledTimes(2);
+    expect(runner.execute.mock.calls[0]?.[0]).toMatchObject({
+      command: "node",
+      cwd: "/workspace",
+      timeoutMs: 5000,
+      env: expect.objectContaining({
+        PAPERCLIP_API_URL: "http://127.0.0.1:41234",
+        PAPERCLIP_API_KEY: "bridge-token",
+        PAPERCLIP_PREFLIGHT_EXPECTED_AGENT_ID: "agent-1",
+      }),
+    });
+    expect(runner.execute.mock.calls[1]?.[0]).toMatchObject({
+      command: "agent-cli",
+      cwd: "/workspace",
+    });
+  });
+
   it("bridges bidirectional sandbox process sessions through a local ACPX-spawnable proxy", async () => {
     const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-process-session-"));
     cleanupDirs.push(rootDir);
