@@ -717,11 +717,11 @@ describeEmbeddedPostgres("heartbeat master runtime failover execution", () => {
     await vi.waitFor(async () => {
       expect(await heartbeat.getRun(runId)).toMatchObject({ status: "failed" });
       const issue = await db
-        .select({ status: issues.status, executionRunId: issues.executionRunId })
+        .select({ status: issues.status, executionRunId: issues.executionRunId, livenessEpoch: issues.livenessEpoch })
         .from(issues)
         .where(eq(issues.id, issueId))
         .then((rows) => rows[0] ?? null);
-      expect(issue).toEqual({ status: "blocked", executionRunId: null });
+      expect(issue).toEqual({ status: "blocked", executionRunId: null, livenessEpoch: 1 });
     }, { timeout: 5_000 });
 
     const retryRuns = await db
@@ -809,11 +809,11 @@ describeEmbeddedPostgres("heartbeat master runtime failover execution", () => {
     await vi.waitFor(async () => {
       expect(await heartbeat.getRun(runId)).toMatchObject({ status: "failed" });
       const issue = await db
-        .select({ status: issues.status, executionRunId: issues.executionRunId })
+        .select({ status: issues.status, executionRunId: issues.executionRunId, livenessEpoch: issues.livenessEpoch })
         .from(issues)
         .where(eq(issues.id, issueId))
         .then((rows) => rows[0] ?? null);
-      expect(issue).toEqual({ status: "blocked", executionRunId: null });
+      expect(issue).toEqual({ status: "blocked", executionRunId: null, livenessEpoch: 1 });
     }, { timeout: 5_000 });
 
     const runs = await db

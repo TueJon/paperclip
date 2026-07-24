@@ -360,6 +360,8 @@ export function accessService(db: Db) {
         assigneeAgentId: input.reassignment?.assigneeAgentId ?? null,
         assigneeUserId: input.reassignment?.assigneeUserId ?? null,
         updatedAt: now,
+        // Always matches issues currently assigned to the archived user, so assignee always changes.
+        livenessEpoch: sql<number>`${issues.livenessEpoch} + 1` as unknown as number,
       };
       const assignedOpenIssueWhere = and(
         eq(issues.companyId, companyId),

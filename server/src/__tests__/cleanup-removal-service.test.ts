@@ -113,6 +113,11 @@ describeEmbeddedPostgres("cleanup removal services", () => {
 
   it("removes agent-owned issue comments and run-linked activity before deleting the agent", async () => {
     const { agentId, companyId, issueId, runId } = await seedFixture();
+    const beforeRemoval = await db
+      .select({ livenessEpoch: issues.livenessEpoch })
+      .from(issues)
+      .where(eq(issues.id, issueId))
+      .then((rows) => rows[0]!);
 
     await db.insert(issueComments).values({
       id: randomUUID(),
@@ -153,6 +158,14 @@ describeEmbeddedPostgres("cleanup removal services", () => {
     await expect(db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId))).resolves.toHaveLength(0);
     await expect(db.select().from(issueComments).where(eq(issueComments.issueId, issueId))).resolves.toHaveLength(0);
     await expect(db.select().from(activityLog).where(eq(activityLog.companyId, companyId))).resolves.toHaveLength(0);
+
+    const detachedIssue = await db
+      .select({ assigneeAgentId: issues.assigneeAgentId, livenessEpoch: issues.livenessEpoch })
+      .from(issues)
+      .where(eq(issues.id, issueId))
+      .then((rows) => rows[0]!);
+    expect(detachedIssue.assigneeAgentId).toBeNull();
+    expect(detachedIssue.livenessEpoch).toBe(beforeRemoval.livenessEpoch + 1);
   });
 
   it("removes issue read states and activity rows before deleting the company", async () => {

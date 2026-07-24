@@ -4613,7 +4613,11 @@ export function pipelineService(db: Db, deps: { heartbeat?: IssueAssignmentWakeu
         if (issueIdsToCancel.length > 0) {
           const cancelledIssues = await tx
             .update(issues)
-            .set({ status: "cancelled", updatedAt: now })
+            .set({
+              status: "cancelled",
+              updatedAt: now,
+              livenessEpoch: sql<number>`${issues.livenessEpoch} + 1` as unknown as number,
+            })
             .where(and(
               eq(issues.companyId, input.companyId),
               inArray(issues.id, issueIdsToCancel),

@@ -10624,7 +10624,11 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
       }).catch((err) => logger.warn({ err, issueId: input.issueId }, "failed to post master runtime blocked comment"));
     }
     await db.update(issues)
-      .set({ status: "blocked", updatedAt: new Date() })
+      .set({
+        status: "blocked",
+        updatedAt: new Date(),
+        livenessEpoch: sql<number>`${issues.livenessEpoch} + 1` as unknown as number,
+      })
       .where(and(eq(issues.companyId, input.companyId), eq(issues.id, input.issueId)))
       .catch((err) => logger.warn({ err, issueId: input.issueId }, "failed to park master-runtime exhausted issue"));
   }
@@ -16790,6 +16794,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
                 executionAgentNameKey: null,
                 executionLockedAt: null,
                 updatedAt: now,
+                livenessEpoch: sql<number>`${issues.livenessEpoch} + 1` as unknown as number,
               })
               .where(eq(issues.id, issue.id));
             await tx.insert(issueComments).values({

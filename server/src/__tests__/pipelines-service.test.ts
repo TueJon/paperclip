@@ -1781,6 +1781,119 @@ describeEmbeddedPostgres("pipelineService", () => {
     expect(events.filter((pipelineEvent) => pipelineEvent.type === "children_terminal")).toHaveLength(2);
   });
 
+  it("cancels linked automation issues on retry and advances their liveness epoch", async () => {
+    const company = await seedCompany();
+    const routine = await seedRoutine(company.id, "Retry linked issue cancel");
+    const pipeline = await svc.createPipeline({
+      companyId: company.id,
+      key: "retry-linked-issue-cancel",
+      name: "Retry linked issue cancel",
+      actor: userActor,
+      stages: [
+        {
+          key: "build",
+          name: "Build",
+          kind: "working",
+          config: {
+            autoAdvanceOnChildrenTerminal: "review",
+            onEnter: {
+              type: "run_routine",
+              id: "build-children",
+              routineId: routine.id,
+            },
+          },
+        },
+        { key: "review", name: "Review", kind: "working" },
+        { key: "done", name: "Done", kind: "done" },
+        { key: "cancelled", name: "Cancelled", kind: "cancelled" },
+      ],
+    });
+    const parent = await svc.ingestCase({
+      companyId: company.id,
+      pipelineId: pipeline.id,
+      caseKey: "parent",
+      title: "Parent",
+      actor: userActor,
+    });
+    const [event] = await db.insert(pipelineCaseEvents).values({
+      companyId: company.id,
+      caseId: parent.case.id,
+      type: "transitioned",
+      actorType: "system",
+      toStageId: parent.case.stageId,
+      payload: { test: true },
+    }).returning();
+    const [attempt] = await db.insert(pipelineAutomationExecutions).values({
+      companyId: company.id,
+      caseId: parent.case.id,
+      automationId: "build-children",
+      triggeringEventId: event!.id,
+      routineId: routine.id,
+      status: "failed",
+      error: "boom",
+    }).returning();
+    const [automationIssue] = await db.insert(issues).values({
+      companyId: company.id,
+      title: "Linked automation issue",
+      status: "todo",
+      priority: "medium",
+    }).returning();
+    await db.insert(pipelineCaseIssueLinks).values({
+      companyId: company.id,
+      caseId: parent.case.id,
+      issueId: automationIssue!.id,
+      role: "automation",
+      automationAttemptId: attempt!.id,
+    });
+    const child = await svc.ingestCase({
+      companyId: company.id,
+      pipelineId: pipeline.id,
+      caseKey: "child",
+      title: "Child",
+      parentCaseId: parent.case.id,
+      actor: userActor,
+    });
+    await db
+      .update(pipelineCases)
+      .set({ automationAttemptId: attempt!.id })
+      .where(eq(pipelineCases.id, child.case.id));
+    await svc.transitionCase({
+      companyId: company.id,
+      caseId: child.case.id,
+      toStageKey: "done",
+      expectedVersion: child.case.version,
+      actor: userActor,
+    });
+    const [reviewingParent] = await db
+      .select({ version: pipelineCases.version })
+      .from(pipelineCases)
+      .where(eq(pipelineCases.id, parent.case.id));
+
+    await svc.retryStageAutomation({
+      companyId: company.id,
+      caseId: parent.case.id,
+      scope: "previous_stage",
+      targetStageId: event!.toStageId,
+      expectedVersion: reviewingParent!.version,
+      cleanup: {
+        retireDirectChildren: true,
+        retireDescendants: true,
+        cancelLinkedAutomationIssues: true,
+      },
+      actor: userActor,
+    });
+
+    const [freshIssue] = await db.select().from(issues).where(eq(issues.id, automationIssue!.id));
+    expect(freshIssue!.status).toBe("cancelled");
+    expect(freshIssue!.livenessEpoch).toBe(automationIssue!.livenessEpoch + 1);
+
+    const [freshLink] = await db
+      .select()
+      .from(pipelineCaseIssueLinks)
+      .where(eq(pipelineCaseIssueLinks.issueId, automationIssue!.id));
+    expect(freshLink!.retiredReason).toBe("automation_retry");
+  });
+
   it("updates intermediate terminal counts when retry retires descendants only", async () => {
     const company = await seedCompany();
     const routine = await seedRoutine(company.id, "Retry descendants only");

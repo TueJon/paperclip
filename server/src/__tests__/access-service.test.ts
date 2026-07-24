@@ -145,13 +145,23 @@ describeEmbeddedPostgres("access service", () => {
       })
       .returning()
       .then((rows) => rows[0]!);
+    const todoIssue = await db
+      .insert(issues)
+      .values({
+        companyId: company.id,
+        title: "Todo assigned issue",
+        status: "todo",
+        assigneeUserId: member.principalId,
+      })
+      .returning()
+      .then((rows) => rows[0]!);
 
     const access = accessService(db);
     const result = await access.archiveMember(company.id, member.id, {
       reassignment: { assigneeUserId: owner.principalId },
     });
 
-    expect(result?.reassignedIssueCount).toBe(1);
+    expect(result?.reassignedIssueCount).toBe(2);
     const archived = await db
       .select()
       .from(companyMemberships)
@@ -172,6 +182,15 @@ describeEmbeddedPostgres("access service", () => {
       .then((rows) => rows[0]!);
     expect(reassignedIssue.assigneeUserId).toBe(owner.principalId);
     expect(reassignedIssue.status).toBe("todo");
+    expect(reassignedIssue.livenessEpoch).toBe(openIssue.livenessEpoch + 1);
+
+    const todoReassignedIssue = await db
+      .select()
+      .from(issues)
+      .where(eq(issues.id, todoIssue.id))
+      .then((rows) => rows[0]!);
+    expect(todoReassignedIssue.assigneeUserId).toBe(owner.principalId);
+    expect(todoReassignedIssue.livenessEpoch).toBe(todoIssue.livenessEpoch + 1);
 
     const historicalIssue = await db
       .select()
