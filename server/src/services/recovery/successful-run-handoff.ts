@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { and, eq, inArray, or } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { agentWakeupRequests, agents, heartbeatRuns, issues, routines } from "@paperclipai/db";
@@ -7,14 +8,6 @@ import { withRecoveryModelProfileHint } from "./model-profile-hint.js";
 export const FINISH_SUCCESSFUL_RUN_HANDOFF_REASON = "finish_successful_run_handoff";
 export const SUCCESSFUL_RUN_MISSING_STATE_REASON = "successful_run_missing_state";
 export const DEFAULT_MAX_SUCCESSFUL_RUN_HANDOFF_ATTEMPTS = 1;
-/**
- * Per-issue circuit breaker (TWX-2212): no matter which run seeds it, an issue
- * gets at most this many corrective handoff runs inside the lookback window.
- * The per-source idempotency key alone cannot bound the total because every
- * new successful non-handoff run mints a new sourceRunId.
- */
-export const MAX_SUCCESSFUL_RUN_HANDOFF_RUNS_PER_ISSUE_WINDOW = 3;
-export const SUCCESSFUL_RUN_HANDOFF_ISSUE_WINDOW_MS = 6 * 60 * 60_000;
 export const SUCCESSFUL_RUN_HANDOFF_REQUIRED_NOTICE_BODY =
   "Paperclip needs a disposition before this issue can continue.";
 export const SUCCESSFUL_RUN_HANDOFF_EXHAUSTED_NOTICE_BODY =
@@ -142,7 +135,7 @@ const SUCCESSFUL_RUN_HANDOFF_VALID_PATH_SKIP_REASONS = new Set([
   "explicit blocker path owns the next action",
   "open recovery issue owns the ambiguity",
   "issue is under an active pause hold",
-  "corrective handoff wake already exists for this source run",
+  "corrective handoff wake already exists for this liveness epoch",
 ]);
 
 export function isSuccessfulRunHandoffValidPathSkip(
@@ -304,15 +297,61 @@ export function buildSuccessfulRunHandoffExhaustedNotice(input: {
 
 export function buildFinishSuccessfulRunHandoffIdempotencyKey(input: {
   issueId: string;
-  sourceRunId: string;
+  livenessEpoch: string;
   attempt?: number;
 }) {
   return [
     FINISH_SUCCESSFUL_RUN_HANDOFF_REASON,
     input.issueId,
-    input.sourceRunId,
+    input.livenessEpoch,
     String(input.attempt ?? 1),
   ].join(":");
+}
+
+function canonicalizeEpochValue(value: unknown): unknown {
+  if (value instanceof Date) return value.toISOString();
+  if (Array.isArray(value)) {
+    return value
+      .map(canonicalizeEpochValue)
+      .sort((left, right) => JSON.stringify(left).localeCompare(JSON.stringify(right)));
+  }
+  if (!value || typeof value !== "object") return value ?? null;
+  return Object.fromEntries(
+    Object.entries(value as Record<string, unknown>)
+      .filter(([, entry]) => entry !== undefined)
+      .sort(([left], [right]) => left.localeCompare(right))
+      .map(([key, entry]) => [key, canonicalizeEpochValue(entry)]),
+  );
+}
+
+/**
+ * Stable recovery identity for one semantic source-state epoch.
+ *
+ * Callers pass only durable issue/action-path state. Run, wake, comment, log,
+ * PID, session, summary, and generic updated-at identifiers are deliberately
+ * absent, so a recovery-owner run that merely restates the same state cannot
+ * mint another corrective allowance.
+ */
+export function buildIssueLivenessEpochFingerprint(input: {
+  issueId: string;
+  assigneeAgentId: string | null;
+  assigneeUserId: string | null;
+  status: string;
+  causeCode: string;
+  actionPathSignature: unknown;
+}) {
+  const canonical = canonicalizeEpochValue({
+    issueId: input.issueId,
+    assignee: input.assigneeAgentId
+      ? { kind: "agent", id: input.assigneeAgentId }
+      : input.assigneeUserId
+        ? { kind: "user", id: input.assigneeUserId }
+        : null,
+    status: input.status,
+    actionPathSignature: input.actionPathSignature,
+    causeCode: input.causeCode,
+  });
+  return createHash("sha256").update(JSON.stringify(canonical)).digest("hex").slice(0, 32);
 }
 
 export async function findExistingFinishSuccessfulRunHandoffWake(
@@ -357,9 +396,8 @@ function isCorrectiveHandoffRun(run: HeartbeatRunRow) {
  * attempt, exactly like a corrective handoff run. If it succeeds without
  * recording a disposition, seeding a *new* corrective handoff from it would
  * mint a fresh sourceRunId (and thus a fresh idempotency key) every cycle —
- * the handoff<->recovery ping-pong that burned ~475 runs on one issue
- * (TWX-2212). The ambiguity stays owned by the recovery-action escalation
- * path instead.
+ * the handoff<->recovery ping-pong that burned hundreds of runs on one issue.
+ * The ambiguity stays owned by the recovery-action escalation path instead.
  */
 function isRecoveryActionDrivenRun(run: HeartbeatRunRow) {
   const context = readRecord(run.contextSnapshot);
@@ -436,8 +474,7 @@ export function decideSuccessfulRunHandoff(input: {
   hasActiveRoutineContinuation: boolean;
   budgetBlocked: boolean;
   idempotentWakeExists: boolean;
-  /** Corrective handoff runs for this issue within the lookback window (any status). */
-  recentHandoffRunCount: number;
+  livenessEpoch: string;
 }): SuccessfulRunHandoffDecision {
   const { run, issue, agent } = input;
 
@@ -482,10 +519,7 @@ export function decideSuccessfulRunHandoff(input: {
   if (input.hasPauseHold) return { kind: "skip", reason: "issue is under an active pause hold" };
   if (input.budgetBlocked) return { kind: "skip", reason: "budget hard stop blocks corrective wake" };
   if (input.idempotentWakeExists) {
-    return { kind: "skip", reason: "corrective handoff wake already exists for this source run" };
-  }
-  if (input.recentHandoffRunCount >= MAX_SUCCESSFUL_RUN_HANDOFF_RUNS_PER_ISSUE_WINDOW) {
-    return { kind: "skip", reason: "issue exhausted recent corrective handoff attempts" };
+    return { kind: "skip", reason: "corrective handoff wake already exists for this liveness epoch" };
   }
 
   const instruction = buildSuccessfulRunHandoffInstruction({
@@ -504,6 +538,7 @@ export function decideSuccessfulRunHandoff(input: {
     detectedProgressSummary: input.detectedProgressSummary,
     handoffAttempt: 1,
     maxHandoffAttempts: DEFAULT_MAX_SUCCESSFUL_RUN_HANDOFF_ATTEMPTS,
+    livenessEpoch: input.livenessEpoch,
     resumeIntent: true,
     followUpRequested: true,
     resumeFromRunId: run.id,
@@ -516,7 +551,7 @@ export function decideSuccessfulRunHandoff(input: {
     targetAgentId: run.agentId,
     idempotencyKey: buildFinishSuccessfulRunHandoffIdempotencyKey({
       issueId: issue.id,
-      sourceRunId: run.id,
+      livenessEpoch: input.livenessEpoch,
     }),
     payload,
     instruction,

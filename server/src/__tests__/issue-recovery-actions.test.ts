@@ -269,7 +269,7 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     expect(await svc.getActiveForIssue(randomUUID(), sourceIssueId)).toBeNull();
   });
 
-  it("carries the attempt count across a recently auto-cancelled same-fingerprint action (TWX-2212)", async () => {
+  it("keeps a cancelled unchanged epoch exhausted without wall-clock expiry", async () => {
     const { companyId, managerId, sourceIssueId } = await seedCompany();
     const svc = issueRecoveryActionService(db);
     const base = {
@@ -297,6 +297,13 @@ describeEmbeddedPostgres("issue recovery actions", () => {
       outcome: "cancelled",
       resolutionNote: "Recovery action became stale because the source issue is in_progress with an agent owner.",
     });
+    await db
+      .update(issueRecoveryActions)
+      .set({
+        resolvedAt: new Date("2020-01-01T00:00:00.000Z"),
+        updatedAt: new Date("2020-01-01T00:00:00.000Z"),
+      })
+      .where(eq(issueRecoveryActions.id, first.id));
 
     const second = await svc.upsertSourceScoped(base);
     expect(second.id).not.toBe(first.id);
@@ -313,6 +320,32 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     });
     const third = await svc.upsertSourceScoped(base);
     expect(third.attemptCount).toBe(1);
+  });
+
+  it("resets attempt state when a durable mutation creates a distinct epoch", async () => {
+    const { companyId, managerId, sourceIssueId } = await seedCompany();
+    const svc = issueRecoveryActionService(db);
+    const base = {
+      companyId,
+      sourceIssueId,
+      kind: "stranded_assigned_issue" as const,
+      ownerType: "agent" as const,
+      ownerAgentId: managerId,
+      cause: "successful_run_missing_state",
+      evidence: {},
+      nextAction: "Choose and record a valid issue disposition.",
+      wakePolicy: { type: "wake_owner" },
+    };
+
+    const first = await svc.upsertSourceScoped({ ...base, fingerprint: "epoch:one" });
+    const repeated = await svc.upsertSourceScoped({ ...base, fingerprint: "epoch:one" });
+    const mutated = await svc.upsertSourceScoped({ ...base, fingerprint: "epoch:two" });
+
+    expect(repeated.id).toBe(first.id);
+    expect(repeated.attemptCount).toBe(2);
+    expect(mutated.id).toBe(first.id);
+    expect(mutated.attemptCount).toBe(1);
+    expect(mutated.fingerprint).toBe("epoch:two");
   });
 
   it("escalates stranded assigned work into a source action instead of a recovery issue", async () => {
@@ -1263,7 +1296,7 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     expect(recoveryIssues[0]?.status).toBe("in_review");
   });
 
-  it("reconciles unchanged failed recovery work once and refreshes only for a newer failed run", async () => {
+  it("reconciles unchanged failed recovery work once and resets after a durable recovery disposition", async () => {
     const { companyId, managerId, sourceIssueId, prefix } = await seedCompany();
     const recoveryIssueId = randomUUID();
     const firstRunId = randomUUID();
@@ -1336,7 +1369,7 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     expect(actionAfterThird).toMatchObject({
       id: actionAfterSecond?.id,
       sourceIssueId: recoveryIssueId,
-      attemptCount: 2,
+      attemptCount: 1,
       evidence: expect.objectContaining({ latestRunId: newerRunId }),
     });
     expect(await db.select().from(issueComments).where(eq(issueComments.issueId, recoveryIssueId))).toHaveLength(2);

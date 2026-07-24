@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { classifyContinuationFailure } from "./service.js";
+import { classifyContinuationFailure, continuationRecoveryBackoffMs } from "./service.js";
 
 const run = (errorCode: string | null) =>
   ({ errorCode } as unknown as Parameters<typeof classifyContinuationFailure>[0]);
@@ -34,5 +34,12 @@ describe("pause durability: continuation retry classification", () => {
   it("genuine failure with no/unknown code retries via default branch", () => {
     expect(classifyContinuationFailure(run(null)).kind).toBe("default");
     expect(classifyContinuationFailure(run("some_adapter_error")).kind).toBe("default");
+  });
+
+  it("caps retryable-epoch backoff at one, five, then fifteen minutes", () => {
+    expect(continuationRecoveryBackoffMs(1)).toBe(60_000);
+    expect(continuationRecoveryBackoffMs(2)).toBe(5 * 60_000);
+    expect(continuationRecoveryBackoffMs(3)).toBe(15 * 60_000);
+    expect(continuationRecoveryBackoffMs(99)).toBe(15 * 60_000);
   });
 });

@@ -192,12 +192,11 @@ import {
 import {
   RECOVERY_ORIGIN_KINDS,
   FINISH_SUCCESSFUL_RUN_HANDOFF_REASON,
-  MAX_SUCCESSFUL_RUN_HANDOFF_RUNS_PER_ISSUE_WINDOW,
-  SUCCESSFUL_RUN_HANDOFF_ISSUE_WINDOW_MS,
   SUCCESSFUL_RUN_MISSING_STATE_REASON,
   RUN_LIVENESS_CONTINUATION_REASON,
   buildRunLivenessContinuationIdempotencyKey,
   buildFinishSuccessfulRunHandoffIdempotencyKey,
+  buildIssueLivenessEpochFingerprint,
   buildSuccessfulRunHandoffRequiredNotice,
   decideRunLivenessContinuation,
   decideSuccessfulRunHandoff,
@@ -8168,19 +8167,18 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
         status: issues.status,
         assigneeAgentId: issues.assigneeAgentId,
         assigneeUserId: issues.assigneeUserId,
+        originKind: issues.originKind,
+        originId: issues.originId,
+        executionPolicy: issues.executionPolicy,
         executionState: issues.executionState,
         monitorNextCheckAt: issues.monitorNextCheckAt,
+        monitorAttemptCount: issues.monitorAttemptCount,
+        monitorScheduledBy: issues.monitorScheduledBy,
         projectId: issues.projectId,
       })
       .from(issues)
       .where(and(eq(issues.id, issueId), eq(issues.companyId, run.companyId)))
       .then((rows) => rows[0] ?? null);
-    const idempotencyKey = issue
-      ? buildFinishSuccessfulRunHandoffIdempotencyKey({
-        issueId: issue.id,
-        sourceRunId: run.id,
-      })
-      : null;
     const taskKey = deriveTaskKeyWithHeartbeatFallback(context, null);
     const detectedProgressSummary = await buildDetectedSuccessfulRunProgressSummary(run);
 
@@ -8191,11 +8189,9 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
       pendingApproval,
       explicitBlocker,
       openRecoveryIssue,
-      existingWake,
       budgetBlock,
       pauseHold,
       activeRoutineContinuation,
-      recentHandoffRunCount,
     ] = await Promise.all([
       issue
         ? db
@@ -8306,12 +8302,6 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
           .limit(1)
           .then((rows) => rows[0] ?? null)
         : Promise.resolve(null),
-      idempotencyKey
-        ? findExistingFinishSuccessfulRunHandoffWake(db, {
-          companyId: run.companyId,
-          idempotencyKey,
-        })
-        : Promise.resolve(null),
       issue
         ? budgets.getInvocationBlock(issue.companyId, run.agentId, {
           issueId: issue.id,
@@ -8335,25 +8325,45 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
           .limit(1)
           .then((rows) => rows[0] ?? null)
         : Promise.resolve(null),
-      issue
-        ? db
-          .select({ id: heartbeatRuns.id })
-          .from(heartbeatRuns)
-          .where(
-            and(
-              eq(heartbeatRuns.companyId, issue.companyId),
-              sql`(
-                ${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issue.id}
-                or ${heartbeatRuns.contextSnapshot} ->> 'taskId' = ${issue.id}
-              )`,
-              sql`${heartbeatRuns.contextSnapshot} ->> 'wakeReason' = ${FINISH_SUCCESSFUL_RUN_HANDOFF_REASON}`,
-              gte(heartbeatRuns.createdAt, new Date(Date.now() - SUCCESSFUL_RUN_HANDOFF_ISSUE_WINDOW_MS)),
-            ),
-          )
-          .limit(MAX_SUCCESSFUL_RUN_HANDOFF_RUNS_PER_ISSUE_WINDOW)
-          .then((rows) => rows.length)
-        : Promise.resolve(0),
     ]);
+
+    const livenessEpoch = issue
+      ? buildIssueLivenessEpochFingerprint({
+        issueId: issue.id,
+        assigneeAgentId: issue.assigneeAgentId,
+        assigneeUserId: issue.assigneeUserId,
+        status: issue.status,
+        causeCode: SUCCESSFUL_RUN_MISSING_STATE_REASON,
+        actionPathSignature: {
+          origin: { kind: issue.originKind, id: issue.originId },
+          executionPolicy: issue.executionPolicy,
+          executionState: issue.executionState,
+          monitor: {
+            nextCheckAt: issue.monitorNextCheckAt,
+            attemptCount: issue.monitorAttemptCount,
+            scheduledBy: issue.monitorScheduledBy,
+          },
+          pendingInteractionId: pendingInteraction?.id ?? null,
+          pendingApprovalId: pendingApproval?.id ?? null,
+          blockerId: explicitBlocker?.id ?? null,
+          recoveryIssueId: openRecoveryIssue?.id ?? null,
+          pauseHold: Boolean(pauseHold),
+          activeRoutineId: activeRoutineContinuation?.id ?? null,
+        },
+      })
+      : "missing-issue";
+    const idempotencyKey = issue
+      ? buildFinishSuccessfulRunHandoffIdempotencyKey({
+        issueId: issue.id,
+        livenessEpoch,
+      })
+      : null;
+    const existingWake = idempotencyKey
+      ? await findExistingFinishSuccessfulRunHandoffWake(db, {
+        companyId: run.companyId,
+        idempotencyKey,
+      })
+      : null;
 
     const decision = decideSuccessfulRunHandoff({
       run,
@@ -8372,7 +8382,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
       hasActiveRoutineContinuation: Boolean(activeRoutineContinuation),
       budgetBlocked: Boolean(budgetBlock),
       idempotentWakeExists: Boolean(existingWake),
-      recentHandoffRunCount,
+      livenessEpoch,
     });
 
     if (isSuccessfulRunHandoffValidPathSkip(decision) && issue) {

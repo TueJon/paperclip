@@ -1,11 +1,11 @@
 import { describe, expect, it } from "vitest";
 import {
   FINISH_SUCCESSFUL_RUN_HANDOFF_REASON,
-  MAX_SUCCESSFUL_RUN_HANDOFF_RUNS_PER_ISSUE_WINDOW,
   SUCCESSFUL_RUN_HANDOFF_EXHAUSTED_NOTICE_BODY,
   SUCCESSFUL_RUN_HANDOFF_REQUIRED_NOTICE_BODY,
   SUCCESSFUL_RUN_MISSING_STATE_REASON,
   buildFinishSuccessfulRunHandoffIdempotencyKey,
+  buildIssueLivenessEpochFingerprint,
   buildSuccessfulRunHandoffExhaustedNotice,
   buildSuccessfulRunHandoffRequiredNotice,
   decideSuccessfulRunHandoff,
@@ -59,7 +59,7 @@ function decide(overrides: Partial<Parameters<typeof decideSuccessfulRunHandoff>
     hasActiveRoutineContinuation: false,
     budgetBlocked: false,
     idempotentWakeExists: false,
-    recentHandoffRunCount: 0,
+    livenessEpoch: "epoch-1",
     ...overrides,
   });
 }
@@ -71,7 +71,7 @@ describe("successful run handoff decision", () => {
     expect(decision.kind).toBe("enqueue");
     if (decision.kind !== "enqueue") return;
     expect(decision.targetAgentId).toBe(run.agentId);
-    expect(decision.idempotencyKey).toBe("finish_successful_run_handoff:issue-1:run-1:1");
+    expect(decision.idempotencyKey).toBe("finish_successful_run_handoff:issue-1:epoch-1:1");
     expect(decision.payload).toMatchObject({
       issueId: "issue-1",
       sourceRunId: "run-1",
@@ -80,6 +80,7 @@ describe("successful run handoff decision", () => {
       missingDisposition: "clear_next_step",
       handoffAttempt: 1,
       maxHandoffAttempts: 1,
+      livenessEpoch: "epoch-1",
       resumeIntent: true,
       resumeFromRunId: "run-1",
       modelProfile: "cheap",
@@ -226,7 +227,7 @@ describe("successful run handoff decision", () => {
     });
   });
 
-  it("does not loop from a source-scoped recovery-action wake (TWX-2212 handoff<->recovery ping-pong)", () => {
+  it("does not loop from a source-scoped recovery-action wake", () => {
     expect(decide({
       run: {
         ...run,
@@ -250,14 +251,6 @@ describe("successful run handoff decision", () => {
     expect(decide({
       run: { ...run, id: "run-5", contextSnapshot: { issueId: "issue-1", wakeReason: "source_scoped_recovery_action" } } as any,
     })).toEqual({ kind: "skip", reason: "source run is a recovery-action wake" });
-  });
-
-  it("stops queueing once the issue exhausted its recent corrective handoff attempts", () => {
-    expect(decide({ recentHandoffRunCount: MAX_SUCCESSFUL_RUN_HANDOFF_RUNS_PER_ISSUE_WINDOW })).toEqual({
-      kind: "skip",
-      reason: "issue exhausted recent corrective handoff attempts",
-    });
-    expect(decide({ recentHandoffRunCount: MAX_SUCCESSFUL_RUN_HANDOFF_RUNS_PER_ISSUE_WINDOW - 1 }).kind).toBe("enqueue");
   });
 
   it("does not queue for issue monitor maintenance runs", () => {
@@ -296,8 +289,80 @@ describe("successful run handoff decision", () => {
   it("uses a stable one-attempt idempotency key", () => {
     expect(buildFinishSuccessfulRunHandoffIdempotencyKey({
       issueId: "issue-1",
-      sourceRunId: "run-1",
-    })).toBe("finish_successful_run_handoff:issue-1:run-1:1");
+      livenessEpoch: "epoch-1",
+    })).toBe("finish_successful_run_handoff:issue-1:epoch-1:1");
+  });
+
+  it("keeps unchanged recovery observations in one stable liveness epoch", () => {
+    const base = {
+      issueId: "issue-1",
+      assigneeAgentId: "agent-1",
+      assigneeUserId: null,
+      status: "in_progress",
+      causeCode: SUCCESSFUL_RUN_MISSING_STATE_REASON,
+      actionPathSignature: {
+        monitor: { nextCheckAt: null, attemptCount: 0 },
+        blockers: [],
+      },
+    };
+
+    const first = buildIssueLivenessEpochFingerprint(base);
+    const reordered = buildIssueLivenessEpochFingerprint({
+      ...base,
+      actionPathSignature: {
+        blockers: [],
+        monitor: { attemptCount: 0, nextCheckAt: null },
+      },
+    });
+
+    expect(reordered).toBe(first);
+    expect(decide({
+      run: { ...run, id: "recovery-run-with-new-id" },
+      livenessEpoch: first,
+    })).toMatchObject({
+      kind: "enqueue",
+      idempotencyKey: `finish_successful_run_handoff:issue-1:${first}:1`,
+    });
+  });
+
+  it("starts a new epoch only when durable source or action-path state changes", () => {
+    const input = {
+      issueId: "issue-1",
+      assigneeAgentId: "agent-1",
+      assigneeUserId: null,
+      status: "in_progress",
+      causeCode: SUCCESSFUL_RUN_MISSING_STATE_REASON,
+      actionPathSignature: {
+        monitor: { nextCheckAt: null, attemptCount: 0 },
+        blockers: [],
+      },
+    };
+    const original = buildIssueLivenessEpochFingerprint(input);
+
+    expect(buildIssueLivenessEpochFingerprint({
+      ...input,
+      assigneeAgentId: "agent-2",
+    })).not.toBe(original);
+    expect(buildIssueLivenessEpochFingerprint({
+      ...input,
+      actionPathSignature: {
+        monitor: { nextCheckAt: "2026-07-24T19:00:00.000Z", attemptCount: 1 },
+        blockers: [],
+      },
+    })).not.toBe(original);
+    expect(buildIssueLivenessEpochFingerprint({
+      ...input,
+      actionPathSignature: {
+        monitor: { nextCheckAt: null, attemptCount: 0 },
+        blockers: ["blocker-2", "blocker-1"],
+      },
+    })).toBe(buildIssueLivenessEpochFingerprint({
+      ...input,
+      actionPathSignature: {
+        monitor: { nextCheckAt: null, attemptCount: 0 },
+        blockers: ["blocker-1", "blocker-2"],
+      },
+    }));
   });
 
   it("allows failed or cancelled corrective wakes to be retried", () => {

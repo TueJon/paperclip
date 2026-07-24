@@ -55,6 +55,7 @@ import {
   DEFAULT_MAX_SUCCESSFUL_RUN_HANDOFF_ATTEMPTS,
   FINISH_SUCCESSFUL_RUN_HANDOFF_REASON,
   SUCCESSFUL_RUN_MISSING_STATE_REASON,
+  buildIssueLivenessEpochFingerprint,
   buildSuccessfulRunHandoffExhaustedNotice,
   noticeMetadataReferencesRecoveryAction,
   type SuccessfulRunHandoffNotice,
@@ -298,7 +299,15 @@ const INTERACTION_CONTINUATION_REQUEUE_MAX_ATTEMPTS = 3;
 const CONTINUATION_RECOVERY_TRANSIENT_MAX_ATTEMPTS = 3;
 const CONTINUATION_RECOVERY_DEFAULT_MAX_ATTEMPTS = 1;
 const CONTINUATION_RECOVERY_TRANSIENT_BASE_BACKOFF_MS = 60_000;
+const CONTINUATION_RECOVERY_TRANSIENT_BACKOFF_STEPS_MS = [60_000, 5 * 60_000, 15 * 60_000] as const;
 export const PROVIDER_QUOTA_RECOVERY_DEFAULT_BACKOFF_MS = 60 * 60 * 1000;
+
+export function continuationRecoveryBackoffMs(attempt: number) {
+  const normalizedAttempt = Math.max(1, Math.trunc(attempt));
+  return CONTINUATION_RECOVERY_TRANSIENT_BACKOFF_STEPS_MS[
+    Math.min(normalizedAttempt - 1, CONTINUATION_RECOVERY_TRANSIENT_BACKOFF_STEPS_MS.length - 1)
+  ] ?? CONTINUATION_RECOVERY_TRANSIENT_BACKOFF_STEPS_MS.at(-1)!;
+}
 
 const PROVIDER_QUOTA_ERROR_RE =
   /(?:you(?:'|’)ve hit your usage limit|usage limit(?: reached| exceeded)?|provider quota|quota (?:limit )?exceeded|model (?:is )?at capacity)/i;
@@ -2700,6 +2709,16 @@ export function recoveryService(db: Db, deps: { enqueueWakeup: RecoveryWakeup })
     recoveryCause: StrandedRecoveryCause;
     latestRun: LatestIssueRun;
   }) {
+    const observedEpoch = readNonEmptyString(parseObject(input.latestRun?.contextSnapshot).livenessEpoch);
+    if (input.recoveryCause === SUCCESSFUL_RUN_MISSING_STATE_REASON && observedEpoch) {
+      return [
+        "source_scoped_recovery",
+        input.issue.companyId,
+        input.issue.id,
+        input.recoveryCause,
+        observedEpoch,
+      ].join(":");
+    }
     if (input.recoveryCause === "workspace_validation_failed") {
       const workspaceFingerprint = readWorkspaceValidationFingerprint(input.latestRun);
       if (workspaceFingerprint) {
@@ -2712,11 +2731,29 @@ export function recoveryService(db: Db, deps: { enqueueWakeup: RecoveryWakeup })
         ].join(":");
       }
     }
+    const sourceEpoch = buildIssueLivenessEpochFingerprint({
+      issueId: input.issue.id,
+      assigneeAgentId: input.issue.assigneeAgentId,
+      assigneeUserId: input.issue.assigneeUserId,
+      status: input.issue.status,
+      causeCode: input.recoveryCause,
+      actionPathSignature: {
+        origin: { kind: input.issue.originKind, id: input.issue.originId },
+        executionPolicy: input.issue.executionPolicy,
+        executionState: input.issue.executionState,
+        monitor: {
+          nextCheckAt: input.issue.monitorNextCheckAt,
+          attemptCount: input.issue.monitorAttemptCount,
+          scheduledBy: input.issue.monitorScheduledBy,
+        },
+      },
+    });
     return [
       "source_scoped_recovery",
       input.issue.companyId,
       input.issue.id,
       input.recoveryCause,
+      sourceEpoch,
     ].join(":");
   }
 
@@ -4099,8 +4136,9 @@ export function recoveryService(db: Db, deps: { enqueueWakeup: RecoveryWakeup })
 
           if (classification.baseBackoffMs > 0 && latestFinishedAt) {
             const elapsed = Date.now() - latestFinishedAt.getTime();
-            const requiredDelay = classification.baseBackoffMs *
-              Math.pow(2, Math.max(0, consecutive - 1));
+            const requiredDelay = classification.baseBackoffMs === CONTINUATION_RECOVERY_TRANSIENT_BASE_BACKOFF_MS
+              ? continuationRecoveryBackoffMs(consecutive)
+              : Math.min(15 * 60_000, classification.baseBackoffMs * Math.pow(2, Math.max(0, consecutive - 1)));
             if (elapsed < requiredDelay) {
               result.skipped += 1;
               continue;
