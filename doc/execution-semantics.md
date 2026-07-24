@@ -269,7 +269,7 @@ An external wait counts as a live or waiting path only when the next move surviv
 - a first-class blocker or `blocked` disposition that names the external owner and concrete action required to unblock the issue
 - a delegated child issue with a responsible owner and its own healthy action path, plus a blocker edge when the source issue must wait for that child; `parentId` alone is not a dependency
 
-A one-shot issue monitor consumes its persisted `nextCheckAt` when it dispatches the assignee wake. If that monitor-consuming run is lost before it records a new disposition or future monitor, Paperclip restores exactly one bounded continuation using the existing process-loss retry limit; if that continuation is also lost, the normal recovery-action escalation owns the next step instead of creating another monitor loop.
+A one-shot issue monitor consumes its persisted `nextCheckAt` when it dispatches the assignee wake. If that monitor-consuming run is lost before it records a new disposition or future monitor, Paperclip restores exactly one bounded continuation using the existing process-loss retry limit; if that continuation is also lost, the normal recovery-action escalation owns the next step instead of creating another monitor loop. This is the same per-epoch corrective-continuation allowance defined below, not an additional monitor-specific retry.
 
 An unmanaged local process is not a durable action path. Shell jobs started with `&`, `nohup`, local polling loops, detached shells or PTY sessions, adapter child processes, log tails, or similar background watchers do not keep an issue live unless Paperclip persists them as a run or pairs a managed runtime service with a monitor, scheduled wake, blocker, or delegated issue that owns the next check. A PID, session id, shell, log file or tail, comment, document annotation, or promise to check later is evidence only. The process may be killed when the adapter invocation or heartbeat exits and cannot be assumed observable or recoverable by another worker.
 
@@ -293,14 +293,23 @@ This rule is intentionally conservative: local watcher evidence can help the rec
 An active routine is an explicit durable scheduled continuation. It can own the next action for either of the two issue shapes used by the routine system:
 
 - the routine's tracker issue, where `routines.parentIssueId` equals the issue id
-- a routine execution issue, where the issue has `originKind = "routine_execution"` and `originId` equals the routine id
+- the routine's current reusable execution issue, where the issue has `originKind = "routine_execution"`, `originId` equals the routine id, and persisted dispatch state proves that the routine's concurrency policy will target that specific issue again
 
-The binding is valid only when the issue and routine are in the same company and the routine status is `active`. The persisted routine record and its dispatch policy own the next invocation between fires, so the issue does not need a fabricated recovery wake merely because no heartbeat run is active at that instant. A paused, archived, missing, cross-company, or mismatched routine does not provide this path.
+The binding is valid only when the issue and routine are in the same company and the routine status is `active`. For the tracker issue, the active routine record is the durable path. For an execution issue, `originKind` and `originId` establish provenance but are not sufficient liveness: the persisted routine-run/dispatch state must identify that issue as the current target that a future fire will reuse. The issue does not need a fabricated recovery wake merely because no heartbeat run is active between fires only when that future targeting is durable and unambiguous.
+
+Concurrency policy is part of this decision:
+
+- `coalesce_if_active` and `skip_if_active` may confer routine-driven liveness on the one current execution target while their persisted dispatch state says later fires will coalesce into or skip against that target
+- `always_enqueue` creates a fresh execution issue per fire, so an existing execution issue never receives liveness merely from the parent routine remaining active
+- when a reusable target is superseded or no future dispatch points at it, the routine path is removed from that execution issue; it must have another valid action path, reach a terminal disposition, or enter normal bounded recovery
+
+A paused, archived, missing, cross-company, mismatched, historical, or superseded routine binding does not provide liveness.
 
 This is a control-plane path, not an immunity rule:
 
 - a live routine fire is still represented by its run and must record the disposition required by that fire
 - pausing or archiving the routine removes the scheduled-continuation path immediately
+- a fresh-issue-per-fire execution issue must reach its own disposition; another fire creating a sibling issue cannot keep the prior instance healthy
 - a detached process, PID, shell, log tail, comment, or annotation created by a routine fire remains evidence only
 - a routine binding must not suppress a real blocker, a failed dispatch, an exhausted monitor, or another explicit condition that prevents the next routine invocation
 
@@ -323,7 +332,7 @@ Bounded recovery is keyed to the source issue's **liveness epoch**, not to the h
 `actionPathSignature` is a deterministic, order-independent description of the issue's durable action-path primitives. It includes the semantic identity and state needed to decide who or what moves the issue next, such as:
 
 - active source execution or a queued source continuation
-- an active routine binding and routine id
+- an active routine binding, routine id, concurrency policy, and current target identity when the path belongs to an execution issue
 - monitor owner, `nextCheckAt`, deadline, attempt state, and recovery policy
 - execution-policy participant and stage
 - pending interaction or approval identity and state
