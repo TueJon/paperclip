@@ -263,12 +263,21 @@ function formatShortSha(sha: string | null): string | null {
 }
 
 // Recovery fingerprints are structured strings (`source_scoped_recovery:<companyId>:<issueId>:
-// <cause>:<epoch>`) with the discriminating epoch value appended at the end, so — unlike a git
-// sha — the leading characters are identical across every fingerprint and a prefix slice would
-// render the same value on every card. Show the tail instead.
+// <cause>:<epoch>`), but the discriminating epoch is not reliably the last segment: the general
+// fallback fingerprint is `<issueId>:<livenessEpoch>:<causeCode>`, so it ends with the cause
+// string, and every cause is longer than a 12-char tail slice (e.g. every
+// "stranded_assigned_issue" card would render the same "signed_issue"). A leading-character
+// slice has the same collision problem the other way (every fingerprint shares the
+// `source_scoped_recovery:` prefix). Render a short deterministic hash of the whole string
+// instead, so any two distinct fingerprints (whichever segment actually differs) render
+// distinct labels.
 function formatFingerprintTail(fingerprint: string | null): string | null {
   if (!fingerprint) return null;
-  return fingerprint.length > 12 ? `…${fingerprint.slice(-12)}` : fingerprint;
+  let hash = 0;
+  for (let i = 0; i < fingerprint.length; i++) {
+    hash = (Math.imul(hash, 31) + fingerprint.charCodeAt(i)) | 0;
+  }
+  return `…${(hash >>> 0).toString(16).padStart(8, "0")}`;
 }
 
 /**

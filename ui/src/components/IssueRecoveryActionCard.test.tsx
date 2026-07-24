@@ -181,12 +181,39 @@ describe("IssueRecoveryActionCard", () => {
     const fingerprintNode = node.querySelector('[data-testid="recovery-fingerprint"]');
     expect(fingerprintNode).not.toBeNull();
     expect(fingerprintNode?.getAttribute("title")).toBe(fingerprint);
-    // The discriminating epoch sits at the end of the structured fingerprint — a leading
-    // slice would render the same "source_sco" prefix on every card, so assert the tail.
-    expect(fingerprintNode?.textContent).toBe("…abc123def456");
+    // Rendered as a short hash of the whole fingerprint, not a prefix/suffix slice.
+    expect(fingerprintNode?.textContent).toMatch(/^…[0-9a-f]{8}$/);
     expect(fingerprintNode?.textContent).not.toContain("source_sco");
     const attempt = node.querySelector('[data-testid="recovery-attempt-count"]');
     expect(attempt?.textContent).toContain("attempt 1 of 3");
+  });
+
+  it("distinguishes two epochs of a stranded_assigned_issue fallback fingerprint, which ends in the cause string not the epoch", () => {
+    // General fallback shape from buildIssueLivenessEpochFingerprint: `<issueId>:<epoch>:<cause>`.
+    // Every cause is longer than a 12-char tail slice, so a naive tail render collided on
+    // "signed_issue" for every card regardless of epoch (see TWB-4997).
+    const fingerprintEpoch1 =
+      "source_scoped_recovery:company-1:issue-1:stranded_assigned_issue:issue-1:1:stranded_assigned_issue";
+    const fingerprintEpoch2 =
+      "source_scoped_recovery:company-1:issue-1:stranded_assigned_issue:issue-1:2:stranded_assigned_issue";
+
+    const node1 = render(
+      <IssueRecoveryActionCard
+        action={buildAction({ cause: "stranded_assigned_issue", fingerprint: fingerprintEpoch1 })}
+      />,
+    );
+    const text1 = node1.querySelector('[data-testid="recovery-fingerprint"]')?.textContent;
+
+    const node2 = render(
+      <IssueRecoveryActionCard
+        action={buildAction({ cause: "stranded_assigned_issue", fingerprint: fingerprintEpoch2 })}
+      />,
+    );
+    const text2 = node2.querySelector('[data-testid="recovery-fingerprint"]')?.textContent;
+
+    expect(text1).toMatch(/^…[0-9a-f]{8}$/);
+    expect(text2).toMatch(/^…[0-9a-f]{8}$/);
+    expect(text1).not.toBe(text2);
   });
 
   it("shows an uncapped attempts label when maxAttempts is null", () => {
