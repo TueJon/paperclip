@@ -60,14 +60,28 @@ export interface IssueLivenessPrimitiveNoticeProps {
   primitive: IssueLivenessPrimitive | null | undefined;
   /** Shows a skeleton placeholder instead of rendering (or omitting) the primitive. */
   isLoading?: boolean;
+  /**
+   * A done/cancelled issue has no next check to report on — the notice would
+   * either be stale (describing a primitive from before closure) or a
+   * confusing "no live continuation" statement on a card that isn't supposed
+   * to have one. Suppress it for terminal statuses.
+   */
+  issueStatus?: string | null;
   className?: string;
+}
+
+function isTerminalIssueStatus(issueStatus: string | null | undefined) {
+  return issueStatus === "done" || issueStatus === "cancelled";
 }
 
 export function IssueLivenessPrimitiveNotice({
   primitive,
   isLoading = false,
+  issueStatus = null,
   className,
 }: IssueLivenessPrimitiveNoticeProps) {
+  if (isTerminalIssueStatus(issueStatus)) return null;
+
   if (isLoading) {
     return (
       <div
@@ -86,7 +100,10 @@ export function IssueLivenessPrimitiveNotice({
   // permission-limited projection) — render nothing rather than guessing.
   if (!primitive) return null;
 
-  const meta = PRIMITIVE_META[primitive.type];
+  // An unrecognized primitive type (older client build vs. newer API, or a
+  // future type this build doesn't know yet) must degrade to "none" rather
+  // than throw on the missing PRIMITIVE_META lookup.
+  const meta = PRIMITIVE_META[primitive.type] ?? PRIMITIVE_META.none;
   const Icon = meta.Icon;
 
   return (

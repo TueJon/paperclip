@@ -1534,11 +1534,36 @@ describeEmbeddedPostgres("issue recovery actions", () => {
 
     // TWB-4849: recovery-action observability fields (fixed policy reason,
     // computed next-retry) ride along on the same read model.
-    expect(typeof detail.body.activeRecoveryAction.evidenceOnlyReason).toBe("string");
-    expect(detail.body.activeRecoveryAction.evidenceOnlyReason.length).toBeGreaterThan(0);
+    // TWB-4986: this action's cause is a missing disposition, not a
+    // detached-process observation, so it carries no process-only evidence.
+    expect(detail.body.activeRecoveryAction.hasProcessOnlyEvidence).toBe(false);
     // This action's wake policy is "wake_owner", not the provider-quota
     // monitor-only wait, so there is no computed backoff to report.
     expect(detail.body.activeRecoveryAction.nextEligibleRetryAt).toBeNull();
+  });
+
+  it("marks a process_lost recovery action as carrying process-only evidence", async () => {
+    const { companyId, managerId, sourceIssueId } = await seedCompany();
+    const recoveryActionSvc = issueRecoveryActionService(db);
+    const action = await recoveryActionSvc.upsertSourceScoped({
+      companyId,
+      sourceIssueId,
+      kind: "stranded_assigned_issue",
+      ownerType: "agent",
+      ownerAgentId: managerId,
+      cause: "process_lost",
+      fingerprint: "process-lost:fingerprint",
+      evidence: { latestRunErrorCode: "process_lost" },
+      nextAction: "Retry the original assignee from durable progress.",
+      wakePolicy: { type: "wake_owner" },
+    });
+    const app = createApp();
+
+    const detail = await request(app).get(`/api/issues/${sourceIssueId}`).expect(200);
+    expect(detail.body.activeRecoveryAction).toMatchObject({
+      id: action.id,
+      hasProcessOnlyEvidence: true,
+    });
   });
 
   it("computes nextEligibleRetryAt from the provider-quota monitor backoff", async () => {

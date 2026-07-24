@@ -9,7 +9,13 @@ import type {
   IssueRecoveryActionStatus,
 } from "@paperclipai/shared";
 import { PROVIDER_QUOTA_RECOVERY_DEFAULT_BACKOFF_MS } from "./recovery/backoff-constants.js";
-import { EXTERNAL_PROCESS_EVIDENCE_ONLY_REASON } from "./issue-liveness-primitive.js";
+
+// Causes whose recovery evidence actually includes a detached PID, log tail,
+// or shell-watcher observation -- see `hasProcessOnlyEvidence` on
+// IssueRecoveryAction. Every other cause (workspace validation, missing
+// disposition, configuration, ...) carries no process evidence, so the
+// explanation would be irrelevant noise on those cards.
+const PROCESS_ONLY_EVIDENCE_CAUSES = new Set(["process_lost"]);
 
 const ACTIVE_RECOVERY_ACTION_STATUSES = ["active", "escalated"] as const satisfies readonly IssueRecoveryActionStatus[];
 const MAX_UPSERT_RETRIES = 3;
@@ -92,7 +98,7 @@ function toReadModel(row: IssueRecoveryActionRow): IssueRecoveryAction {
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
     nextEligibleRetryAt: nextEligibleRetryAtForRow(row),
-    evidenceOnlyReason: EXTERNAL_PROCESS_EVIDENCE_ONLY_REASON,
+    hasProcessOnlyEvidence: PROCESS_ONLY_EVIDENCE_CAUSES.has(row.cause),
   };
 }
 

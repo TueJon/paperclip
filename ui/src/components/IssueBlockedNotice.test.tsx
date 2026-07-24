@@ -550,7 +550,7 @@ describe("IssueBlockedNotice", () => {
               createdAt: "2026-05-01T00:00:00.000Z",
               updatedAt: "2026-05-01T00:00:00.000Z",
               nextEligibleRetryAt: null,
-              evidenceOnlyReason: "Evidence only, not liveness.",
+              hasProcessOnlyEvidence: false,
             },
           },
         ]}
@@ -610,7 +610,7 @@ describe("IssueBlockedNotice", () => {
               createdAt: "2026-05-01T00:00:00.000Z",
               updatedAt: "2026-05-01T00:00:00.000Z",
               nextEligibleRetryAt: null,
-              evidenceOnlyReason: "Evidence only, not liveness.",
+              hasProcessOnlyEvidence: false,
             },
           },
         ]}

@@ -120,4 +120,35 @@ describe("IssueLivenessPrimitiveNotice", () => {
     expect(el).not.toBeNull();
     expect(el?.getAttribute("aria-label")).toBe("Live — scheduled monitor");
   });
+
+  it('degrades an unrecognized primitive type to "none" instead of throwing', () => {
+    // Simulates a client build older than the API's primitive-type set (or a
+    // future type this build doesn't know yet).
+    const unknown = primitive("routine", { type: "future_primitive" as IssueLivenessPrimitiveType });
+    expect(() => render(<IssueLivenessPrimitiveNotice primitive={unknown} />)).not.toThrow();
+    const el = document.querySelector('[data-testid="issue-liveness-primitive-notice"]');
+    expect(el?.getAttribute("data-liveness-tone")).toBe("none");
+  });
+
+  it("suppresses the notice on a done issue", () => {
+    const node = render(
+      <IssueLivenessPrimitiveNotice primitive={primitive("routine")} issueStatus="done" />,
+    );
+    expect(node.querySelector('[data-testid="issue-liveness-primitive-notice"]')).toBeNull();
+    expect(node.textContent).toBe("");
+  });
+
+  it("suppresses the notice on a cancelled issue", () => {
+    const node = render(
+      <IssueLivenessPrimitiveNotice primitive={primitive("routine")} issueStatus="cancelled" />,
+    );
+    expect(node.querySelector('[data-testid="issue-liveness-primitive-notice"]')).toBeNull();
+  });
+
+  it("still renders the notice for non-terminal statuses", () => {
+    const node = render(
+      <IssueLivenessPrimitiveNotice primitive={primitive("routine")} issueStatus="in_progress" />,
+    );
+    expect(node.querySelector('[data-testid="issue-liveness-primitive-notice"]')).not.toBeNull();
+  });
 });

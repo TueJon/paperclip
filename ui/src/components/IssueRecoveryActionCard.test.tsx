@@ -107,8 +107,7 @@ function buildAction(overrides: Partial<IssueRecoveryAction> = {}): IssueRecover
     createdAt: "2026-05-09T19:30:00.000Z",
     updatedAt: "2026-05-09T19:30:00.000Z",
     nextEligibleRetryAt: null,
-    evidenceOnlyReason:
-      "A recorded PID, log tail, or detached-process observation is evidence only — it never establishes liveness on its own.",
+    hasProcessOnlyEvidence: false,
     ...overrides,
   };
 }
@@ -159,25 +158,33 @@ describe("IssueRecoveryActionCard", () => {
   it("shows the evidence-only reason prominently so evidence is never read as ownership", () => {
     const node = render(
       <IssueRecoveryActionCard
-        action={buildAction({
-          evidenceOnlyReason: "A detached PID surviving on the host is evidence only, never liveness.",
-        })}
+        action={buildAction({ cause: "process_lost", hasProcessOnlyEvidence: true })}
       />,
     );
     const evidenceOnly = node.querySelector('[data-testid="recovery-evidence-only-reason"]');
     expect(evidenceOnly).not.toBeNull();
-    expect(evidenceOnly?.textContent).toContain(
-      "A detached PID surviving on the host is evidence only, never liveness.",
+    expect(evidenceOnly?.textContent).toContain("not a durable Paperclip owner for the next check");
+  });
+
+  it("omits the evidence-only reason when the action carries no process evidence", () => {
+    const node = render(
+      <IssueRecoveryActionCard action={buildAction({ hasProcessOnlyEvidence: false })} />,
     );
+    expect(node.querySelector('[data-testid="recovery-evidence-only-reason"]')).toBeNull();
   });
 
   it("shows the epoch/fingerprint and attempts consumed even at attempt 1", () => {
+    const fingerprint = "source_scoped_recovery:company-1:issue-1:workspace_validation_failed:epoch-abc123def456";
     const node = render(
-      <IssueRecoveryActionCard action={buildAction({ fingerprint: "epoch-abc123def456", attemptCount: 1, maxAttempts: 3 })} />,
+      <IssueRecoveryActionCard action={buildAction({ fingerprint, attemptCount: 1, maxAttempts: 3 })} />,
     );
-    const fingerprint = node.querySelector('[data-testid="recovery-fingerprint"]');
-    expect(fingerprint).not.toBeNull();
-    expect(fingerprint?.getAttribute("title")).toBe("epoch-abc123def456");
+    const fingerprintNode = node.querySelector('[data-testid="recovery-fingerprint"]');
+    expect(fingerprintNode).not.toBeNull();
+    expect(fingerprintNode?.getAttribute("title")).toBe(fingerprint);
+    // The discriminating epoch sits at the end of the structured fingerprint — a leading
+    // slice would render the same "source_sco" prefix on every card, so assert the tail.
+    expect(fingerprintNode?.textContent).toBe("…abc123def456");
+    expect(fingerprintNode?.textContent).not.toContain("source_sco");
     const attempt = node.querySelector('[data-testid="recovery-attempt-count"]');
     expect(attempt?.textContent).toContain("attempt 1 of 3");
   });

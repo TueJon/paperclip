@@ -1,4 +1,6 @@
-import type { IssueLivenessPrimitive } from "@paperclipai/shared";
+import { EXTERNAL_PROCESS_EVIDENCE_ONLY_REASON, type IssueLivenessPrimitive } from "@paperclipai/shared";
+
+export { EXTERNAL_PROCESS_EVIDENCE_ONLY_REASON };
 
 // TWB-4849 (Phase 4A of TWB-4753): classify which durable Paperclip primitive
 // currently satisfies liveness for an issue.
@@ -28,16 +30,6 @@ export interface IssueLivenessPrimitiveSignals {
 
 export const ISSUE_LIVENESS_PRIMITIVE_NONE_DETAIL =
   "No durable Paperclip primitive (routine, monitor, run, wake, blocker, or participant) currently owns this issue's next check.";
-
-// Fixed product-contract explanation for why external-process evidence (a
-// PID, a log tail, a detached shell watcher) never counts as liveness on its
-// own. Kept as a named constant so `evidenceOnlyReason` on IssueRecoveryAction
-// and any future surface state exactly the same policy text. See TWB-4753's
-// plan document, "Product contract".
-export const EXTERNAL_PROCESS_EVIDENCE_ONLY_REASON =
-  "A detached PID, log file, or shell watcher is evidence that work may be happening, not a durable Paperclip owner for the next check. " +
-  "Liveness requires an active routine execution, a persisted monitor/scheduled wake, a live run, a pending agent wake, a first-class blocker, " +
-  "or an execution participant -- not external-process observation alone.";
 
 export function classifyIssueLivenessPrimitive(
   signals: IssueLivenessPrimitiveSignals,
