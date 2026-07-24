@@ -8398,7 +8398,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
         : Promise.resolve(null),
     ]);
 
-    const livenessEpoch = issue
+    const livenessEpochFingerprint = issue
       ? buildIssueLivenessEpochFingerprint({
         issueId: issue.id,
         livenessEpoch: issue.livenessEpoch,
@@ -8408,7 +8408,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
     const idempotencyKey = issue
       ? buildFinishSuccessfulRunHandoffIdempotencyKey({
         issueId: issue.id,
-        livenessEpoch,
+        livenessEpoch: livenessEpochFingerprint,
       })
       : null;
     const existingWake = idempotencyKey
@@ -8435,7 +8435,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
       hasActiveRoutineContinuation: Boolean(activeRoutineContinuation),
       budgetBlocked: Boolean(budgetBlock),
       idempotentWakeExists: Boolean(existingWake),
-      livenessEpoch,
+      livenessEpochFingerprint,
     });
 
     if (isSuccessfulRunHandoffValidPathSkip(decision) && issue) {

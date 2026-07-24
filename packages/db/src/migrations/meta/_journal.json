@@ -1331,6 +1331,13 @@
       "when": 1784919351345,
       "tag": "0189_issue_liveness_epoch",
       "breakpoints": true
+    },
+    {
+      "idx": 190,
+      "version": "7",
+      "when": 1784934703625,
+      "tag": "0190_issue_liveness_epoch_hardening",
+      "breakpoints": true
     }
   ]
 }
