@@ -5,6 +5,7 @@ import {
   SUCCESSFUL_RUN_HANDOFF_REQUIRED_NOTICE_BODY,
   SUCCESSFUL_RUN_MISSING_STATE_REASON,
   buildFinishSuccessfulRunHandoffIdempotencyKey,
+  buildIssueLivenessEpochFingerprint,
   buildSuccessfulRunHandoffExhaustedNotice,
   buildSuccessfulRunHandoffRequiredNotice,
   decideSuccessfulRunHandoff,
@@ -58,6 +59,7 @@ function decide(overrides: Partial<Parameters<typeof decideSuccessfulRunHandoff>
     hasActiveRoutineContinuation: false,
     budgetBlocked: false,
     idempotentWakeExists: false,
+    livenessEpoch: "epoch-1",
     ...overrides,
   });
 }
@@ -69,7 +71,7 @@ describe("successful run handoff decision", () => {
     expect(decision.kind).toBe("enqueue");
     if (decision.kind !== "enqueue") return;
     expect(decision.targetAgentId).toBe(run.agentId);
-    expect(decision.idempotencyKey).toBe("finish_successful_run_handoff:issue-1:run-1:1");
+    expect(decision.idempotencyKey).toBe("finish_successful_run_handoff:issue-1:epoch-1:1");
     expect(decision.payload).toMatchObject({
       issueId: "issue-1",
       sourceRunId: "run-1",
@@ -78,6 +80,7 @@ describe("successful run handoff decision", () => {
       missingDisposition: "clear_next_step",
       handoffAttempt: 1,
       maxHandoffAttempts: 1,
+      livenessEpoch: "epoch-1",
       resumeIntent: true,
       resumeFromRunId: "run-1",
       modelProfile: "cheap",
@@ -224,6 +227,32 @@ describe("successful run handoff decision", () => {
     });
   });
 
+  it("does not loop from a source-scoped recovery-action wake", () => {
+    expect(decide({
+      run: {
+        ...run,
+        id: "run-3",
+        contextSnapshot: {
+          issueId: "issue-1",
+          wakeReason: "source_scoped_recovery_action",
+          recoveryActionId: "action-1",
+          source: "issue_recovery_action",
+          skipIssueComment: true,
+        },
+      } as any,
+    })).toEqual({
+      kind: "skip",
+      reason: "source run is a recovery-action wake",
+    });
+    // Each marker alone is enough: older wakes may only carry one of them.
+    expect(decide({
+      run: { ...run, id: "run-4", contextSnapshot: { issueId: "issue-1", recoveryActionId: "action-1" } } as any,
+    })).toEqual({ kind: "skip", reason: "source run is a recovery-action wake" });
+    expect(decide({
+      run: { ...run, id: "run-5", contextSnapshot: { issueId: "issue-1", wakeReason: "source_scoped_recovery_action" } } as any,
+    })).toEqual({ kind: "skip", reason: "source run is a recovery-action wake" });
+  });
+
   it("does not queue for issue monitor maintenance runs", () => {
     expect(decide({
       run: {
@@ -260,8 +289,50 @@ describe("successful run handoff decision", () => {
   it("uses a stable one-attempt idempotency key", () => {
     expect(buildFinishSuccessfulRunHandoffIdempotencyKey({
       issueId: "issue-1",
-      sourceRunId: "run-1",
-    })).toBe("finish_successful_run_handoff:issue-1:run-1:1");
+      livenessEpoch: "epoch-1",
+    })).toBe("finish_successful_run_handoff:issue-1:epoch-1:1");
+  });
+
+  it("keeps unchanged recovery observations in one stable liveness epoch", () => {
+    const base = {
+      issueId: "issue-1",
+      livenessEpoch: 7,
+      causeCode: SUCCESSFUL_RUN_MISSING_STATE_REASON,
+    };
+
+    const first = buildIssueLivenessEpochFingerprint(base);
+
+    expect(buildIssueLivenessEpochFingerprint(base)).toBe(first);
+    expect(decide({
+      run: { ...run, id: "recovery-run-with-new-id" },
+      livenessEpoch: first,
+    })).toMatchObject({
+      kind: "enqueue",
+      idempotencyKey: `finish_successful_run_handoff:issue-1:${first}:1`,
+    });
+  });
+
+  it("starts a new epoch only when durable source or action-path state changes", () => {
+    const input = {
+      issueId: "issue-1",
+      livenessEpoch: 12,
+      causeCode: SUCCESSFUL_RUN_MISSING_STATE_REASON,
+    };
+    const original = buildIssueLivenessEpochFingerprint(input);
+
+    expect(buildIssueLivenessEpochFingerprint({
+      ...input,
+      livenessEpoch: 13,
+    })).not.toBe(original);
+    expect(buildIssueLivenessEpochFingerprint({
+      ...input,
+      livenessEpoch: 14,
+    })).not.toBe(original);
+    // A → B → A remains a distinct epoch because the revision is monotonic.
+    expect(buildIssueLivenessEpochFingerprint({
+      ...input,
+      livenessEpoch: 14,
+    })).not.toBe(original);
   });
 
   it("allows failed or cancelled corrective wakes to be retried", () => {

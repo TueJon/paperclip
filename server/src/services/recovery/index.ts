@@ -53,6 +53,7 @@ export {
   ROUTINE_EXECUTION_ORIGIN_KIND,
   activeRoutineContinuationWhere,
   buildFinishSuccessfulRunHandoffIdempotencyKey,
+  buildIssueLivenessEpochFingerprint,
   buildSuccessfulRunHandoffExhaustedNotice,
   buildSuccessfulRunHandoffInstruction,
   buildSuccessfulRunHandoffRequiredNotice,

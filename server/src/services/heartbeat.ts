@@ -196,6 +196,7 @@ import {
   RUN_LIVENESS_CONTINUATION_REASON,
   buildRunLivenessContinuationIdempotencyKey,
   buildFinishSuccessfulRunHandoffIdempotencyKey,
+  buildIssueLivenessEpochFingerprint,
   buildSuccessfulRunHandoffRequiredNotice,
   decideRunLivenessContinuation,
   decideSuccessfulRunHandoff,
@@ -8166,19 +8167,19 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
         status: issues.status,
         assigneeAgentId: issues.assigneeAgentId,
         assigneeUserId: issues.assigneeUserId,
+        originKind: issues.originKind,
+        originId: issues.originId,
+        executionPolicy: issues.executionPolicy,
         executionState: issues.executionState,
+        livenessEpoch: issues.livenessEpoch,
         monitorNextCheckAt: issues.monitorNextCheckAt,
+        monitorAttemptCount: issues.monitorAttemptCount,
+        monitorScheduledBy: issues.monitorScheduledBy,
         projectId: issues.projectId,
       })
       .from(issues)
       .where(and(eq(issues.id, issueId), eq(issues.companyId, run.companyId)))
       .then((rows) => rows[0] ?? null);
-    const idempotencyKey = issue
-      ? buildFinishSuccessfulRunHandoffIdempotencyKey({
-        issueId: issue.id,
-        sourceRunId: run.id,
-      })
-      : null;
     const taskKey = deriveTaskKeyWithHeartbeatFallback(context, null);
     const detectedProgressSummary = await buildDetectedSuccessfulRunProgressSummary(run);
 
@@ -8189,7 +8190,6 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
       pendingApproval,
       explicitBlocker,
       openRecoveryIssue,
-      existingWake,
       budgetBlock,
       pauseHold,
       activeRoutineContinuation,
@@ -8303,12 +8303,6 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
           .limit(1)
           .then((rows) => rows[0] ?? null)
         : Promise.resolve(null),
-      idempotencyKey
-        ? findExistingFinishSuccessfulRunHandoffWake(db, {
-          companyId: run.companyId,
-          idempotencyKey,
-        })
-        : Promise.resolve(null),
       issue
         ? budgets.getInvocationBlock(issue.companyId, run.agentId, {
           issueId: issue.id,
@@ -8334,6 +8328,26 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
         : Promise.resolve(null),
     ]);
 
+    const livenessEpoch = issue
+      ? buildIssueLivenessEpochFingerprint({
+        issueId: issue.id,
+        livenessEpoch: issue.livenessEpoch,
+        causeCode: SUCCESSFUL_RUN_MISSING_STATE_REASON,
+      })
+      : "missing-issue";
+    const idempotencyKey = issue
+      ? buildFinishSuccessfulRunHandoffIdempotencyKey({
+        issueId: issue.id,
+        livenessEpoch,
+      })
+      : null;
+    const existingWake = idempotencyKey
+      ? await findExistingFinishSuccessfulRunHandoffWake(db, {
+        companyId: run.companyId,
+        idempotencyKey,
+      })
+      : null;
+
     const decision = decideSuccessfulRunHandoff({
       run,
       issue,
@@ -8351,6 +8365,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
       hasActiveRoutineContinuation: Boolean(activeRoutineContinuation),
       budgetBlocked: Boolean(budgetBlock),
       idempotentWakeExists: Boolean(existingWake),
+      livenessEpoch,
     });
 
     if (isSuccessfulRunHandoffValidPathSkip(decision) && issue) {

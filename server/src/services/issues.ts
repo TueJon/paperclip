@@ -1,5 +1,6 @@
 import { Buffer } from "node:buffer";
 import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { and, asc, desc, eq, gt, gte, inArray, isNull, like, lt, ne, notInArray, or, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
@@ -67,6 +68,7 @@ import {
 import { conflict, HttpError, notFound, unprocessable } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import { parseObject } from "../adapters/utils.js";
+import { issueActionPathMutationAdvancesLivenessEpoch } from "./issue-liveness-epoch.js";
 import {
   hydrateSuccessfulRunHandoffLiveness,
   SUCCESSFUL_RUN_HANDOFF_LIVE_WAKE_STATUSES,
@@ -2706,6 +2708,7 @@ const issueListSelect = {
   assigneeAdapterOverrides: issues.assigneeAdapterOverrides,
   executionPolicy: sql<null>`null`,
   executionState: sql<null>`null`,
+  livenessEpoch: issues.livenessEpoch,
   monitorNextCheckAt: issues.monitorNextCheckAt,
   monitorWakeRequestedAt: issues.monitorWakeRequestedAt,
   monitorLastTriggeredAt: issues.monitorLastTriggeredAt,
@@ -6652,6 +6655,7 @@ export function issueService(db: Db) {
         actorAgentId?: string | null;
         actorUserId?: string | null;
         allowAgentBlockedWithoutLivePath?: boolean;
+        preserveLivenessEpoch?: boolean;
       },
       dbOrTx: any = db,
     ) => {
@@ -6668,6 +6672,7 @@ export function issueService(db: Db) {
         actorAgentId,
         actorUserId,
         allowAgentBlockedWithoutLivePath,
+        preserveLivenessEpoch,
         ...issueData
       } = data;
       const isolatedWorkspacesEnabled = (await instanceSettings.getExperimental()).enableIsolatedWorkspaces;
@@ -6693,6 +6698,20 @@ export function issueService(db: Db) {
         issueData.assigneeAgentId !== undefined ? issueData.assigneeAgentId : existing.assigneeAgentId;
       const nextAssigneeUserId =
         issueData.assigneeUserId !== undefined ? issueData.assigneeUserId : existing.assigneeUserId;
+
+      const blockerPathMutated = blockedByIssueIds !== undefined
+        ? !isDeepStrictEqual(
+          [...blockedByIssueIds].sort(),
+          [...(
+            await listIssueDependencyReadinessMap(dbOrTx, existing.companyId, [id])
+          ).get(id)?.blockerIssueIds ?? []].sort(),
+        )
+        : false;
+      const actionPathMutated =
+        issueActionPathMutationAdvancesLivenessEpoch(existing, issueData) || blockerPathMutated;
+      if (actionPathMutated && !preserveLivenessEpoch) {
+        patch.livenessEpoch = sql<number>`${issues.livenessEpoch} + 1` as unknown as number;
+      }
 
       if (nextAssigneeAgentId && nextAssigneeUserId) {
         throw unprocessable("Issue can only have one assignee");

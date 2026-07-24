@@ -134,7 +134,7 @@ const SUCCESSFUL_RUN_HANDOFF_VALID_PATH_SKIP_REASONS = new Set([
   "explicit blocker path owns the next action",
   "open recovery issue owns the ambiguity",
   "issue is under an active pause hold",
-  "corrective handoff wake already exists for this source run",
+  "corrective handoff wake already exists for this liveness epoch",
 ]);
 
 export function isSuccessfulRunHandoffValidPathSkip(
@@ -296,15 +296,30 @@ export function buildSuccessfulRunHandoffExhaustedNotice(input: {
 
 export function buildFinishSuccessfulRunHandoffIdempotencyKey(input: {
   issueId: string;
-  sourceRunId: string;
+  livenessEpoch: string;
   attempt?: number;
 }) {
   return [
     FINISH_SUCCESSFUL_RUN_HANDOFF_REASON,
     input.issueId,
-    input.sourceRunId,
+    input.livenessEpoch,
     String(input.attempt ?? 1),
   ].join(":");
+}
+
+/**
+ * Stable recovery identity for one persisted source-state epoch.
+ *
+ * The monotonic revision is advanced atomically by semantic action-path
+ * mutations. Run, wake, comment, log, PID, session, and generic updated-at
+ * identifiers are deliberately absent.
+ */
+export function buildIssueLivenessEpochFingerprint(input: {
+  issueId: string;
+  livenessEpoch: number;
+  causeCode: string;
+}) {
+  return `${input.issueId}:${input.livenessEpoch}:${input.causeCode}`;
 }
 
 export async function findExistingFinishSuccessfulRunHandoffWake(
@@ -342,6 +357,21 @@ function isCorrectiveHandoffRun(run: HeartbeatRunRow) {
   const context = readRecord(run.contextSnapshot);
   return context.handoffRequired === true ||
     readString(context.wakeReason) === FINISH_SUCCESSFUL_RUN_HANDOFF_REASON;
+}
+
+/**
+ * A run woken by a source-scoped recovery action is a status-only recovery
+ * attempt, exactly like a corrective handoff run. If it succeeds without
+ * recording a disposition, seeding a *new* corrective handoff from it would
+ * mint a fresh sourceRunId (and thus a fresh idempotency key) every cycle —
+ * the handoff<->recovery ping-pong that burned hundreds of runs on one issue.
+ * The ambiguity stays owned by the recovery-action escalation path instead.
+ */
+function isRecoveryActionDrivenRun(run: HeartbeatRunRow) {
+  const context = readRecord(run.contextSnapshot);
+  return Boolean(readString(context.recoveryActionId)) ||
+    readString(context.wakeReason) === "source_scoped_recovery_action" ||
+    readString(context.source) === "issue_recovery_action";
 }
 
 function isIssueMonitorMaintenanceRun(run: HeartbeatRunRow) {
@@ -412,11 +442,15 @@ export function decideSuccessfulRunHandoff(input: {
   hasActiveRoutineContinuation: boolean;
   budgetBlocked: boolean;
   idempotentWakeExists: boolean;
+  livenessEpoch: string;
 }): SuccessfulRunHandoffDecision {
   const { run, issue, agent } = input;
 
   if (run.status !== "succeeded") return { kind: "skip", reason: "source run did not succeed" };
   if (isCorrectiveHandoffRun(run)) return { kind: "skip", reason: "source run is already a corrective handoff run" };
+  if (isRecoveryActionDrivenRun(run)) {
+    return { kind: "skip", reason: "source run is a recovery-action wake" };
+  }
   if (isIssueMonitorMaintenanceRun(run)) return { kind: "skip", reason: "issue monitor run owns its own recovery path" };
   if (isCommentDrivenWake(run)) return { kind: "skip", reason: "comment-driven wake already owns the next action" };
   if (run.issueCommentStatus === "retry_queued" || run.issueCommentStatus === "retry_exhausted") {
@@ -453,7 +487,7 @@ export function decideSuccessfulRunHandoff(input: {
   if (input.hasPauseHold) return { kind: "skip", reason: "issue is under an active pause hold" };
   if (input.budgetBlocked) return { kind: "skip", reason: "budget hard stop blocks corrective wake" };
   if (input.idempotentWakeExists) {
-    return { kind: "skip", reason: "corrective handoff wake already exists for this source run" };
+    return { kind: "skip", reason: "corrective handoff wake already exists for this liveness epoch" };
   }
 
   const instruction = buildSuccessfulRunHandoffInstruction({
@@ -472,6 +506,7 @@ export function decideSuccessfulRunHandoff(input: {
     detectedProgressSummary: input.detectedProgressSummary,
     handoffAttempt: 1,
     maxHandoffAttempts: DEFAULT_MAX_SUCCESSFUL_RUN_HANDOFF_ATTEMPTS,
+    livenessEpoch: input.livenessEpoch,
     resumeIntent: true,
     followUpRequested: true,
     resumeFromRunId: run.id,
@@ -484,7 +519,7 @@ export function decideSuccessfulRunHandoff(input: {
     targetAgentId: run.agentId,
     idempotencyKey: buildFinishSuccessfulRunHandoffIdempotencyKey({
       issueId: issue.id,
-      sourceRunId: run.id,
+      livenessEpoch: input.livenessEpoch,
     }),
     payload,
     instruction,
