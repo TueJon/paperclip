@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { createServer } from "node:http";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { PROVIDER_QUOTA_MONITOR_SERVICE_NAME } from "@paperclipai/shared";
@@ -24,11 +25,15 @@ import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
+import { verifyLocalAgentJwt } from "../agent-auth-jwt.ts";
 import { heartbeatService } from "../services/heartbeat.ts";
 import { normalizeIssueExecutionPolicy, parseIssueExecutionState } from "../services/issue-execution-policy.ts";
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
+const originalPaperclipRuntimeApiUrl = process.env.PAPERCLIP_RUNTIME_API_URL;
+const originalPaperclipApiUrl = process.env.PAPERCLIP_API_URL;
+const originalPaperclipAgentJwtSecret = process.env.PAPERCLIP_AGENT_JWT_SECRET;
 
 if (!embeddedPostgresSupport.supported) {
   console.warn(
@@ -39,9 +44,39 @@ if (!embeddedPostgresSupport.supported) {
 describeEmbeddedPostgres("issue monitor scheduler", () => {
   let db!: ReturnType<typeof createDb>;
   let tempDb: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
+  let apiServer: ReturnType<typeof createServer> | null = null;
+  let apiBaseUrl = "";
   const seededAgentIds = new Set<string>();
 
   beforeAll(async () => {
+    apiServer = createServer((request, response) => {
+      const authorization = request.headers.authorization ?? "";
+      const token = authorization.startsWith("Bearer ") ? authorization.slice("Bearer ".length) : "";
+      const claims = verifyLocalAgentJwt(token);
+      if (request.method !== "GET" || request.url !== "/api/agents/me" || !claims) {
+        response.writeHead(401, { "content-type": "application/json" });
+        response.end(JSON.stringify({ error: "unauthorized" }));
+        return;
+      }
+      response.writeHead(200, { "content-type": "application/json" });
+      response.end(JSON.stringify({ id: claims.sub }));
+    });
+    await new Promise<void>((resolve, reject) => {
+      apiServer!.once("error", reject);
+      apiServer!.listen(0, "127.0.0.1", () => {
+        apiServer!.off("error", reject);
+        resolve();
+      });
+    });
+    const address = apiServer.address();
+    if (!address || typeof address === "string") {
+      throw new Error("Issue monitor test API server did not expose a port");
+    }
+    apiBaseUrl = `http://127.0.0.1:${address.port}`;
+    process.env.PAPERCLIP_RUNTIME_API_URL = apiBaseUrl;
+    process.env.PAPERCLIP_API_URL = apiBaseUrl;
+    process.env.PAPERCLIP_AGENT_JWT_SECRET = "issue-monitor-test-jwt-secret";
+
     tempDb = await startEmbeddedPostgresTestDatabase("paperclip-issue-monitor-");
     db = createDb(tempDb.connectionString);
   }, 20_000);
@@ -142,6 +177,19 @@ describeEmbeddedPostgres("issue monitor scheduler", () => {
 
   afterAll(async () => {
     await tempDb?.cleanup();
+    await new Promise<void>((resolve, reject) => {
+      if (!apiServer) {
+        resolve();
+        return;
+      }
+      apiServer.close((error) => error ? reject(error) : resolve());
+    });
+    if (originalPaperclipRuntimeApiUrl === undefined) delete process.env.PAPERCLIP_RUNTIME_API_URL;
+    else process.env.PAPERCLIP_RUNTIME_API_URL = originalPaperclipRuntimeApiUrl;
+    if (originalPaperclipApiUrl === undefined) delete process.env.PAPERCLIP_API_URL;
+    else process.env.PAPERCLIP_API_URL = originalPaperclipApiUrl;
+    if (originalPaperclipAgentJwtSecret === undefined) delete process.env.PAPERCLIP_AGENT_JWT_SECRET;
+    else process.env.PAPERCLIP_AGENT_JWT_SECRET = originalPaperclipAgentJwtSecret;
   });
 
   async function seedFixture(input?: {
