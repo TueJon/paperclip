@@ -11,6 +11,15 @@ import type {
 
 const ACTIVE_RECOVERY_ACTION_STATUSES = ["active", "escalated"] as const satisfies readonly IssueRecoveryActionStatus[];
 const MAX_UPSERT_RETRIES = 3;
+/**
+ * TWX-2212: when a fresh action is created for the same fingerprint shortly
+ * after the previous one was auto-cancelled (e.g. source-revalidation cancelled
+ * it because the recovery wake's own checkout moved the issue back to
+ * in_progress), carry the attempt count forward instead of restarting at 1.
+ * The attempt count gates re-wakes and escalation comments; resetting it every
+ * cycle let the stranded sweep re-wake the same agent every ~60s indefinitely.
+ */
+export const RECOVERY_ATTEMPT_CARRYFORWARD_WINDOW_MS = 6 * 60 * 60_000;
 
 type IssueRecoveryActionRow = typeof issueRecoveryActions.$inferSelect;
 type DbTransaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
@@ -221,6 +230,36 @@ export function issueRecoveryActionService(db: Db) {
       return toReadModel(updated!);
     }
 
+    // Only the latest terminal action counts: an auto-cancelled ("stale")
+    // predecessor carries its attempts forward, while a genuinely resolved one
+    // resets the counter for the next real incident.
+    const latestTerminal = await db
+      .select({
+        attemptCount: issueRecoveryActions.attemptCount,
+        status: issueRecoveryActions.status,
+        outcome: issueRecoveryActions.outcome,
+        resolvedAt: issueRecoveryActions.resolvedAt,
+      })
+      .from(issueRecoveryActions)
+      .where(
+        and(
+          eq(issueRecoveryActions.companyId, input.companyId),
+          eq(issueRecoveryActions.sourceIssueId, input.sourceIssueId),
+          eq(issueRecoveryActions.fingerprint, input.fingerprint),
+          inArray(issueRecoveryActions.status, ["resolved", "cancelled"]),
+        ),
+      )
+      .orderBy(desc(issueRecoveryActions.updatedAt))
+      .limit(1)
+      .then((rows) => rows[0] ?? null);
+    const carriedAttemptCount =
+      latestTerminal?.status === "cancelled" &&
+        latestTerminal.outcome === "cancelled" &&
+        latestTerminal.resolvedAt &&
+        now.getTime() - latestTerminal.resolvedAt.getTime() <= RECOVERY_ATTEMPT_CARRYFORWARD_WINDOW_MS
+        ? latestTerminal.attemptCount + 1
+        : 1;
+
     try {
       const [created] = await db
         .insert(issueRecoveryActions)
@@ -241,7 +280,7 @@ export function issueRecoveryActionService(db: Db) {
           nextAction: input.nextAction,
           wakePolicy: input.wakePolicy ?? null,
           monitorPolicy: input.monitorPolicy ?? null,
-          attemptCount: 1,
+          attemptCount: carriedAttemptCount,
           maxAttempts: input.maxAttempts ?? null,
           timeoutAt: input.timeoutAt ?? null,
           lastAttemptAt: input.lastAttemptAt ?? now,

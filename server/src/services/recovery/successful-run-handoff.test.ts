@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   FINISH_SUCCESSFUL_RUN_HANDOFF_REASON,
+  MAX_SUCCESSFUL_RUN_HANDOFF_RUNS_PER_ISSUE_WINDOW,
   SUCCESSFUL_RUN_HANDOFF_EXHAUSTED_NOTICE_BODY,
   SUCCESSFUL_RUN_HANDOFF_REQUIRED_NOTICE_BODY,
   SUCCESSFUL_RUN_MISSING_STATE_REASON,
@@ -58,6 +59,7 @@ function decide(overrides: Partial<Parameters<typeof decideSuccessfulRunHandoff>
     hasActiveRoutineContinuation: false,
     budgetBlocked: false,
     idempotentWakeExists: false,
+    recentHandoffRunCount: 0,
     ...overrides,
   });
 }
@@ -222,6 +224,40 @@ describe("successful run handoff decision", () => {
       kind: "skip",
       reason: "source run is already a corrective handoff run",
     });
+  });
+
+  it("does not loop from a source-scoped recovery-action wake (TWX-2212 handoff<->recovery ping-pong)", () => {
+    expect(decide({
+      run: {
+        ...run,
+        id: "run-3",
+        contextSnapshot: {
+          issueId: "issue-1",
+          wakeReason: "source_scoped_recovery_action",
+          recoveryActionId: "action-1",
+          source: "issue_recovery_action",
+          skipIssueComment: true,
+        },
+      } as any,
+    })).toEqual({
+      kind: "skip",
+      reason: "source run is a recovery-action wake",
+    });
+    // Each marker alone is enough: older wakes may only carry one of them.
+    expect(decide({
+      run: { ...run, id: "run-4", contextSnapshot: { issueId: "issue-1", recoveryActionId: "action-1" } } as any,
+    })).toEqual({ kind: "skip", reason: "source run is a recovery-action wake" });
+    expect(decide({
+      run: { ...run, id: "run-5", contextSnapshot: { issueId: "issue-1", wakeReason: "source_scoped_recovery_action" } } as any,
+    })).toEqual({ kind: "skip", reason: "source run is a recovery-action wake" });
+  });
+
+  it("stops queueing once the issue exhausted its recent corrective handoff attempts", () => {
+    expect(decide({ recentHandoffRunCount: MAX_SUCCESSFUL_RUN_HANDOFF_RUNS_PER_ISSUE_WINDOW })).toEqual({
+      kind: "skip",
+      reason: "issue exhausted recent corrective handoff attempts",
+    });
+    expect(decide({ recentHandoffRunCount: MAX_SUCCESSFUL_RUN_HANDOFF_RUNS_PER_ISSUE_WINDOW - 1 }).kind).toBe("enqueue");
   });
 
   it("does not queue for issue monitor maintenance runs", () => {

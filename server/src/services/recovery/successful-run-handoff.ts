@@ -7,6 +7,14 @@ import { withRecoveryModelProfileHint } from "./model-profile-hint.js";
 export const FINISH_SUCCESSFUL_RUN_HANDOFF_REASON = "finish_successful_run_handoff";
 export const SUCCESSFUL_RUN_MISSING_STATE_REASON = "successful_run_missing_state";
 export const DEFAULT_MAX_SUCCESSFUL_RUN_HANDOFF_ATTEMPTS = 1;
+/**
+ * Per-issue circuit breaker (TWX-2212): no matter which run seeds it, an issue
+ * gets at most this many corrective handoff runs inside the lookback window.
+ * The per-source idempotency key alone cannot bound the total because every
+ * new successful non-handoff run mints a new sourceRunId.
+ */
+export const MAX_SUCCESSFUL_RUN_HANDOFF_RUNS_PER_ISSUE_WINDOW = 3;
+export const SUCCESSFUL_RUN_HANDOFF_ISSUE_WINDOW_MS = 6 * 60 * 60_000;
 export const SUCCESSFUL_RUN_HANDOFF_REQUIRED_NOTICE_BODY =
   "Paperclip needs a disposition before this issue can continue.";
 export const SUCCESSFUL_RUN_HANDOFF_EXHAUSTED_NOTICE_BODY =
@@ -344,6 +352,22 @@ function isCorrectiveHandoffRun(run: HeartbeatRunRow) {
     readString(context.wakeReason) === FINISH_SUCCESSFUL_RUN_HANDOFF_REASON;
 }
 
+/**
+ * A run woken by a source-scoped recovery action is a status-only recovery
+ * attempt, exactly like a corrective handoff run. If it succeeds without
+ * recording a disposition, seeding a *new* corrective handoff from it would
+ * mint a fresh sourceRunId (and thus a fresh idempotency key) every cycle —
+ * the handoff<->recovery ping-pong that burned ~475 runs on one issue
+ * (TWX-2212). The ambiguity stays owned by the recovery-action escalation
+ * path instead.
+ */
+function isRecoveryActionDrivenRun(run: HeartbeatRunRow) {
+  const context = readRecord(run.contextSnapshot);
+  return Boolean(readString(context.recoveryActionId)) ||
+    readString(context.wakeReason) === "source_scoped_recovery_action" ||
+    readString(context.source) === "issue_recovery_action";
+}
+
 function isIssueMonitorMaintenanceRun(run: HeartbeatRunRow) {
   const context = readRecord(run.contextSnapshot);
   const wakeReason = readString(context.wakeReason);
@@ -412,11 +436,16 @@ export function decideSuccessfulRunHandoff(input: {
   hasActiveRoutineContinuation: boolean;
   budgetBlocked: boolean;
   idempotentWakeExists: boolean;
+  /** Corrective handoff runs for this issue within the lookback window (any status). */
+  recentHandoffRunCount: number;
 }): SuccessfulRunHandoffDecision {
   const { run, issue, agent } = input;
 
   if (run.status !== "succeeded") return { kind: "skip", reason: "source run did not succeed" };
   if (isCorrectiveHandoffRun(run)) return { kind: "skip", reason: "source run is already a corrective handoff run" };
+  if (isRecoveryActionDrivenRun(run)) {
+    return { kind: "skip", reason: "source run is a recovery-action wake" };
+  }
   if (isIssueMonitorMaintenanceRun(run)) return { kind: "skip", reason: "issue monitor run owns its own recovery path" };
   if (isCommentDrivenWake(run)) return { kind: "skip", reason: "comment-driven wake already owns the next action" };
   if (run.issueCommentStatus === "retry_queued" || run.issueCommentStatus === "retry_exhausted") {
@@ -454,6 +483,9 @@ export function decideSuccessfulRunHandoff(input: {
   if (input.budgetBlocked) return { kind: "skip", reason: "budget hard stop blocks corrective wake" };
   if (input.idempotentWakeExists) {
     return { kind: "skip", reason: "corrective handoff wake already exists for this source run" };
+  }
+  if (input.recentHandoffRunCount >= MAX_SUCCESSFUL_RUN_HANDOFF_RUNS_PER_ISSUE_WINDOW) {
+    return { kind: "skip", reason: "issue exhausted recent corrective handoff attempts" };
   }
 
   const instruction = buildSuccessfulRunHandoffInstruction({

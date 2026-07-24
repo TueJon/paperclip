@@ -269,6 +269,52 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     expect(await svc.getActiveForIssue(randomUUID(), sourceIssueId)).toBeNull();
   });
 
+  it("carries the attempt count across a recently auto-cancelled same-fingerprint action (TWX-2212)", async () => {
+    const { companyId, managerId, sourceIssueId } = await seedCompany();
+    const svc = issueRecoveryActionService(db);
+    const base = {
+      companyId,
+      sourceIssueId,
+      kind: "stranded_assigned_issue" as const,
+      ownerType: "agent" as const,
+      ownerAgentId: managerId,
+      cause: "successful_run_missing_state",
+      fingerprint: "recovery:fingerprint",
+      nextAction: "Choose and record a valid issue disposition.",
+      wakePolicy: { type: "wake_owner" },
+    };
+
+    const first = await svc.upsertSourceScoped(base);
+    expect(first.attemptCount).toBe(1);
+
+    // Source revalidation cancels the action (e.g. the recovery wake's own
+    // checkout moved the issue back to in_progress).
+    await svc.resolveActiveForIssue({
+      companyId,
+      sourceIssueId,
+      actionId: first.id,
+      status: "cancelled",
+      outcome: "cancelled",
+      resolutionNote: "Recovery action became stale because the source issue is in_progress with an agent owner.",
+    });
+
+    const second = await svc.upsertSourceScoped(base);
+    expect(second.id).not.toBe(first.id);
+    expect(second.attemptCount).toBe(2);
+
+    // A genuine resolution (status resolved) resets the counter for the next incident.
+    await svc.resolveActiveForIssue({
+      companyId,
+      sourceIssueId,
+      actionId: second.id,
+      status: "resolved",
+      outcome: "owner_completed",
+      resolutionNote: "Disposition recorded.",
+    });
+    const third = await svc.upsertSourceScoped(base);
+    expect(third.attemptCount).toBe(1);
+  });
+
   it("escalates stranded assigned work into a source action instead of a recovery issue", async () => {
     const { companyId, managerId, coderId, sourceIssue } = await seedCompany();
     const enqueueWakeup = vi.fn(async () => null);

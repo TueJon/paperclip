@@ -192,6 +192,8 @@ import {
 import {
   RECOVERY_ORIGIN_KINDS,
   FINISH_SUCCESSFUL_RUN_HANDOFF_REASON,
+  MAX_SUCCESSFUL_RUN_HANDOFF_RUNS_PER_ISSUE_WINDOW,
+  SUCCESSFUL_RUN_HANDOFF_ISSUE_WINDOW_MS,
   SUCCESSFUL_RUN_MISSING_STATE_REASON,
   RUN_LIVENESS_CONTINUATION_REASON,
   buildRunLivenessContinuationIdempotencyKey,
@@ -8193,6 +8195,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
       budgetBlock,
       pauseHold,
       activeRoutineContinuation,
+      recentHandoffRunCount,
     ] = await Promise.all([
       issue
         ? db
@@ -8332,6 +8335,24 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
           .limit(1)
           .then((rows) => rows[0] ?? null)
         : Promise.resolve(null),
+      issue
+        ? db
+          .select({ id: heartbeatRuns.id })
+          .from(heartbeatRuns)
+          .where(
+            and(
+              eq(heartbeatRuns.companyId, issue.companyId),
+              sql`(
+                ${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issue.id}
+                or ${heartbeatRuns.contextSnapshot} ->> 'taskId' = ${issue.id}
+              )`,
+              sql`${heartbeatRuns.contextSnapshot} ->> 'wakeReason' = ${FINISH_SUCCESSFUL_RUN_HANDOFF_REASON}`,
+              gte(heartbeatRuns.createdAt, new Date(Date.now() - SUCCESSFUL_RUN_HANDOFF_ISSUE_WINDOW_MS)),
+            ),
+          )
+          .limit(MAX_SUCCESSFUL_RUN_HANDOFF_RUNS_PER_ISSUE_WINDOW)
+          .then((rows) => rows.length)
+        : Promise.resolve(0),
     ]);
 
     const decision = decideSuccessfulRunHandoff({
@@ -8351,6 +8372,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
       hasActiveRoutineContinuation: Boolean(activeRoutineContinuation),
       budgetBlocked: Boolean(budgetBlock),
       idempotentWakeExists: Boolean(existingWake),
+      recentHandoffRunCount,
     });
 
     if (isSuccessfulRunHandoffValidPathSkip(decision) && issue) {
