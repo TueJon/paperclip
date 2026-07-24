@@ -296,26 +296,13 @@ describe("successful run handoff decision", () => {
   it("keeps unchanged recovery observations in one stable liveness epoch", () => {
     const base = {
       issueId: "issue-1",
-      assigneeAgentId: "agent-1",
-      assigneeUserId: null,
-      status: "in_progress",
+      livenessEpoch: 7,
       causeCode: SUCCESSFUL_RUN_MISSING_STATE_REASON,
-      actionPathSignature: {
-        monitor: { nextCheckAt: null, attemptCount: 0 },
-        blockers: [],
-      },
     };
 
     const first = buildIssueLivenessEpochFingerprint(base);
-    const reordered = buildIssueLivenessEpochFingerprint({
-      ...base,
-      actionPathSignature: {
-        blockers: [],
-        monitor: { attemptCount: 0, nextCheckAt: null },
-      },
-    });
 
-    expect(reordered).toBe(first);
+    expect(buildIssueLivenessEpochFingerprint(base)).toBe(first);
     expect(decide({
       run: { ...run, id: "recovery-run-with-new-id" },
       livenessEpoch: first,
@@ -328,41 +315,24 @@ describe("successful run handoff decision", () => {
   it("starts a new epoch only when durable source or action-path state changes", () => {
     const input = {
       issueId: "issue-1",
-      assigneeAgentId: "agent-1",
-      assigneeUserId: null,
-      status: "in_progress",
+      livenessEpoch: 12,
       causeCode: SUCCESSFUL_RUN_MISSING_STATE_REASON,
-      actionPathSignature: {
-        monitor: { nextCheckAt: null, attemptCount: 0 },
-        blockers: [],
-      },
     };
     const original = buildIssueLivenessEpochFingerprint(input);
 
     expect(buildIssueLivenessEpochFingerprint({
       ...input,
-      assigneeAgentId: "agent-2",
+      livenessEpoch: 13,
     })).not.toBe(original);
     expect(buildIssueLivenessEpochFingerprint({
       ...input,
-      actionPathSignature: {
-        monitor: { nextCheckAt: "2026-07-24T19:00:00.000Z", attemptCount: 1 },
-        blockers: [],
-      },
+      livenessEpoch: 14,
     })).not.toBe(original);
+    // A → B → A remains a distinct epoch because the revision is monotonic.
     expect(buildIssueLivenessEpochFingerprint({
       ...input,
-      actionPathSignature: {
-        monitor: { nextCheckAt: null, attemptCount: 0 },
-        blockers: ["blocker-2", "blocker-1"],
-      },
-    })).toBe(buildIssueLivenessEpochFingerprint({
-      ...input,
-      actionPathSignature: {
-        monitor: { nextCheckAt: null, attemptCount: 0 },
-        blockers: ["blocker-1", "blocker-2"],
-      },
-    }));
+      livenessEpoch: 14,
+    })).not.toBe(original);
   });
 
   it("allows failed or cancelled corrective wakes to be retried", () => {

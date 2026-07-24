@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { classifyContinuationFailure, continuationRecoveryBackoffMs } from "./service.js";
+import {
+  classifyContinuationFailure,
+  continuationRecoveryBackoffMs,
+  summarizeContinuationRetriesForEpoch,
+} from "./service.js";
 
 const run = (errorCode: string | null) =>
   ({ errorCode } as unknown as Parameters<typeof classifyContinuationFailure>[0]);
@@ -23,7 +27,7 @@ describe("pause durability: continuation retry classification", () => {
   it("timed_out (timeout) still retries as transient infra", () => {
     const c = classifyContinuationFailure(run("timeout"));
     expect(c.kind).toBe("transient_infra");
-    expect(c.maxAttempts).toBeGreaterThan(0);
+    expect(c.maxAttempts).toBe(4);
   });
 
   it("generic cancelled (non-pause cancellation) is NOT non-retryable", () => {
@@ -41,5 +45,22 @@ describe("pause durability: continuation retry classification", () => {
     expect(continuationRecoveryBackoffMs(2)).toBe(5 * 60_000);
     expect(continuationRecoveryBackoffMs(3)).toBe(15 * 60_000);
     expect(continuationRecoveryBackoffMs(99)).toBe(15 * 60_000);
+  });
+
+  it("counts retries only inside the current durable epoch", () => {
+    const failed = (livenessEpoch: number) => ({
+      status: "failed",
+      errorCode: "timeout",
+      contextSnapshot: { retryReason: "issue_continuation_needed", livenessEpoch },
+      finishedAt: new Date("2026-07-24T18:00:00.000Z"),
+    });
+    expect(summarizeContinuationRetriesForEpoch(
+      [failed(8), failed(8), failed(7), failed(7)],
+      { errorCode: "timeout", livenessEpoch: 8 },
+    ).consecutive).toBe(2);
+    expect(summarizeContinuationRetriesForEpoch(
+      [failed(9), failed(8), failed(8)],
+      { errorCode: "timeout", livenessEpoch: 9 },
+    ).consecutive).toBe(1);
   });
 });

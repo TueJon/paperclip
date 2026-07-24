@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import { and, eq, inArray, or } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { agentWakeupRequests, agents, heartbeatRuns, issues, routines } from "@paperclipai/db";
@@ -308,50 +307,19 @@ export function buildFinishSuccessfulRunHandoffIdempotencyKey(input: {
   ].join(":");
 }
 
-function canonicalizeEpochValue(value: unknown): unknown {
-  if (value instanceof Date) return value.toISOString();
-  if (Array.isArray(value)) {
-    return value
-      .map(canonicalizeEpochValue)
-      .sort((left, right) => JSON.stringify(left).localeCompare(JSON.stringify(right)));
-  }
-  if (!value || typeof value !== "object") return value ?? null;
-  return Object.fromEntries(
-    Object.entries(value as Record<string, unknown>)
-      .filter(([, entry]) => entry !== undefined)
-      .sort(([left], [right]) => left.localeCompare(right))
-      .map(([key, entry]) => [key, canonicalizeEpochValue(entry)]),
-  );
-}
-
 /**
- * Stable recovery identity for one semantic source-state epoch.
+ * Stable recovery identity for one persisted source-state epoch.
  *
- * Callers pass only durable issue/action-path state. Run, wake, comment, log,
- * PID, session, summary, and generic updated-at identifiers are deliberately
- * absent, so a recovery-owner run that merely restates the same state cannot
- * mint another corrective allowance.
+ * The monotonic revision is advanced atomically by semantic action-path
+ * mutations. Run, wake, comment, log, PID, session, and generic updated-at
+ * identifiers are deliberately absent.
  */
 export function buildIssueLivenessEpochFingerprint(input: {
   issueId: string;
-  assigneeAgentId: string | null;
-  assigneeUserId: string | null;
-  status: string;
+  livenessEpoch: number;
   causeCode: string;
-  actionPathSignature: unknown;
 }) {
-  const canonical = canonicalizeEpochValue({
-    issueId: input.issueId,
-    assignee: input.assigneeAgentId
-      ? { kind: "agent", id: input.assigneeAgentId }
-      : input.assigneeUserId
-        ? { kind: "user", id: input.assigneeUserId }
-        : null,
-    status: input.status,
-    actionPathSignature: input.actionPathSignature,
-    causeCode: input.causeCode,
-  });
-  return createHash("sha256").update(JSON.stringify(canonical)).digest("hex").slice(0, 32);
+  return `${input.issueId}:${input.livenessEpoch}:${input.causeCode}`;
 }
 
 export async function findExistingFinishSuccessfulRunHandoffWake(

@@ -8171,6 +8171,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
         originId: issues.originId,
         executionPolicy: issues.executionPolicy,
         executionState: issues.executionState,
+        livenessEpoch: issues.livenessEpoch,
         monitorNextCheckAt: issues.monitorNextCheckAt,
         monitorAttemptCount: issues.monitorAttemptCount,
         monitorScheduledBy: issues.monitorScheduledBy,
@@ -8330,26 +8331,8 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
     const livenessEpoch = issue
       ? buildIssueLivenessEpochFingerprint({
         issueId: issue.id,
-        assigneeAgentId: issue.assigneeAgentId,
-        assigneeUserId: issue.assigneeUserId,
-        status: issue.status,
+        livenessEpoch: issue.livenessEpoch,
         causeCode: SUCCESSFUL_RUN_MISSING_STATE_REASON,
-        actionPathSignature: {
-          origin: { kind: issue.originKind, id: issue.originId },
-          executionPolicy: issue.executionPolicy,
-          executionState: issue.executionState,
-          monitor: {
-            nextCheckAt: issue.monitorNextCheckAt,
-            attemptCount: issue.monitorAttemptCount,
-            scheduledBy: issue.monitorScheduledBy,
-          },
-          pendingInteractionId: pendingInteraction?.id ?? null,
-          pendingApprovalId: pendingApproval?.id ?? null,
-          blockerId: explicitBlocker?.id ?? null,
-          recoveryIssueId: openRecoveryIssue?.id ?? null,
-          pauseHold: Boolean(pauseHold),
-          activeRoutineId: activeRoutineContinuation?.id ?? null,
-        },
       })
       : "missing-issue";
     const idempotencyKey = issue
