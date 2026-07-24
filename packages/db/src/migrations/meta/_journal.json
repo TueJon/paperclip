@@ -1324,6 +1324,13 @@
       "when": 1784231633059,
       "tag": "0188_decision_training_retention_policy",
       "breakpoints": true
+    },
+    {
+      "idx": 189,
+      "version": "7",
+      "when": 1784919351345,
+      "tag": "0189_issue_liveness_epoch",
+      "breakpoints": true
     }
   ]
 }

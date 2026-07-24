@@ -57,6 +57,7 @@ import {
   FINISH_SUCCESSFUL_RUN_HANDOFF_REASON,
   SUCCESSFUL_RUN_MISSING_STATE_REASON,
   activeRoutineContinuationWhere,
+  buildIssueLivenessEpochFingerprint,
   buildSuccessfulRunHandoffExhaustedNotice,
   noticeMetadataReferencesRecoveryAction,
   type SuccessfulRunHandoffNotice,
@@ -297,10 +298,53 @@ const NON_RETRYABLE_CONTINUATION_ERROR_CODES = new Set<string>([
 const CONTINUATION_WAITING_ON_REVIEW_ERROR_CODE = "issue_continuation_waiting_on_review";
 const INTERACTION_CONTINUATION_REQUEUE_MAX_ATTEMPTS = 3;
 
-const CONTINUATION_RECOVERY_TRANSIENT_MAX_ATTEMPTS = 3;
+const CONTINUATION_RECOVERY_TRANSIENT_MAX_ATTEMPTS = 4;
 const CONTINUATION_RECOVERY_DEFAULT_MAX_ATTEMPTS = 1;
 const CONTINUATION_RECOVERY_TRANSIENT_BASE_BACKOFF_MS = 60_000;
+const CONTINUATION_RECOVERY_TRANSIENT_BACKOFF_STEPS_MS = [60_000, 5 * 60_000, 15 * 60_000] as const;
 export const PROVIDER_QUOTA_RECOVERY_DEFAULT_BACKOFF_MS = 60 * 60 * 1000;
+
+export function continuationRecoveryBackoffMs(attempt: number) {
+  const normalizedAttempt = Math.max(1, Math.trunc(attempt));
+  return CONTINUATION_RECOVERY_TRANSIENT_BACKOFF_STEPS_MS[
+    Math.min(normalizedAttempt - 1, CONTINUATION_RECOVERY_TRANSIENT_BACKOFF_STEPS_MS.length - 1)
+  ] ?? CONTINUATION_RECOVERY_TRANSIENT_BACKOFF_STEPS_MS.at(-1)!;
+}
+
+export function summarizeContinuationRetriesForEpoch(
+  rows: Array<{
+    status: string;
+    errorCode: string | null;
+    contextSnapshot: unknown;
+    finishedAt: Date | null;
+  }>,
+  input: { errorCode: string | null; livenessEpoch: number | null },
+) {
+  let consecutive = 0;
+  let latestFinishedAt: Date | null = null;
+  for (const row of rows) {
+    const ctx = parseObject(row.contextSnapshot);
+    if (readNonEmptyString(ctx.retryReason) !== "issue_continuation_needed") break;
+    const rowLivenessEpoch =
+      typeof ctx.livenessEpoch === "number" && Number.isInteger(ctx.livenessEpoch)
+        ? ctx.livenessEpoch
+        // Runs persisted before liveness epochs existed belong to the initial
+        // issue epoch; they must not receive a fresh retry after migration.
+        : 0;
+    if (rowLivenessEpoch !== input.livenessEpoch) break;
+    if (
+      !UNSUCCESSFUL_HEARTBEAT_RUN_TERMINAL_STATUSES.includes(
+        row.status as (typeof UNSUCCESSFUL_HEARTBEAT_RUN_TERMINAL_STATUSES)[number],
+      )
+    ) {
+      break;
+    }
+    if (readNonEmptyString(row.errorCode) !== input.errorCode) break;
+    consecutive += 1;
+    if (latestFinishedAt === null) latestFinishedAt = row.finishedAt;
+  }
+  return { consecutive, latestFinishedAt };
+}
 
 const PROVIDER_QUOTA_ERROR_RE =
   /(?:you(?:'|’)ve hit your usage limit|usage limit(?: reached| exceeded)?|provider quota|quota (?:limit )?exceeded|model (?:is )?at capacity)/i;
@@ -760,6 +804,7 @@ export function recoveryService(db: Db, deps: { enqueueWakeup: RecoveryWakeup })
     issueId: string,
     agentId: string,
     errorCodeToMatch: string | null,
+    livenessEpoch: number | null,
     since: Date | null = null,
   ) {
     const rows = await db
@@ -782,29 +827,10 @@ export function recoveryService(db: Db, deps: { enqueueWakeup: RecoveryWakeup })
       .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id))
       .limit(10);
 
-    let consecutive = 0;
-    let latestFinishedAt: Date | null = null;
-    for (const row of rows) {
-      const ctx = parseObject(row.contextSnapshot);
-      const retryReason = readNonEmptyString(ctx.retryReason);
-      if (retryReason !== "issue_continuation_needed") break;
-      if (
-        !UNSUCCESSFUL_HEARTBEAT_RUN_TERMINAL_STATUSES.includes(
-          row.status as (typeof UNSUCCESSFUL_HEARTBEAT_RUN_TERMINAL_STATUSES)[number],
-        )
-      ) {
-        break;
-      }
-
-      const rowErrorCode = readNonEmptyString(row.errorCode);
-      if (errorCodeToMatch !== rowErrorCode) {
-        break;
-      }
-
-      consecutive += 1;
-      if (latestFinishedAt === null) latestFinishedAt = row.finishedAt ?? null;
-    }
-    return { consecutive, latestFinishedAt };
+    return summarizeContinuationRetriesForEpoch(rows, {
+      errorCode: errorCodeToMatch,
+      livenessEpoch,
+    });
   }
 
   async function hasActiveExecutionPath(companyId: string, issueId: string, agentId?: string | null) {
@@ -2719,6 +2745,16 @@ export function recoveryService(db: Db, deps: { enqueueWakeup: RecoveryWakeup })
     recoveryCause: StrandedRecoveryCause;
     latestRun: LatestIssueRun;
   }) {
+    const observedEpoch = readNonEmptyString(parseObject(input.latestRun?.contextSnapshot).livenessEpoch);
+    if (input.recoveryCause === SUCCESSFUL_RUN_MISSING_STATE_REASON && observedEpoch) {
+      return [
+        "source_scoped_recovery",
+        input.issue.companyId,
+        input.issue.id,
+        input.recoveryCause,
+        observedEpoch,
+      ].join(":");
+    }
     if (input.recoveryCause === "workspace_validation_failed") {
       const workspaceFingerprint = readWorkspaceValidationFingerprint(input.latestRun);
       if (workspaceFingerprint) {
@@ -2731,11 +2767,17 @@ export function recoveryService(db: Db, deps: { enqueueWakeup: RecoveryWakeup })
         ].join(":");
       }
     }
+    const sourceEpoch = buildIssueLivenessEpochFingerprint({
+      issueId: input.issue.id,
+      livenessEpoch: input.issue.livenessEpoch,
+      causeCode: input.recoveryCause,
+    });
     return [
       "source_scoped_recovery",
       input.issue.companyId,
       input.issue.id,
       input.recoveryCause,
+      sourceEpoch,
     ].join(":");
   }
 
@@ -3234,6 +3276,7 @@ export function recoveryService(db: Db, deps: { enqueueWakeup: RecoveryWakeup })
       status: statusForUpdate,
       blockedByIssueIds: blockerIds,
       assigneeAgentId: recoveryAction.ownerAgentId ?? (statusForUpdate === "in_review" ? null : input.issue.assigneeAgentId),
+      preserveLivenessEpoch: true,
     });
     if (!updated) return null;
     if (isProviderQuotaWait) return updated;
@@ -3699,6 +3742,7 @@ export function recoveryService(db: Db, deps: { enqueueWakeup: RecoveryWakeup })
             issue.id,
             agentId,
             CONTINUATION_WAITING_ON_REVIEW_ERROR_CODE,
+            issue.livenessEpoch,
             acceptedInteractionResolvedAt,
           );
           if (consecutive >= INTERACTION_CONTINUATION_REQUEUE_MAX_ATTEMPTS && latestPostResolutionRun) {
@@ -3741,6 +3785,7 @@ export function recoveryService(db: Db, deps: { enqueueWakeup: RecoveryWakeup })
               interactionStatus: acceptedContinuationInteraction.status,
               interactionContinuationPolicy: acceptedContinuationInteraction.continuationPolicy,
               interactionResolvedAt: acceptedInteractionResolvedAt.toISOString(),
+              livenessEpoch: issue.livenessEpoch,
             },
           });
           if (queued) {
@@ -4044,6 +4089,7 @@ export function recoveryService(db: Db, deps: { enqueueWakeup: RecoveryWakeup })
           retryReason: "issue_continuation_needed",
           source: "issue.productive_terminal_continuation_recovery",
           retryOfRunId: successfulRun.id,
+          extraContext: { livenessEpoch: issue.livenessEpoch },
         });
         if (queued) {
           result.continuationRequeued += 1;
@@ -4091,6 +4137,7 @@ export function recoveryService(db: Db, deps: { enqueueWakeup: RecoveryWakeup })
             issue.id,
             agentId,
             classification.errorCode,
+            issue.livenessEpoch,
           );
           if (consecutive >= classification.maxAttempts) {
             const failureSummary = summarizeRunFailureForIssueComment(latestRun);
@@ -4118,8 +4165,9 @@ export function recoveryService(db: Db, deps: { enqueueWakeup: RecoveryWakeup })
 
           if (classification.baseBackoffMs > 0 && latestFinishedAt) {
             const elapsed = Date.now() - latestFinishedAt.getTime();
-            const requiredDelay = classification.baseBackoffMs *
-              Math.pow(2, Math.max(0, consecutive - 1));
+            const requiredDelay = classification.baseBackoffMs === CONTINUATION_RECOVERY_TRANSIENT_BASE_BACKOFF_MS
+              ? continuationRecoveryBackoffMs(consecutive)
+              : Math.min(15 * 60_000, classification.baseBackoffMs * Math.pow(2, Math.max(0, consecutive - 1)));
             if (elapsed < requiredDelay) {
               result.skipped += 1;
               continue;
@@ -4140,6 +4188,7 @@ export function recoveryService(db: Db, deps: { enqueueWakeup: RecoveryWakeup })
         retryReason: "issue_continuation_needed",
         source: "issue.continuation_recovery",
         retryOfRunId: latestRun?.id ?? issue.checkoutRunId ?? null,
+        extraContext: { livenessEpoch: issue.livenessEpoch },
       });
       if (queued) {
         result.continuationRequeued += 1;

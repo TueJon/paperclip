@@ -115,6 +115,7 @@ import {
   SUCCESSFUL_RUN_HANDOFF_EXHAUSTED_NOTICE_BODY,
   SUCCESSFUL_RUN_HANDOFF_REQUIRED_NOTICE_BODY,
   SUCCESSFUL_RUN_MISSING_STATE_REASON,
+  buildIssueLivenessEpochFingerprint,
 } from "../services/recovery/index.ts";
 import {
   UNMANAGED_BACKGROUND_TASK_LIVENESS_REASON,
@@ -2892,7 +2893,14 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
     await waitForHeartbeatIdle(db, 5_000);
 
     expect(handoffWakeups).toHaveLength(1);
-    expect(handoffWakeups[0]?.idempotencyKey).toBe(`finish_successful_run_handoff:${issueId}:${runId}:1`);
+    const livenessEpoch = buildIssueLivenessEpochFingerprint({
+      issueId,
+      livenessEpoch: 0,
+      causeCode: SUCCESSFUL_RUN_MISSING_STATE_REASON,
+    });
+    expect(handoffWakeups[0]?.idempotencyKey).toBe(
+      `finish_successful_run_handoff:${issueId}:${livenessEpoch}:1`,
+    );
     expect(handoffWakeups[0]?.payload).toMatchObject({
       issueId,
       sourceRunId: runId,
@@ -3067,7 +3075,12 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
 
   it("requeues a missing-disposition handoff when the previous corrective wake was cancelled", async () => {
     const { companyId, agentId, runId, issueId } = await seedQueuedIssueRunFixture();
-    const idempotencyKey = `finish_successful_run_handoff:${issueId}:${runId}:1`;
+    const livenessEpoch = buildIssueLivenessEpochFingerprint({
+      issueId,
+      livenessEpoch: 0,
+      causeCode: SUCCESSFUL_RUN_MISSING_STATE_REASON,
+    });
+    const idempotencyKey = `finish_successful_run_handoff:${issueId}:${livenessEpoch}:1`;
     await db.insert(agentWakeupRequests).values({
       id: randomUUID(),
       companyId,
@@ -3209,7 +3222,14 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
     expect(classifiedRun?.status ?? settledRun?.status).toBe("succeeded");
     expect(classifiedRun?.livenessState).toBe("advanced");
     expect(handoffWakeups).toHaveLength(1);
-    expect(handoffWakeups[0]?.idempotencyKey).toBe(`finish_successful_run_handoff:${issueId}:${runId}:1`);
+    const livenessEpoch = buildIssueLivenessEpochFingerprint({
+      issueId,
+      livenessEpoch: 0,
+      causeCode: SUCCESSFUL_RUN_MISSING_STATE_REASON,
+    });
+    expect(handoffWakeups[0]?.idempotencyKey).toBe(
+      `finish_successful_run_handoff:${issueId}:${livenessEpoch}:1`,
+    );
 
     const issue = await db.select().from(issues).where(eq(issues.id, issueId)).then((rows) => rows[0] ?? null);
     expect(issue?.status).toBe("in_progress");
@@ -5561,7 +5581,7 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
     }
   });
 
-  it("escalates after repeated adapter_failed continuation retries with the cause in the comment", async () => {
+  it("escalates after four adapter_failed continuation attempts with the cause in the comment", async () => {
     const { companyId, agentId, issueId, runId } = await seedStrandedIssueFixture({
       status: "in_progress",
       runStatus: "failed",
@@ -5569,8 +5589,9 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
       runErrorCode: "adapter_failed",
       runError: "ssh: connection reset",
     });
-    // Backfill two more consecutive failed continuation retries so the cap (3) is reached.
+    // Backfill three more consecutive failed continuation retries so the cap (4) is reached.
     const olderTimestamps = [
+      new Date("2026-03-18T23:45:00.000Z"),
       new Date("2026-03-18T23:50:00.000Z"),
       new Date("2026-03-18T23:55:00.000Z"),
     ];
@@ -5619,7 +5640,7 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
     const comments = await db.select().from(issueComments).where(eq(issueComments.issueId, issueId));
     expect(comments).toHaveLength(1);
     expect(comments[0]?.body).toContain("retried continuation");
-    expect(comments[0]?.body).toContain("3× attempts");
+    expect(comments[0]?.body).toContain("4× attempts");
     expect(comments[0]?.body).toContain("Latest cause: `adapter_failed`");
   });
 

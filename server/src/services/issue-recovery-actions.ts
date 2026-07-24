@@ -11,7 +11,6 @@ import type {
 
 const ACTIVE_RECOVERY_ACTION_STATUSES = ["active", "escalated"] as const satisfies readonly IssueRecoveryActionStatus[];
 const MAX_UPSERT_RETRIES = 3;
-
 type IssueRecoveryActionRow = typeof issueRecoveryActions.$inferSelect;
 type DbTransaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
 type DbOrTransaction = Db | DbTransaction;
@@ -182,6 +181,7 @@ export function issueRecoveryActionService(db: Db) {
     const now = new Date();
     const ownerType = input.ownerType ?? (input.ownerAgentId ? "agent" : "board");
     if (existing) {
+      const sameLivenessEpoch = existing.fingerprint === input.fingerprint;
       const [updated] = await db
         .update(issueRecoveryActions)
         .set({
@@ -199,7 +199,7 @@ export function issueRecoveryActionService(db: Db) {
           nextAction: input.nextAction,
           wakePolicy: input.wakePolicy ?? null,
           monitorPolicy: input.monitorPolicy ?? null,
-          attemptCount: existing.attemptCount + 1,
+          attemptCount: sameLivenessEpoch ? existing.attemptCount + 1 : 1,
           maxAttempts: input.maxAttempts ?? null,
           timeoutAt: input.timeoutAt ?? null,
           lastAttemptAt: input.lastAttemptAt ?? now,
@@ -221,6 +221,34 @@ export function issueRecoveryActionService(db: Db) {
       return toReadModel(updated!);
     }
 
+    // A cancelled action for the same stable liveness epoch has consumed that
+    // epoch's allowance forever. Wall-clock expiry would let unchanged state
+    // restart the loop after the window elapsed. A genuinely resolved action
+    // or a different fingerprint represents a new epoch and resets to one.
+    const latestTerminal = await db
+      .select({
+        attemptCount: issueRecoveryActions.attemptCount,
+        status: issueRecoveryActions.status,
+        outcome: issueRecoveryActions.outcome,
+      })
+      .from(issueRecoveryActions)
+      .where(
+        and(
+          eq(issueRecoveryActions.companyId, input.companyId),
+          eq(issueRecoveryActions.sourceIssueId, input.sourceIssueId),
+          eq(issueRecoveryActions.fingerprint, input.fingerprint),
+          inArray(issueRecoveryActions.status, ["resolved", "cancelled"]),
+        ),
+      )
+      .orderBy(desc(issueRecoveryActions.updatedAt))
+      .limit(1)
+      .then((rows) => rows[0] ?? null);
+    const carriedAttemptCount =
+      latestTerminal?.status === "cancelled" &&
+        latestTerminal.outcome === "cancelled"
+        ? latestTerminal.attemptCount + 1
+        : 1;
+
     try {
       const [created] = await db
         .insert(issueRecoveryActions)
@@ -241,7 +269,7 @@ export function issueRecoveryActionService(db: Db) {
           nextAction: input.nextAction,
           wakePolicy: input.wakePolicy ?? null,
           monitorPolicy: input.monitorPolicy ?? null,
-          attemptCount: 1,
+          attemptCount: carriedAttemptCount,
           maxAttempts: input.maxAttempts ?? null,
           timeoutAt: input.timeoutAt ?? null,
           lastAttemptAt: input.lastAttemptAt ?? now,
