@@ -31,20 +31,15 @@ export type IssueLivenessPrimitiveResolverIssueRow = {
 // a weaker-but-still-correct primitive, or "none") -- never over-report a
 // primitive that isn't really there. Follow-up: wire these once a shared,
 // already-reviewed detection helper exists for them.
-export async function resolveIssueLivenessPrimitive(
+
+// Exported (TWB-4998) so route handlers that already gather several signals
+// in one `Promise.all` can fold this query into that batch instead of
+// awaiting it (and `hasLiveBlocker`) serially afterward -- both are
+// independent of everything else in those batches once `issue` is known.
+export async function findActiveRoutineForLivenessPrimitive(
   db: Db,
-  issue: IssueLivenessPrimitiveResolverIssueRow,
-  signals: {
-    // Must already be filtered to non-terminal, non-hidden blockers (e.g.
-    // via `hasLiveBlockingIssue`/`svc.hasLiveBlocker` in issues.ts) -- this
-    // resolver does not re-derive liveness from a raw relation count, so a
-    // caller passing an unfiltered "blockedBy.length > 0" will over-report
-    // `blocker` on issues whose blocker is actually done/cancelled/hidden
-    // (TWB-4984).
-    hasLiveBlocker: boolean;
-    activeRecoveryAction: { id: string } | null;
-  },
-): Promise<IssueLivenessPrimitive> {
+  issue: Pick<IssueLivenessPrimitiveResolverIssueRow, "companyId" | "id" | "originKind" | "originId">,
+): Promise<{ routineId: string } | null> {
   const activeRoutine = await db
     .select({ id: routines.id })
     .from(routines)
@@ -59,8 +54,27 @@ export async function resolveIssueLivenessPrimitive(
     .limit(1)
     .then((rows) => rows[0] ?? null);
 
+  return activeRoutine ? { routineId: activeRoutine.id } : null;
+}
+
+export async function resolveIssueLivenessPrimitive(
+  db: Db,
+  issue: IssueLivenessPrimitiveResolverIssueRow,
+  signals: {
+    // Must already be filtered to non-terminal, non-hidden blockers (e.g.
+    // via `hasLiveBlockingIssue`/`svc.hasLiveBlocker` in issues.ts) -- this
+    // resolver does not re-derive liveness from a raw relation count, so a
+    // caller passing an unfiltered "blockedBy.length > 0" will over-report
+    // `blocker` on issues whose blocker is actually done/cancelled/hidden
+    // (TWB-4984).
+    hasLiveBlocker: boolean;
+    activeRecoveryAction: { id: string } | null;
+  },
+): Promise<IssueLivenessPrimitive> {
+  const activeRoutine = await findActiveRoutineForLivenessPrimitive(db, issue);
+
   return classifyIssueLivenessPrimitive({
-    activeRoutine: activeRoutine ? { routineId: activeRoutine.id } : null,
+    activeRoutine,
     hasPersistedMonitor: Boolean(issue.monitorNextCheckAt),
     hasActiveRun: false,
     hasPendingWake: false,
