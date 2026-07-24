@@ -37,6 +37,7 @@ import type {
   FeedbackVoteValue,
   IssueAttachment,
   IssueBlockerAttention,
+  IssueLivenessPrimitive,
   IssueRecoveryAction,
   IssueRelationIssueSummary,
   IssueScheduledRetry,
@@ -179,6 +180,7 @@ import {
   type RecoveryReissueRequest,
   type RecoveryResolveOutcome,
 } from "./IssueRecoveryActionCard";
+import { IssueLivenessPrimitiveNotice } from "./IssueLivenessPrimitiveNotice";
 import { SourceTrustBadge } from "./SourceTrustBadge";
 
 interface IssueChatMessageContext {
@@ -435,6 +437,8 @@ interface IssueChatThreadProps {
   successfulRunHandoff?: SuccessfulRunHandoffState | null;
   scheduledRetry?: IssueScheduledRetry | null;
   recoveryAction?: IssueRecoveryAction | null;
+  /** TWB-4850: which durable primitive currently satisfies this issue's liveness, if known. */
+  livenessPrimitive?: IssueLivenessPrimitive | null;
   onResolveRecoveryAction?: (outcome: RecoveryResolveOutcome) => void;
   onReissueIsolatedRecoveryAction?: (request: RecoveryReissueRequest) => void;
   reissueIsolatedRecoveryActionPending?: boolean;
@@ -4192,6 +4196,7 @@ export function IssueChatThread({
   successfulRunHandoff = null,
   scheduledRetry = null,
   recoveryAction = null,
+  livenessPrimitive = null,
   onResolveRecoveryAction,
   onReissueIsolatedRecoveryAction,
   reissueIsolatedRecoveryActionPending = false,
@@ -4929,6 +4934,9 @@ export function IssueChatThread({
                     onResume={onResumeFromBacklog}
                     resuming={resumeFromBacklogPending}
                   />
+                  {livenessPrimitive && !(recoveryAction && livenessPrimitive.type === "recovery_action") ? (
+                    <IssueLivenessPrimitiveNotice primitive={livenessPrimitive} />
+                  ) : null}
                   {recoveryAction ? (
                     <IssueRecoveryActionCard
                       action={recoveryAction}

@@ -929,7 +929,11 @@ export function IssueRecoveryActionCard({
   const evidenceSummary = pickEvidenceSummary(action);
   const sourceRunId = readEvidenceRunId(action, "sourceRunId") ?? readEvidenceRunId(action, "latestRunId");
   const correctiveRunId = readEvidenceRunId(action, "correctiveRunId");
-  const showAttempt = action.attemptCount > 1 && action.maxAttempts !== null;
+  // TWB-4850: attempts consumed against this recovery epoch are operator-relevant even at
+  // attempt 1 of N (or with no declared cap) — always show it, not just once retries pile up.
+  const showAttempt = action.attemptCount >= 1;
+  const nextRetryLabel = cardState === "resolved" ? null : formatTimeShort(action.nextEligibleRetryAt);
+  const shortFingerprint = action.fingerprint ? formatShortSha(action.fingerprint) : null;
   const showTimeoutInline = (() => {
     if (!action.timeoutAt) return false;
     try {
@@ -1039,6 +1043,15 @@ export function IssueRecoveryActionCard({
             ) : null}
           </div>
           <p className="mt-1 text-sm leading-6">{headline}</p>
+          {action.evidenceOnlyReason ? (
+            <p
+              data-testid="recovery-evidence-only-reason"
+              className="mt-1.5 flex items-start gap-1.5 text-xs leading-5 text-muted-foreground"
+            >
+              <Eye className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden />
+              <span>{action.evidenceOnlyReason}</span>
+            </p>
+          ) : null}
         </div>
       </header>
       {variant === "compact" ? null : (
@@ -1095,8 +1108,12 @@ export function IssueRecoveryActionCard({
           <span className="inline-flex flex-wrap items-center gap-1.5">
             {wakeSummary ? <span>{wakeSummary}</span> : <MissingValue />}
             {showAttempt ? (
-              <span className="rounded-md border border-border/50 bg-background/60 px-1.5 py-0.5 text-(length:--text-micro) text-muted-foreground">
-                attempt {action.attemptCount} of {action.maxAttempts}
+              <span
+                data-testid="recovery-attempt-count"
+                className="rounded-md border border-border/50 bg-background/60 px-1.5 py-0.5 text-(length:--text-micro) text-muted-foreground"
+              >
+                attempt {action.attemptCount}
+                {action.maxAttempts !== null ? ` of ${action.maxAttempts}` : " (no declared cap)"}
               </span>
             ) : null}
             {showTimeoutInline ? (
@@ -1105,6 +1122,28 @@ export function IssueRecoveryActionCard({
               </span>
             ) : null}
           </span>
+        </MetadataRow>
+        <MetadataRow label="Epoch">
+          {shortFingerprint ? (
+            <code
+              data-testid="recovery-fingerprint"
+              title={action.fingerprint}
+              className="break-all font-mono text-(length:--text-micro) text-foreground/80"
+            >
+              {shortFingerprint}
+            </code>
+          ) : (
+            <MissingValue />
+          )}
+        </MetadataRow>
+        <MetadataRow label="Next retry">
+          {cardState === "resolved" ? (
+            <MissingValue />
+          ) : nextRetryLabel ? (
+            <span data-testid="recovery-next-retry">{nextRetryLabel}</span>
+          ) : (
+            <span className="text-muted-foreground">not scheduled — no backoff owns the next check</span>
+          )}
         </MetadataRow>
         {cardState === "resolved" && action.outcome ? (
           <MetadataRow label="Resolution">

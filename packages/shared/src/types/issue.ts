@@ -803,6 +803,11 @@ export interface Issue {
   blockedInboxAttention?: IssueBlockedInboxAttention | null;
   productivityReview?: IssueProductivityReview | null;
   activeRecoveryAction?: IssueRecoveryAction | null;
+  // TWB-4850 (Phase 4B of TWB-4753): which durable primitive currently
+  // satisfies liveness for this issue, per TWB-4849's resolver. Present on
+  // GET /api/issues/:id and the heartbeat-context read; absent on other
+  // projections (e.g. list rows) that don't resolve it.
+  livenessPrimitive?: IssueLivenessPrimitive | null;
   successfulRunHandoff?: SuccessfulRunHandoffState | null;
   watchdog?: IssueWatchdogSummary | null;
   scheduledRetry?: IssueScheduledRetry | null;

@@ -130,6 +130,8 @@ function buildRecoveryAction(): IssueRecoveryAction {
     resolvedAt: null,
     createdAt: "2026-07-09T00:00:00.000Z",
     updatedAt: "2026-07-09T00:00:00.000Z",
+    nextEligibleRetryAt: null,
+    evidenceOnlyReason: "Evidence only, not liveness.",
   };
 }
 

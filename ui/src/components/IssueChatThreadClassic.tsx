@@ -48,6 +48,7 @@ import type {
   FeedbackVoteValue,
   IssueAttachment,
   IssueBlockerAttention,
+  IssueLivenessPrimitive,
   IssueRecoveryAction,
   IssueRelationIssueSummary,
   IssueScheduledRetry,
@@ -155,6 +156,7 @@ import { AlertTriangle, ArrowRight, Brain, Check, ChevronDown, ClipboardList, Co
 import { IssueBlockedNotice } from "./IssueBlockedNotice";
 import { IssueAssignedBacklogNotice } from "./IssueAssignedBacklogNotice";
 import { IssueRecoveryActionCard, type RecoveryResolveOutcome } from "./IssueRecoveryActionCard";
+import { IssueLivenessPrimitiveNotice } from "./IssueLivenessPrimitiveNotice";
 import { SourceTrustBadge } from "./SourceTrustBadge";
 
 interface IssueChatMessageContext {
@@ -340,6 +342,8 @@ interface IssueChatThreadProps {
   successfulRunHandoff?: SuccessfulRunHandoffState | null;
   scheduledRetry?: IssueScheduledRetry | null;
   recoveryAction?: IssueRecoveryAction | null;
+  /** TWB-4850: which durable primitive currently satisfies this issue's liveness, if known. */
+  livenessPrimitive?: IssueLivenessPrimitive | null;
   onResolveRecoveryAction?: (outcome: RecoveryResolveOutcome) => void;
   canFalsePositiveRecoveryAction?: boolean;
   legacyRecoverySourceIssue?: {
@@ -3835,6 +3839,7 @@ export function IssueChatThreadClassic({
   successfulRunHandoff = null,
   scheduledRetry = null,
   recoveryAction = null,
+  livenessPrimitive = null,
   onResolveRecoveryAction,
   canFalsePositiveRecoveryAction = false,
   legacyRecoverySourceIssue = null,
@@ -4491,6 +4496,9 @@ export function IssueChatThreadClassic({
                     onResume={onResumeFromBacklog}
                     resuming={resumeFromBacklogPending}
                   />
+                  {livenessPrimitive && !(recoveryAction && livenessPrimitive.type === "recovery_action") ? (
+                    <IssueLivenessPrimitiveNotice primitive={livenessPrimitive} />
+                  ) : null}
                   {recoveryAction ? (
                     <IssueRecoveryActionCard
                       action={recoveryAction}
