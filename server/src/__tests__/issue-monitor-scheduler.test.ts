@@ -46,16 +46,40 @@ describeEmbeddedPostgres("issue monitor scheduler", () => {
   let tempDb: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
   let apiServer: ReturnType<typeof createServer> | null = null;
   let apiBaseUrl = "";
+  let expectedReviewCompletion: { agentId: string; issueId: string } | null = null;
   const seededAgentIds = new Set<string>();
 
   beforeAll(async () => {
-    apiServer = createServer((request, response) => {
+    apiServer = createServer(async (request, response) => {
       const authorization = request.headers.authorization ?? "";
       const token = authorization.startsWith("Bearer ") ? authorization.slice("Bearer ".length) : "";
       const claims = verifyLocalAgentJwt(token);
-      if (request.method !== "GET" || request.url !== "/api/agents/me" || !claims) {
+      if (!claims) {
         response.writeHead(401, { "content-type": "application/json" });
         response.end(JSON.stringify({ error: "unauthorized" }));
+        return;
+      }
+      if (request.method === "POST" && request.url === "/api/test/review-complete") {
+        if (!expectedReviewCompletion || claims.sub !== expectedReviewCompletion.agentId) {
+          response.writeHead(403, { "content-type": "application/json" });
+          response.end(JSON.stringify({ error: "forbidden" }));
+          return;
+        }
+        await db
+          .update(issues)
+          .set({
+            status: "done",
+            executionState: null,
+            completedAt: new Date(),
+          })
+          .where(eq(issues.id, expectedReviewCompletion.issueId));
+        response.writeHead(204);
+        response.end();
+        return;
+      }
+      if (request.method !== "GET" || request.url !== "/api/agents/me") {
+        response.writeHead(404, { "content-type": "application/json" });
+        response.end(JSON.stringify({ error: "not_found" }));
         return;
       }
       response.writeHead(200, { "content-type": "application/json" });
@@ -153,6 +177,7 @@ describeEmbeddedPostgres("issue monitor scheduler", () => {
   }
 
   afterEach(async () => {
+    expectedReviewCompletion = null;
     seededAgentIds.clear();
     for (let attempt = 0; attempt < 10; attempt += 1) {
       try {
@@ -342,7 +367,12 @@ describeEmbeddedPostgres("issue monitor scheduler", () => {
       adapterType: "process",
       adapterConfig: {
         command: process.execPath,
-        args: ["-e", ""],
+        args: [
+          "-e",
+          "fetch(`${process.env.PAPERCLIP_API_URL}/api/test/review-complete`, {" +
+            "method: 'POST', headers: { authorization: `Bearer ${process.env.PAPERCLIP_API_KEY}` }" +
+            "}).then((response) => { if (!response.ok) throw new Error(`review completion failed: ${response.status}`); })",
+        ],
         cwd: process.cwd(),
       },
       runtimeConfig: {
@@ -354,6 +384,7 @@ describeEmbeddedPostgres("issue monitor scheduler", () => {
       permissions: {},
     });
     seededAgentIds.add(participantAgentId);
+    expectedReviewCompletion = { agentId: participantAgentId, issueId };
     const monitorState = await db
       .select({ executionState: issues.executionState })
       .from(issues)
@@ -391,6 +422,13 @@ describeEmbeddedPostgres("issue monitor scheduler", () => {
       .from(heartbeatRuns)
       .where(eq(heartbeatRuns.agentId, participantAgentId));
     expect(participantRuns).toHaveLength(1);
+    expect(participantRuns[0]).toMatchObject({
+      invocationSource: "automation",
+      contextSnapshot: expect.objectContaining({
+        source: "issue.execution_review_recovery",
+        wakeReason: "execution_review_participant_recovery",
+      }),
+    });
     expect(participantRuns[0]?.errorCode).not.toBe("issue_assignee_changed");
   });
 
