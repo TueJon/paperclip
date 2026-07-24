@@ -1,0 +1,99 @@
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+const executionTargetMocks = vi.hoisted(() => ({
+  preflight: vi.fn(),
+  startPaperclipBridge: vi.fn(),
+  startProcessSessionBridge: vi.fn(),
+}));
+
+vi.mock("@paperclipai/adapter-utils/execution-target", async (importOriginal) => {
+  const actual = await importOriginal<
+    typeof import("@paperclipai/adapter-utils/execution-target")
+  >();
+  return {
+    ...actual,
+    preflightPaperclipApiReachability: executionTargetMocks.preflight,
+    startAdapterExecutionTargetPaperclipBridge:
+      executionTargetMocks.startPaperclipBridge,
+    startAdapterExecutionTargetProcessSessionBridge:
+      executionTargetMocks.startProcessSessionBridge,
+  };
+});
+
+import { PaperclipApiPreflightError } from "@paperclipai/adapter-utils/execution-target";
+import { createAcpxEngineExecutor } from "./execute.js";
+
+const tempRoots: string[] = [];
+
+afterEach(async () => {
+  vi.clearAllMocks();
+  await Promise.all(
+    tempRoots.splice(0).map((root) =>
+      fs.rm(root, { recursive: true, force: true }),
+    ),
+  );
+});
+
+describe("ACPX Paperclip API preflight cleanup", () => {
+  it("stops an already-started sandbox API bridge when preflight fails", async () => {
+    const root = await fs.mkdtemp(
+      path.join(os.tmpdir(), "paperclip-acpx-preflight-"),
+    );
+    tempRoots.push(root);
+    const stopPaperclipBridge = vi.fn(async () => {});
+    executionTargetMocks.startPaperclipBridge.mockResolvedValue({
+      env: {
+        PAPERCLIP_API_URL: "http://127.0.0.1:43100",
+        PAPERCLIP_API_KEY: "bridge-token",
+      },
+      stop: stopPaperclipBridge,
+    });
+    const preflightError = new PaperclipApiPreflightError({
+      code: "paperclip_api_unreachable",
+      classification: "unreachable",
+      message: "Paperclip API preflight failed before executor launch.",
+    });
+    executionTargetMocks.preflight.mockRejectedValue(preflightError);
+
+    const execute = createAcpxEngineExecutor({
+      createRuntime: vi.fn(() => {
+        throw new Error("runtime must not start after a failed preflight");
+      }),
+    });
+
+    await expect(
+      execute({
+        runId: "run-preflight-cleanup",
+        agent: { id: "agent-1", companyId: "company-1" },
+        runtime: {},
+        config: {
+          agent: "custom",
+          agentCommand: "node ./fake-acp.js",
+          stateDir: path.join(root, "state"),
+          cwd: root,
+        },
+        context: {
+          paperclipApiPreflight: { required: true },
+        },
+        authToken: "run-jwt",
+        executionTarget: {
+          kind: "remote",
+          transport: "sandbox",
+          providerKey: "test-sandbox",
+          remoteCwd: "/workspace",
+          runner: { execute: vi.fn() },
+        },
+        onLog: async () => {},
+        onMeta: async () => {},
+      } as never),
+    ).rejects.toBe(preflightError);
+
+    expect(executionTargetMocks.startPaperclipBridge).toHaveBeenCalledTimes(1);
+    expect(executionTargetMocks.preflight).toHaveBeenCalledTimes(1);
+    expect(executionTargetMocks.startProcessSessionBridge).not.toHaveBeenCalled();
+    expect(stopPaperclipBridge).toHaveBeenCalledTimes(1);
+  });
+});

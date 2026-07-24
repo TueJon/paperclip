@@ -649,6 +649,10 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         await flushStdoutChunk(chunk);
       },
       runLogTail: paperclipBridge?.runLogTail,
+      paperclipApiPreflight:
+        parseObject(context.paperclipApiPreflight).required === true
+          ? { expectedAgentId: agent.id }
+          : null,
     });
     await flushStdoutChunk("", true);
 

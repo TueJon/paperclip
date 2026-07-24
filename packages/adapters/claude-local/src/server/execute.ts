@@ -915,6 +915,10 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         hasTerminalResult: ({ stdout }) => parseClaudeStreamJson(stdout).resultJson !== null,
       },
       localProcessSandbox,
+      paperclipApiPreflight:
+        parseObject(context.paperclipApiPreflight).required === true
+          ? { expectedAgentId: agent.id }
+          : null,
     });
 
     const parsedStream = parseClaudeStreamJson(proc.stdout);

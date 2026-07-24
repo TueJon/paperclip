@@ -1,8 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { mkdtemp, readFile } from "node:fs/promises";
+import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { and, eq, sql } from "drizzle-orm";
+import express from "express";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import {
   agents,
@@ -15,6 +17,9 @@ import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
+import { actorMiddleware } from "../middleware/auth.ts";
+import { errorHandler } from "../middleware/error-handler.ts";
+import { agentRoutes } from "../routes/agents.ts";
 import { heartbeatService } from "../services/heartbeat.ts";
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
@@ -63,13 +68,42 @@ async function waitForRunLeasesToRelease(
 describeEmbeddedPostgres("heartbeat local environment lifecycle", () => {
   let db!: ReturnType<typeof createDb>;
   let tempDb: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
+  let apiServer: Server | null = null;
   let previousAgentJwtSecret: string | undefined;
+  let previousPaperclipApiUrl: string | undefined;
+  let previousPaperclipRuntimeApiUrl: string | undefined;
+  let previousPaperclipInWorktree: string | undefined;
 
   beforeAll(async () => {
     previousAgentJwtSecret = process.env.PAPERCLIP_AGENT_JWT_SECRET;
+    previousPaperclipApiUrl = process.env.PAPERCLIP_API_URL;
+    previousPaperclipRuntimeApiUrl = process.env.PAPERCLIP_RUNTIME_API_URL;
+    previousPaperclipInWorktree = process.env.PAPERCLIP_IN_WORKTREE;
     process.env.PAPERCLIP_AGENT_JWT_SECRET = "heartbeat-local-environment-test-secret";
+    process.env.PAPERCLIP_IN_WORKTREE = "false";
     tempDb = await startEmbeddedPostgresTestDatabase("heartbeat-local-environment-");
     db = createDb(tempDb.connectionString);
+
+    const app = express();
+    app.use(
+      actorMiddleware(db, {
+        deploymentMode: "authenticated",
+        resolveSession: async () => null,
+      }),
+    );
+    app.use("/api", agentRoutes(db));
+    app.use(errorHandler);
+    apiServer = createServer(app);
+    await new Promise<void>((resolve) => {
+      apiServer!.listen(0, "127.0.0.1", resolve);
+    });
+    const address = apiServer.address();
+    if (!address || typeof address === "string") {
+      throw new Error("Failed to resolve heartbeat test API server address");
+    }
+    const apiUrl = `http://127.0.0.1:${address.port}`;
+    process.env.PAPERCLIP_API_URL = apiUrl;
+    process.env.PAPERCLIP_RUNTIME_API_URL = apiUrl;
   }, 20_000);
 
   afterEach(async () => {
@@ -90,11 +124,34 @@ describeEmbeddedPostgres("heartbeat local environment lifecycle", () => {
   });
 
   afterAll(async () => {
+    if (apiServer) {
+      await new Promise<void>((resolve, reject) => {
+        apiServer!.close((error) => {
+          if (error) reject(error);
+          else resolve();
+        });
+      });
+    }
     await tempDb?.cleanup();
     if (previousAgentJwtSecret === undefined) {
       delete process.env.PAPERCLIP_AGENT_JWT_SECRET;
     } else {
       process.env.PAPERCLIP_AGENT_JWT_SECRET = previousAgentJwtSecret;
+    }
+    if (previousPaperclipApiUrl === undefined) {
+      delete process.env.PAPERCLIP_API_URL;
+    } else {
+      process.env.PAPERCLIP_API_URL = previousPaperclipApiUrl;
+    }
+    if (previousPaperclipRuntimeApiUrl === undefined) {
+      delete process.env.PAPERCLIP_RUNTIME_API_URL;
+    } else {
+      process.env.PAPERCLIP_RUNTIME_API_URL = previousPaperclipRuntimeApiUrl;
+    }
+    if (previousPaperclipInWorktree === undefined) {
+      delete process.env.PAPERCLIP_IN_WORKTREE;
+    } else {
+      process.env.PAPERCLIP_IN_WORKTREE = previousPaperclipInWorktree;
     }
   });
 
