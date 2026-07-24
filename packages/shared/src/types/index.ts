@@ -601,6 +601,7 @@ export type {
   IssueBlockedInboxReason,
   IssueBlockedInboxSeverity,
   IssueBlockedInboxState,
+  IssueLivenessPrimitive,
   IssueProductivityReview,
   IssueProductivityReviewTrigger,
   IssueRecoveryAction,

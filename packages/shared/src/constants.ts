@@ -306,6 +306,22 @@ export type IssueWatchdogDiscoveryKind = (typeof ISSUE_WATCHDOG_DISCOVERY_KINDS)
 export const ISSUE_SURFACE_VISIBILITIES = ["default", "plugin_operation"] as const;
 export type IssueSurfaceVisibility = (typeof ISSUE_SURFACE_VISIBILITIES)[number];
 
+// TWB-4849 (Phase 4A of TWB-4753): the durable Paperclip primitive that
+// currently satisfies liveness for an issue, if any. External-process
+// evidence (a detached PID, a log tail, a shell watcher) is never a member
+// of this set on its own -- see `evidenceOnlyReason` on IssueRecoveryAction.
+export const ISSUE_LIVENESS_PRIMITIVE_TYPES = [
+  "routine",
+  "monitor",
+  "run",
+  "wake",
+  "blocker",
+  "participant",
+  "recovery_action",
+  "none",
+] as const;
+export type IssueLivenessPrimitiveType = (typeof ISSUE_LIVENESS_PRIMITIVE_TYPES)[number];
+
 export const ISSUE_RECOVERY_ACTION_KINDS = [
   "missing_disposition",
   "stranded_assigned_issue",

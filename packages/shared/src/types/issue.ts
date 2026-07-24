@@ -16,6 +16,7 @@ import type {
   IssueHarnessKind,
   IssueOriginKind,
   IssueComplexity,
+  IssueLivenessPrimitiveType,
   IssuePriority,
   IssueRecoveryActionKind,
   IssueRecoveryActionOutcome,
@@ -529,6 +530,36 @@ export interface IssueRecoveryAction {
   resolvedAt: Date | string | null;
   createdAt: Date | string;
   updatedAt: Date | string;
+  // TWB-4849 (Phase 4A of TWB-4753): observability fields derived from the
+  // stored row, not persisted columns of their own.
+  //
+  // The earliest time this action's owner may be retried again for the
+  // current attempt, when known. `null` means no computed backoff applies
+  // (e.g. a manual-repair or board-escalation wake policy, or a kind whose
+  // retry timing isn't backoff-driven).
+  nextEligibleRetryAt: Date | string | null;
+  // Why the evidence recorded on this action (a PID, a log tail, a detached
+  // process observation, ...) does not by itself establish liveness. Always
+  // present: this is a fixed product-contract explanation, not a situational
+  // computation. See TWB-4753's plan document, "Product contract".
+  evidenceOnlyReason: string;
+}
+
+// TWB-4849 (Phase 4A of TWB-4753): which durable Paperclip primitive
+// currently satisfies liveness for an issue, if any. Exposed on issue reads
+// so operators (and agents) can see *why* an issue is considered live
+// without re-deriving it from raw activity/wake logs.
+export interface IssueLivenessPrimitive {
+  type: IssueLivenessPrimitiveType;
+  // Short, primitive-specific explanation, e.g. "active routine <id> targets
+  // this issue" or "no durable primitive currently owns this issue's next
+  // check". Always present so a `type: "none"` result is still actionable.
+  detail: string;
+  // Only populated when `type` names the primitive that owns it (or when
+  // `type === "recovery_action"`, where the source recovery action is the
+  // primitive itself).
+  routineId?: string | null;
+  recoveryActionId?: string | null;
 }
 
 export type SuccessfulRunHandoffStateKind = "required" | "resolved" | "escalated";
