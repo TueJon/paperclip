@@ -1,4 +1,5 @@
 import type { AdapterExecutionContext, AdapterExecutionResult } from "../types.js";
+import { preflightPaperclipApiReachability } from "@paperclipai/adapter-utils/execution-target";
 import {
   asString,
   asNumber,
@@ -27,7 +28,11 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   }
   env.PAPERCLIP_RUN_ID = runId;
   if (authToken && !env.PAPERCLIP_API_KEY?.trim()) env.PAPERCLIP_API_KEY = authToken;
-  const runtimeEnv = ensurePathInEnv({ ...process.env, ...env });
+  const runtimeEnv = Object.fromEntries(
+    Object.entries(ensurePathInEnv({ ...process.env, ...env })).filter(
+      (entry): entry is [string, string] => typeof entry[1] === "string",
+    ),
+  );
   const resolvedCommand = await resolveCommandForLogs(command, cwd, runtimeEnv);
   const loggedEnv = buildInvocationEnvForLogs(env, {
     runtimeEnv,
@@ -45,6 +50,17 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       cwd,
       commandArgs: args,
       env: loggedEnv,
+    });
+  }
+
+  if (parseObject(ctx.context.paperclipApiPreflight).required === true) {
+    await preflightPaperclipApiReachability({
+      runId,
+      target: null,
+      cwd,
+      env: runtimeEnv,
+      expectedAgentId: agent.id,
+      onLog,
     });
   }
 

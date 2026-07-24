@@ -480,6 +480,10 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         onSpawn,
         onRuntimeProgress: ctx.onRuntimeProgress,
         onLog,
+        paperclipApiPreflight:
+          parseObject(context.paperclipApiPreflight).required === true
+            ? { expectedAgentId: agent.id }
+            : null,
       });
       return {
         proc,

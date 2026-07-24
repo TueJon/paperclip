@@ -115,6 +115,15 @@ export interface AdapterExecutionTargetProcessOptions {
    */
   runLogTail?: SandboxRunLogTailFactory | null;
   localProcessSandbox?: LocalProcessSandboxOptions | null;
+  /**
+   * Fail before launching the executor when its exact process surface cannot
+   * authenticate to Paperclip. The probe uses the same target, cwd, env, and
+   * local sandbox wrapper as the executor command.
+   */
+  paperclipApiPreflight?: {
+    expectedAgentId: string;
+    timeoutSec?: number;
+  } | null;
 }
 
 export interface AdapterExecutionTargetShellOptions {
@@ -139,6 +148,53 @@ export interface AdapterExecutionTargetPaperclipBridgeHandle {
 export interface AdapterExecutionTargetProcessSessionBridgeHandle {
   agentCommand: string;
   stop(): Promise<void>;
+}
+
+export type PaperclipApiPreflightClassification =
+  | "missing_configuration"
+  | "timeout"
+  | "unreachable"
+  | "authentication_failed"
+  | "http_error"
+  | "invalid_response"
+  | "identity_mismatch";
+
+export class PaperclipApiPreflightError extends Error {
+  readonly code: string;
+  readonly classification: PaperclipApiPreflightClassification;
+  readonly resultJson: Record<string, unknown>;
+
+  constructor(input: {
+    code: string;
+    classification: PaperclipApiPreflightClassification;
+    message: string;
+    httpStatus?: number | null;
+  }) {
+    super(input.message);
+    this.name = "PaperclipApiPreflightError";
+    this.code = input.code;
+    this.classification = input.classification;
+    this.resultJson = {
+      paperclipApiPreflight: {
+        phase: "executor_start",
+        classification: input.classification,
+        endpoint: "/api/agents/me",
+        authenticated: true,
+        ...(typeof input.httpStatus === "number" ? { httpStatus: input.httpStatus } : {}),
+      },
+    };
+  }
+}
+
+export function isPaperclipApiPreflightError(error: unknown): error is PaperclipApiPreflightError {
+  if (!error || typeof error !== "object") return false;
+  const candidate = error as Partial<PaperclipApiPreflightError>;
+  return (
+    candidate.name === "PaperclipApiPreflightError" &&
+    typeof candidate.code === "string" &&
+    typeof candidate.classification === "string" &&
+    Boolean(candidate.resultJson && typeof candidate.resultJson === "object")
+  );
 }
 
 export { sanitizeRemoteExecutionEnv } from "./remote-execution-env.js";
@@ -535,6 +591,20 @@ export async function runAdapterExecutionTargetProcess(
   args: string[],
   options: AdapterExecutionTargetProcessOptions,
 ): Promise<RunProcessResult> {
+  if (options.paperclipApiPreflight) {
+    await preflightPaperclipApiReachability({
+      runId,
+      target,
+      cwd: options.cwd,
+      env: options.env,
+      expectedAgentId: options.paperclipApiPreflight.expectedAgentId,
+      timeoutSec: options.paperclipApiPreflight.timeoutSec,
+      graceSec: options.graceSec,
+      localProcessSandbox: options.localProcessSandbox,
+      onLog: options.onLog,
+    });
+  }
+
   if (target?.kind === "remote" && target.transport === "sandbox") {
     const runner = requireSandboxRunner(target);
     const env = sanitizeRemoteExecutionEnv(options.env);
@@ -593,6 +663,170 @@ export async function runAdapterExecutionTargetProcess(
     localProcessSandbox: target?.kind === "local" || !target ? options.localProcessSandbox : null,
     remoteExecution: adapterExecutionTargetToRemoteSpec(target),
   });
+}
+
+const DEFAULT_PAPERCLIP_API_PREFLIGHT_TIMEOUT_SEC = 5;
+const PAPERCLIP_API_PREFLIGHT_SCRIPT = `
+const emit = (value) => process.stdout.write(JSON.stringify(value));
+const rawUrl = process.env.PAPERCLIP_API_URL?.trim();
+const apiKey = process.env.PAPERCLIP_API_KEY?.trim();
+const expectedAgentId = process.env.PAPERCLIP_PREFLIGHT_EXPECTED_AGENT_ID?.trim();
+if (!rawUrl || !apiKey || !expectedAgentId) {
+  emit({ ok: false, classification: "missing_configuration" });
+  process.exit(2);
+}
+const baseUrl = rawUrl.replace(/\\/+$/, "").replace(/\\/api$/, "");
+try {
+  const response = await fetch(baseUrl + "/api/agents/me", {
+    headers: { authorization: "Bearer " + apiKey },
+    signal: AbortSignal.timeout(Number(process.env.PAPERCLIP_PREFLIGHT_TIMEOUT_MS) || 5000),
+  });
+  if (!response.ok) {
+    emit({
+      ok: false,
+      classification: response.status === 401 || response.status === 403
+        ? "authentication_failed"
+        : "http_error",
+      httpStatus: response.status,
+    });
+    process.exit(3);
+  }
+  let body;
+  try {
+    body = await response.json();
+  } catch {
+    emit({ ok: false, classification: "invalid_response", httpStatus: response.status });
+    process.exit(4);
+  }
+  if (!body || typeof body.id !== "string") {
+    emit({ ok: false, classification: "invalid_response", httpStatus: response.status });
+    process.exit(4);
+  }
+  if (body.id !== expectedAgentId) {
+    emit({ ok: false, classification: "identity_mismatch", httpStatus: response.status });
+    process.exit(5);
+  }
+  emit({ ok: true });
+} catch (error) {
+  emit({
+    ok: false,
+    classification: error && error.name === "TimeoutError" ? "timeout" : "unreachable",
+  });
+  process.exit(6);
+}
+`;
+
+function paperclipApiPreflightError(input: {
+  classification: PaperclipApiPreflightClassification;
+  httpStatus?: number | null;
+}): PaperclipApiPreflightError {
+  const detail = (() => {
+    switch (input.classification) {
+      case "missing_configuration":
+        return "the injected API URL, run credential, or agent identity is missing";
+      case "timeout":
+        return "the authenticated request timed out";
+      case "unreachable":
+        return "the executor could not connect to the API or sandbox bridge";
+      case "authentication_failed":
+        return "the injected run credential was rejected";
+      case "http_error":
+        return `the API returned HTTP ${input.httpStatus ?? "error"}`;
+      case "invalid_response":
+        return "the API returned an invalid agent identity response";
+      case "identity_mismatch":
+        return "the authenticated API identity did not match the executor agent";
+    }
+  })();
+  const code =
+    input.classification === "timeout" || input.classification === "unreachable"
+      ? "paperclip_api_unreachable"
+      : input.classification === "authentication_failed"
+        ? "paperclip_api_auth_failed"
+        : input.classification === "identity_mismatch"
+          ? "paperclip_api_identity_mismatch"
+          : "paperclip_api_preflight_failed";
+  return new PaperclipApiPreflightError({
+    code,
+    classification: input.classification,
+    httpStatus: input.httpStatus,
+    message:
+      `Paperclip API preflight failed before executor launch: ${detail}. ` +
+      "Authenticated GET /api/agents/me must succeed from the executor process surface.",
+  });
+}
+
+export async function preflightPaperclipApiReachability(input: {
+  runId: string;
+  target: AdapterExecutionTarget | null | undefined;
+  cwd: string;
+  env: Record<string, string>;
+  expectedAgentId: string;
+  timeoutSec?: number;
+  graceSec?: number;
+  localProcessSandbox?: LocalProcessSandboxOptions | null;
+  onLog?: (stream: "stdout" | "stderr", chunk: string) => Promise<void>;
+}): Promise<void> {
+  const timeoutSec =
+    typeof input.timeoutSec === "number" && Number.isFinite(input.timeoutSec) && input.timeoutSec > 0
+      ? input.timeoutSec
+      : DEFAULT_PAPERCLIP_API_PREFLIGHT_TIMEOUT_SEC;
+  const env = {
+    ...input.env,
+    PAPERCLIP_PREFLIGHT_EXPECTED_AGENT_ID: input.expectedAgentId,
+    PAPERCLIP_PREFLIGHT_TIMEOUT_MS: String(Math.max(1, Math.trunc(timeoutSec * 1000))),
+  };
+  const result = await runAdapterExecutionTargetProcess(
+    input.runId,
+    input.target,
+    "node",
+    ["--input-type=module", "--eval", PAPERCLIP_API_PREFLIGHT_SCRIPT],
+    {
+      cwd: input.cwd,
+      env,
+      timeoutSec,
+      graceSec: input.graceSec ?? 1,
+      onLog: async () => {},
+      localProcessSandbox: input.localProcessSandbox,
+    },
+  );
+
+  type PreflightOutput = {
+    ok?: boolean;
+    classification?: PaperclipApiPreflightClassification;
+    httpStatus?: number;
+  };
+  let parsed: PreflightOutput | null = null;
+  try {
+    parsed = JSON.parse(result.stdout) as PreflightOutput;
+  } catch {
+    parsed = null;
+  }
+  if (
+    !result.timedOut &&
+    (result.exitCode ?? 0) === 0 &&
+    parsed?.ok === true
+  ) {
+    await input.onLog?.(
+      "stdout",
+      "[paperclip] Paperclip API preflight passed (authenticated GET /api/agents/me from executor surface).\n",
+    );
+    return;
+  }
+
+  const classification: PaperclipApiPreflightClassification =
+    result.timedOut
+      ? "timeout"
+      : parsed?.classification ?? "unreachable";
+  const error = paperclipApiPreflightError({
+    classification,
+    httpStatus: parsed?.httpStatus,
+  });
+  await input.onLog?.(
+    "stderr",
+    `[paperclip] ${error.message} classification=${classification} errorCode=${error.code}\n`,
+  );
+  throw error;
 }
 
 export async function runAdapterExecutionTargetShellCommand(

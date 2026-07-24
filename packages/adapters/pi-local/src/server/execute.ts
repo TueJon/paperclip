@@ -716,6 +716,10 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         onRuntimeProgress: ctx.onRuntimeProgress,
         onLog: bufferedOnLog,
         runLogTail: paperclipBridge?.runLogTail,
+        paperclipApiPreflight:
+          parseObject(context.paperclipApiPreflight).required === true
+            ? { expectedAgentId: agent.id }
+            : null,
       });
 
       // Flush any remaining buffer content

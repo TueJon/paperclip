@@ -1126,6 +1126,10 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           },
           runLogTail: paperclipBridge?.runLogTail,
           localProcessSandbox,
+          paperclipApiPreflight:
+            parseObject(context.paperclipApiPreflight).required === true
+              ? { expectedAgentId: agent.id }
+              : null,
         });
         const cleanedStderr = stripCodexRolloutNoise(proc.stderr);
         return {
