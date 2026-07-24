@@ -61,6 +61,9 @@ function buildAction(overrides: Partial<IssueRecoveryAction> = {}): IssueRecover
     resolvedAt: null,
     createdAt: "2026-04-20T11:55:00.000Z",
     updatedAt: "2026-04-20T11:55:00.000Z",
+    nextEligibleRetryAt: null,
+    evidenceOnlyReason:
+      "A recorded PID, log tail, or detached-process observation is evidence only — it never establishes liveness on its own.",
     ...overrides,
   };
 }

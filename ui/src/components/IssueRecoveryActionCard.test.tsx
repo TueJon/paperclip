@@ -106,6 +106,9 @@ function buildAction(overrides: Partial<IssueRecoveryAction> = {}): IssueRecover
     resolvedAt: null,
     createdAt: "2026-05-09T19:30:00.000Z",
     updatedAt: "2026-05-09T19:30:00.000Z",
+    nextEligibleRetryAt: null,
+    evidenceOnlyReason:
+      "A recorded PID, log tail, or detached-process observation is evidence only — it never establishes liveness on its own.",
     ...overrides,
   };
 }
@@ -151,6 +154,71 @@ describe("IssueRecoveryActionCard", () => {
     expect(node.textContent).toContain("CodexCoder");
     expect(node.textContent).toContain("Choose and record a valid issue disposition.");
     expect(node.textContent).toContain("Corrective wake queued");
+  });
+
+  it("shows the evidence-only reason prominently so evidence is never read as ownership", () => {
+    const node = render(
+      <IssueRecoveryActionCard
+        action={buildAction({
+          evidenceOnlyReason: "A detached PID surviving on the host is evidence only, never liveness.",
+        })}
+      />,
+    );
+    const evidenceOnly = node.querySelector('[data-testid="recovery-evidence-only-reason"]');
+    expect(evidenceOnly).not.toBeNull();
+    expect(evidenceOnly?.textContent).toContain(
+      "A detached PID surviving on the host is evidence only, never liveness.",
+    );
+  });
+
+  it("shows the epoch/fingerprint and attempts consumed even at attempt 1", () => {
+    const node = render(
+      <IssueRecoveryActionCard action={buildAction({ fingerprint: "epoch-abc123def456", attemptCount: 1, maxAttempts: 3 })} />,
+    );
+    const fingerprint = node.querySelector('[data-testid="recovery-fingerprint"]');
+    expect(fingerprint).not.toBeNull();
+    expect(fingerprint?.getAttribute("title")).toBe("epoch-abc123def456");
+    const attempt = node.querySelector('[data-testid="recovery-attempt-count"]');
+    expect(attempt?.textContent).toContain("attempt 1 of 3");
+  });
+
+  it("shows an uncapped attempts label when maxAttempts is null", () => {
+    const node = render(
+      <IssueRecoveryActionCard action={buildAction({ attemptCount: 2, maxAttempts: null })} />,
+    );
+    const attempt = node.querySelector('[data-testid="recovery-attempt-count"]');
+    expect(attempt?.textContent).toContain("attempt 2 (no declared cap)");
+  });
+
+  it("shows the next eligible retry time when scheduled", () => {
+    const node = render(
+      <IssueRecoveryActionCard
+        action={buildAction({ nextEligibleRetryAt: new Date(Date.now() + 5 * 60_000).toISOString() })}
+      />,
+    );
+    const nextRetry = node.querySelector('[data-testid="recovery-next-retry"]');
+    expect(nextRetry).not.toBeNull();
+    expect(nextRetry?.textContent).toContain("in 5m");
+  });
+
+  it("states plainly when no backoff owns the next retry, instead of a bare dash", () => {
+    const node = render(
+      <IssueRecoveryActionCard action={buildAction({ nextEligibleRetryAt: null })} />,
+    );
+    expect(node.textContent).toContain("not scheduled — no backoff owns the next check");
+  });
+
+  it("omits the next-retry row's schedule once resolved", () => {
+    const node = render(
+      <IssueRecoveryActionCard
+        action={buildAction({
+          status: "resolved",
+          outcome: "restored",
+          nextEligibleRetryAt: new Date(Date.now() + 5 * 60_000).toISOString(),
+        })}
+      />,
+    );
+    expect(node.querySelector('[data-testid="recovery-next-retry"]')).toBeNull();
   });
 
   it("falls back to em dash when wake policy is absent", () => {

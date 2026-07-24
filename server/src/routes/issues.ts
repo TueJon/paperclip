@@ -128,6 +128,7 @@ import {
   taskWatchdogScopeAllowsIssueMutation,
 } from "../services/task-watchdog-scope.js";
 import { resolveRootHumanRequesterFromIssuePath } from "../services/issue-requester.js";
+import { resolveIssueLivenessPrimitive } from "../services/issue-liveness-primitive-resolver.js";
 import {
   resolvePullRequestAssignee,
   resolvePullRequestAssigneeForRootRequester,
@@ -5565,6 +5566,12 @@ export function issueRoutes(
       actor: getActorInfo(req),
       activeRecoveryAction,
     });
+    const livenessPrimitive = await resolveIssueLivenessPrimitive(db, issue, {
+      hasLiveBlocker: relationsWithRecoveryActions.blockedBy.length > 0,
+      activeRecoveryAction: revalidatedActiveRecoveryAction
+        ? { id: revalidatedActiveRecoveryAction.id }
+        : null,
+    });
     const rootHumanRequester = resolveRootHumanRequesterFromIssuePath({ issue, ancestors });
     // TWX-1103: surface the instance-wide PR assignee so an agent that opens the
     // actual GitHub PR for this tree knows who to assign it to.
@@ -5603,6 +5610,7 @@ export function issueRoutes(
         productivityReview,
         scheduledRetry,
         activeRecoveryAction: revalidatedActiveRecoveryAction,
+        livenessPrimitive,
         priority: issue.priority,
         projectId: issue.projectId,
         goalId: goal?.id ?? issue.goalId,
@@ -5855,6 +5863,12 @@ export function issueRoutes(
       actor: getActorInfo(req),
       activeRecoveryAction,
     });
+    const livenessPrimitive = await resolveIssueLivenessPrimitive(db, issue, {
+      hasLiveBlocker: relationsWithRecoveryActions.blockedBy.length > 0,
+      activeRecoveryAction: revalidatedActiveRecoveryAction
+        ? { id: revalidatedActiveRecoveryAction.id }
+        : null,
+    });
     const mentionedProjects = mentionedProjectIds.length > 0
       ? await projectsSvc.listByIds(issue.companyId, mentionedProjectIds)
       : [];
@@ -5872,6 +5886,7 @@ export function issueRoutes(
       successfulRunHandoff: successfulRunHandoffStates.get(issue.id) ?? null,
       scheduledRetry,
       activeRecoveryAction: revalidatedActiveRecoveryAction,
+      livenessPrimitive,
       blockedBy: relationsWithRecoveryActions.blockedBy,
       // TWX-1198: derive the scalar blocker-id list from the blockedBy relation
       // so readers see the same shape they PATCH and stop re-patching blocked.

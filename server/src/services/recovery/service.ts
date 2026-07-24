@@ -24,6 +24,7 @@ import {
   issueRelations,
   issueThreadInteractions,
   issues,
+  routines,
 } from "@paperclipai/db";
 import { parseObject, asBoolean, asNumber } from "../../adapters/utils.js";
 import { runningProcesses } from "../../adapters/index.js";
@@ -38,6 +39,13 @@ import { budgetService } from "../budgets.js";
 import { instanceSettingsService } from "../instance-settings.js";
 import { issueRecoveryActionService } from "../issue-recovery-actions.js";
 import { issueTreeControlService } from "../issue-tree-control.js";
+import {
+  CONTINUATION_RECOVERY_TRANSIENT_BASE_BACKOFF_MS,
+  PROVIDER_QUOTA_RECOVERY_DEFAULT_BACKOFF_MS,
+  continuationRecoveryBackoffMs,
+} from "./backoff-constants.js";
+
+export { PROVIDER_QUOTA_RECOVERY_DEFAULT_BACKOFF_MS, continuationRecoveryBackoffMs };
 import { TERMINAL_HEARTBEAT_RUN_STATUSES, issueService } from "../issues.js";
 import {
   applyIssueMonitorPolicyTransition,
@@ -55,6 +63,7 @@ import {
   DEFAULT_MAX_SUCCESSFUL_RUN_HANDOFF_ATTEMPTS,
   FINISH_SUCCESSFUL_RUN_HANDOFF_REASON,
   SUCCESSFUL_RUN_MISSING_STATE_REASON,
+  activeRoutineContinuationWhere,
   buildIssueLivenessEpochFingerprint,
   buildSuccessfulRunHandoffExhaustedNotice,
   noticeMetadataReferencesRecoveryAction,
@@ -298,16 +307,6 @@ const INTERACTION_CONTINUATION_REQUEUE_MAX_ATTEMPTS = 3;
 
 const CONTINUATION_RECOVERY_TRANSIENT_MAX_ATTEMPTS = 4;
 const CONTINUATION_RECOVERY_DEFAULT_MAX_ATTEMPTS = 1;
-const CONTINUATION_RECOVERY_TRANSIENT_BASE_BACKOFF_MS = 60_000;
-const CONTINUATION_RECOVERY_TRANSIENT_BACKOFF_STEPS_MS = [60_000, 5 * 60_000, 15 * 60_000] as const;
-export const PROVIDER_QUOTA_RECOVERY_DEFAULT_BACKOFF_MS = 60 * 60 * 1000;
-
-export function continuationRecoveryBackoffMs(attempt: number) {
-  const normalizedAttempt = Math.max(1, Math.trunc(attempt));
-  return CONTINUATION_RECOVERY_TRANSIENT_BACKOFF_STEPS_MS[
-    Math.min(normalizedAttempt - 1, CONTINUATION_RECOVERY_TRANSIENT_BACKOFF_STEPS_MS.length - 1)
-  ] ?? CONTINUATION_RECOVERY_TRANSIENT_BACKOFF_STEPS_MS.at(-1)!;
-}
 
 export function summarizeContinuationRetriesForEpoch(
   rows: Array<{
@@ -883,22 +882,39 @@ export function recoveryService(db: Db, deps: { enqueueWakeup: RecoveryWakeup })
   async function hasPersistedDurableWaitPath(issue: typeof issues.$inferSelect) {
     if (issue.monitorNextCheckAt) return true;
 
-    return db
-      .select({ id: issueRelations.issueId })
-      .from(issueRelations)
-      .innerJoin(issues, eq(issueRelations.issueId, issues.id))
-      .where(
-        and(
-          eq(issueRelations.companyId, issue.companyId),
-          eq(issueRelations.relatedIssueId, issue.id),
-          eq(issueRelations.type, "blocks"),
-          eq(issues.companyId, issue.companyId),
-          notInArray(issues.status, ["done", "cancelled"]),
-          isNull(issues.hiddenAt),
-        ),
-      )
-      .limit(1)
-      .then((rows) => Boolean(rows[0]));
+    const [activeRoutine, blocker] = await Promise.all([
+      db
+        .select({ id: routines.id })
+        .from(routines)
+        .where(
+          activeRoutineContinuationWhere({
+            companyId: issue.companyId,
+            issueId: issue.id,
+            originKind: issue.originKind,
+            originId: issue.originId,
+          }),
+        )
+        .limit(1)
+        .then((rows) => rows[0] ?? null),
+      db
+        .select({ id: issueRelations.issueId })
+        .from(issueRelations)
+        .innerJoin(issues, eq(issueRelations.issueId, issues.id))
+        .where(
+          and(
+            eq(issueRelations.companyId, issue.companyId),
+            eq(issueRelations.relatedIssueId, issue.id),
+            eq(issueRelations.type, "blocks"),
+            eq(issues.companyId, issue.companyId),
+            notInArray(issues.status, ["done", "cancelled"]),
+            isNull(issues.hiddenAt),
+          ),
+        )
+        .limit(1)
+        .then((rows) => rows[0] ?? null),
+    ]);
+
+    return Boolean(activeRoutine || blocker);
   }
 
   async function hasQueuedIssueWake(companyId: string, issueId: string, agentId?: string | null) {

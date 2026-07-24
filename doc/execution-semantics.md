@@ -379,6 +379,14 @@ When newer source activity restores a valid live or waiting path, the recovery a
 
 Plain comments alone do not make a recovery action stale. A comment can provide evidence, but the recovery action should remain visible when the source issue is still stalled and the comment does not create a valid action-path primitive such as a wake, monitor, interaction, approval, blocker, human owner, execution participant, terminal disposition, or delegated follow-up.
 
+#### Liveness observability
+
+`GET /api/issues/:id` and `GET /api/issues/:id/heartbeat-context` expose a typed `livenessPrimitive` field (`packages/shared`'s `IssueLivenessPrimitive`) naming which durable primitive, if any, currently satisfies liveness for the issue: `routine`, `monitor`, `run`, `wake`, `blocker`, `participant`, `recovery_action`, or `none`. Classification is a pure priority-ordered function (`server/src/services/issue-liveness-primitive.ts`, `classifyIssueLivenessPrimitive`) over already-derived signals, in the same order the plan above uses to describe valid action-path primitives -- strongest (`routine`) to weakest (`recovery_action`, meaning "nothing else was found; the system is already correcting a gap it detected"). A response of `none` means no durable primitive owns the next check, which is itself an actionable observability signal, not an empty value.
+
+`hasActiveRun` and `hasPendingWake` are not yet wired into the route-level resolver (`issue-liveness-primitive-resolver.ts`) -- doing so correctly requires correlating heartbeat runs and wakeup requests back to a specific issue through paths currently owned by `heartbeat.ts`. Leaving them unset means the resolver can only under-report `run`/`wake` (falling through to a weaker-but-still-correct primitive), never claim a primitive that isn't really there.
+
+`IssueRecoveryAction` additionally carries `evidenceOnlyReason` (a fixed explanation of why a detached PID, log tail, or shell watcher is evidence only, never liveness on its own) and `nextEligibleRetryAt` (computed backoff timing, currently only for the provider-quota monitor-only wake policy; other causes report `null` rather than guess at retry timing they don't own). The existing `fingerprint` and `attemptCount` fields already double as the stable liveness epoch and attempts-consumed counters -- no new columns were needed for those.
+
 ### Agent-assigned `todo`
 
 This is dispatch state: ready to start, not yet actively claimed.
