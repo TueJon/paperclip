@@ -8,6 +8,8 @@ import type {
   IssueRecoveryActionOutcome,
   IssueRecoveryActionStatus,
 } from "@paperclipai/shared";
+import { PROVIDER_QUOTA_RECOVERY_DEFAULT_BACKOFF_MS } from "./recovery/backoff-constants.js";
+import { EXTERNAL_PROCESS_EVIDENCE_ONLY_REASON } from "./issue-liveness-primitive.js";
 
 const ACTIVE_RECOVERY_ACTION_STATUSES = ["active", "escalated"] as const satisfies readonly IssueRecoveryActionStatus[];
 const MAX_UPSERT_RETRIES = 3;
@@ -48,6 +50,19 @@ export type ResolveIssueRecoveryActionInput = {
   resolutionNote?: string | null;
 };
 
+// TWB-4849 (Phase 4A of TWB-4753): the only wake policy shape whose retry
+// timing is currently well understood outside its owning module is the
+// provider-quota monitor-only wait (see `recovery/service.ts`, recoveryCause
+// "provider_quota" with no owner agent). Other causes retry through paths
+// this read model does not have enough context to time correctly (execution
+// retries, manual repair, board escalation), so they report `null` rather
+// than guess.
+function nextEligibleRetryAtForRow(row: IssueRecoveryActionRow): Date | null {
+  const wakePolicy = row.wakePolicy as { type?: string } | null;
+  if (wakePolicy?.type !== "monitor_only" || !row.lastAttemptAt) return null;
+  return new Date(row.lastAttemptAt.getTime() + PROVIDER_QUOTA_RECOVERY_DEFAULT_BACKOFF_MS);
+}
+
 function toReadModel(row: IssueRecoveryActionRow): IssueRecoveryAction {
   return {
     id: row.id,
@@ -76,6 +91,8 @@ function toReadModel(row: IssueRecoveryActionRow): IssueRecoveryAction {
     resolvedAt: row.resolvedAt,
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
+    nextEligibleRetryAt: nextEligibleRetryAtForRow(row),
+    evidenceOnlyReason: EXTERNAL_PROCESS_EVIDENCE_ONLY_REASON,
   };
 }
 
