@@ -988,6 +988,7 @@ describeEmbeddedPostgres("heartbeat workspace branch containment", () => {
         checkoutRunId: issues.checkoutRunId,
         executionRunId: issues.executionRunId,
         executionAgentNameKey: issues.executionAgentNameKey,
+        livenessEpoch: issues.livenessEpoch,
       })
       .from(issues)
       .where(eq(issues.id, issueId))
@@ -997,6 +998,7 @@ describeEmbeddedPostgres("heartbeat workspace branch containment", () => {
       checkoutRunId: null,
       executionRunId: null,
       executionAgentNameKey: null,
+      livenessEpoch: 1,
     });
 
     const wakeup = await db

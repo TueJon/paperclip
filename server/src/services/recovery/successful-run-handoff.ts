@@ -52,9 +52,11 @@ export const ROUTINE_EXECUTION_ORIGIN_KIND = "routine_execution";
  *   2. the issue is the current reusable routine-execution target.
  *
  * Execution provenance alone is not liveness. The routine must use a reusable
- * concurrency policy and its latest persisted dispatch must link this exact
- * issue. `always_enqueue`, historical, superseded, failed, and still-unlinked
- * executions therefore fail closed.
+ * concurrency policy and its latest *linked* dispatch must link this exact
+ * issue. Null-linked suppressed-run rows (paused project, worktree cutoff,
+ * quiet activity gate) are excluded when picking "latest" so they can't
+ * supersede a real dispatch. `always_enqueue`, historical, superseded,
+ * failed, and still-unlinked executions therefore fail closed.
  *
  * Keep both successful-run handoff and stranded-work reconciliation on this
  * predicate. Splitting the query was the integration regression behind
@@ -81,6 +83,7 @@ export function activeRoutineContinuationWhere(input: {
               from ${routineRuns} latest_routine_run
               where latest_routine_run.company_id = ${routines.companyId}
                 and latest_routine_run.routine_id = ${routines.id}
+                and latest_routine_run.linked_issue_id is not null
               order by latest_routine_run.created_at desc, latest_routine_run.id desc
               limit 1
             ) current_routine_target

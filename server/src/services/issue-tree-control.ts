@@ -895,6 +895,7 @@ export function issueTreeControlService(db: Db) {
           executionAgentNameKey: null,
           executionLockedAt: null,
           updatedAt: now,
+          livenessEpoch: sql<number>`${issues.livenessEpoch} + 1` as unknown as number,
         })
         .where(
           and(
@@ -1004,6 +1005,7 @@ export function issueTreeControlService(db: Db) {
             executionAgentNameKey: null,
             executionLockedAt: null,
             updatedAt: now,
+            livenessEpoch: sql<number>`${issues.livenessEpoch} + 1` as unknown as number,
           })
           .where(
             and(

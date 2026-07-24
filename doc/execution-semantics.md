@@ -1,7 +1,7 @@
 # Execution Semantics
 
 Status: Current implementation guide
-Date: 2026-06-10
+Date: 2026-07-24
 Audience: Product and engineering
 
 This document explains how Paperclip interprets issue assignment, issue status, execution runs, wakeups, parent/sub-issue structure, and blocker relationships.
@@ -253,6 +253,7 @@ The valid action-path primitives are:
 
 - an active run linked to the issue
 - a queued wake or continuation that can be delivered to the responsible agent
+- an active routine bound to the issue that durably owns the next scheduled invocation
 - a typed execution-policy participant, such as `executionState.currentParticipant`
 - a pending issue-thread interaction or linked approval that is waiting for a specific responder
 - a one-shot issue monitor (`executionPolicy.monitor.nextCheckAt`) that will wake the assignee for a future check
@@ -268,9 +269,11 @@ An external wait counts as a live or waiting path only when the next move surviv
 - a first-class blocker or `blocked` disposition that names the external owner and concrete action required to unblock the issue
 - a delegated child issue with a responsible owner and its own healthy action path, plus a blocker edge when the source issue must wait for that child; `parentId` alone is not a dependency
 
-A one-shot issue monitor consumes its persisted `nextCheckAt` when it dispatches the assignee wake. If that monitor-consuming run is lost before it records a new disposition or future monitor, Paperclip restores exactly one bounded continuation using the existing process-loss retry limit; if that continuation is also lost, the normal recovery-action escalation owns the next step instead of creating another monitor loop.
+A one-shot issue monitor consumes its persisted `nextCheckAt` when it dispatches the assignee wake. If that monitor-consuming run is lost before it records a new disposition or future monitor, Paperclip restores exactly one bounded continuation using the existing process-loss retry limit; if that continuation is also lost, the normal recovery-action escalation owns the next step instead of creating another monitor loop. This is the same per-epoch corrective-continuation allowance defined below, not an additional monitor-specific retry.
 
-An unmanaged local process is not a durable action path. Shell jobs started with `&`, `nohup`, local polling loops, detached PTY sessions, adapter child processes, or similar background watchers do not keep an issue live unless Paperclip persists them as a run or pairs a managed runtime service with a monitor, scheduled wake, blocker, or delegated issue that owns the next check. A PID, session id, log file, comment, or promise to check later is evidence only. The process may be killed when the adapter invocation or heartbeat exits and cannot be assumed observable or recoverable by another worker.
+An unmanaged local process is not a durable action path. Shell jobs started with `&`, `nohup`, local polling loops, detached shells or PTY sessions, adapter child processes, log tails, or similar background watchers do not keep an issue live unless Paperclip persists them as a run or pairs a managed runtime service with a monitor, scheduled wake, blocker, or delegated issue that owns the next check. A PID, session id, shell, log file or tail, comment, document annotation, or promise to check later is evidence only. The process may be killed when the adapter invocation or heartbeat exits and cannot be assumed observable or recoverable by another worker.
+
+No annotation may convert that evidence into liveness. In particular, Paperclip must not add or honor a boolean such as `knownLongRunning`, `ignoreLiveness`, or `doNotRecover`. Such a flag would suppress detection without identifying who owns the next observation or when it will happen. A product surface for a long external operation must instead create a typed durable path, such as a monitor with an owner, next check, deadline, attempt bound, and evidence reference.
 
 Before a heartbeat finalizes, its issue disposition must therefore be evaluated from durable Paperclip state, not from processes still visible only to that heartbeat. An agent-owned issue may remain `in_progress` after the heartbeat only when another valid action-path primitive already exists. If the only claimed continuation is a local/background watcher, finalization treats the issue as having no live path even when the process has not yet been observed exiting.
 
@@ -284,6 +287,78 @@ Recovery from an invalid external wait is bounded and idempotent:
 4. New durable source activity may produce a new recovery fingerprint, but unchanged killed/local-watcher evidence must not create an infinite wake/recovery loop.
 
 This rule is intentionally conservative: local watcher evidence can help the recovery owner decide what happened, but only persisted control-plane state can prove that the work will move again.
+
+### Active routine continuation
+
+An active routine is an explicit durable scheduled continuation. It can own the next action for either of the two issue shapes used by the routine system:
+
+- the routine's tracker issue, where `routines.parentIssueId` equals the issue id
+- the routine's current reusable execution issue, where the issue has `originKind = "routine_execution"`, `originId` equals the routine id, and persisted dispatch state proves that the routine's concurrency policy will target that specific issue again
+
+The binding is valid only when the issue and routine are in the same company and the routine status is `active`. For the tracker issue, the active routine record is the durable path. For an execution issue, `originKind` and `originId` establish provenance but are not sufficient liveness: the persisted routine-run/dispatch state must identify that issue as the current target that a future fire will reuse. The issue does not need a fabricated recovery wake merely because no heartbeat run is active between fires only when that future targeting is durable and unambiguous.
+
+Concurrency policy is part of this decision:
+
+- `coalesce_if_active` and `skip_if_active` may confer routine-driven liveness on the one current execution target while their persisted dispatch state says later fires will coalesce into or skip against that target
+- `always_enqueue` creates a fresh execution issue per fire, so an existing execution issue never receives liveness merely from the parent routine remaining active
+- when a reusable target is superseded or no future dispatch points at it, the routine path is removed from that execution issue; it must have another valid action path, reach a terminal disposition, or enter normal bounded recovery
+
+A paused, archived, missing, cross-company, mismatched, historical, or superseded routine binding does not provide liveness.
+
+This is a control-plane path, not an immunity rule:
+
+- a live routine fire is still represented by its run and must record the disposition required by that fire
+- pausing or archiving the routine removes the scheduled-continuation path immediately
+- a fresh-issue-per-fire execution issue must reach its own disposition; another fire creating a sibling issue cannot keep the prior instance healthy
+- a detached process, PID, shell, log tail, comment, or annotation created by a routine fire remains evidence only
+- a routine binding must not suppress a real blocker, a failed dispatch, an exhausted monitor, or another explicit condition that prevents the next routine invocation
+
+Successful-run handoff and stranded-work reconciliation must use the same routine-binding predicate. A routine execution issue cannot be treated as stranded by one path and covered by another.
+
+### Stable liveness epochs
+
+Bounded recovery is keyed to the source issue's **liveness epoch**, not to the heartbeat or recovery run that happened to observe it. The canonical epoch input is the normalized tuple:
+
+```text
+(
+  issueId,
+  assignee = { kind, id } | none,
+  status,
+  actionPathSignature,
+  causeCode
+)
+```
+
+`actionPathSignature` is a deterministic, order-independent description of the issue's durable action-path primitives. It includes the semantic identity and state needed to decide who or what moves the issue next, such as:
+
+- active source execution or a queued source continuation
+- an active routine binding, routine id, concurrency policy, and current target identity when the path belongs to an execution issue
+- monitor owner, `nextCheckAt`, deadline, attempt state, and recovery policy
+- execution-policy participant and stage
+- pending interaction or approval identity and state
+- blocker edges plus the unresolved leaf path
+- explicit recovery action identity, owner, state, and policy
+
+Equivalent observations must canonicalize to the same signature. The signature must not contain a recovery run id, corrective wake id, comment id, annotation id, log cursor, PID, session id, free-form summary, generic `updatedAt`, or other evidence/event identifier whose only effect is to restate the same liveness state. `causeCode` is a stable machine-readable cause class, not free-form error text.
+
+An epoch advances only when durable source state or a durable action path changes semantically. Examples include:
+
+- changing the issue status or assignee
+- starting or ending genuine source execution, or adding/removing a deliverable continuation
+- creating, re-arming, exhausting, or clearing a monitor
+- activating, pausing, archiving, binding, or unbinding the routine that owns continuation
+- adding, resolving, removing, or replacing a blocker edge or unresolved blocker leaf
+- creating or resolving a typed interaction, approval, execution-policy stage, or explicit recovery action
+
+Comments, documents, work products, annotations, timestamps, repeated process evidence, and recovery-owner runs do not advance the epoch by themselves. They may explain the state or contribute to a later structured mutation, but only that durable mutation starts a new epoch.
+
+For each unchanged epoch and cause, automatic recovery may create at most one corrective continuation and one visible escalation/recovery action. A corrective or recovery-owner run that returns the issue to the same assignee, status, action-path signature, and cause consumes the existing epoch; its new run id must not reset the bound. Once a durable mutation creates a new epoch, normal productive continuation and the bounded recovery allowance for that genuinely new state may resume.
+
+This keeps the three recovery invariants compatible:
+
+- **Productive work continues:** active runs, source continuations, routines, monitors, and healthy delegated paths are not interrupted merely because recovery observed them.
+- **Only real blockers stop work:** `blocked` is used when an actual dependency prevents progress, not as a substitute for a future check already owned by a routine or monitor.
+- **Recovery cannot loop forever:** repeated observations of unchanged state reuse the same epoch and cannot mint fresh retries through comments, annotations, or recovery-run churn.
 
 ### Comment and document activity wake sources
 
@@ -385,7 +460,7 @@ Plain comments alone do not make a recovery action stale. A comment can provide 
 
 `hasActiveRun` and `hasPendingWake` are not yet wired into the route-level resolver (`issue-liveness-primitive-resolver.ts`) -- doing so correctly requires correlating heartbeat runs and wakeup requests back to a specific issue through paths currently owned by `heartbeat.ts`. Leaving them unset means the resolver can only under-report `run`/`wake` (falling through to a weaker-but-still-correct primitive), never claim a primitive that isn't really there.
 
-`IssueRecoveryAction` additionally carries `hasProcessOnlyEvidence` (`true` only for causes whose evidence actually includes a detached PID, log tail, or shell-watcher observation -- currently just `process_lost`; every other cause carries no such evidence, so the client renders nothing) and `nextEligibleRetryAt` (computed backoff timing, currently only for the provider-quota monitor-only wake policy; other causes report `null` rather than guess at retry timing they don't own). The fixed explanation text itself (`EXTERNAL_PROCESS_EVIDENCE_ONLY_REASON`) lives in `@paperclipai/shared`, not on the wire, so it isn't repeated on every recovery action in every response. The existing `fingerprint` and `attemptCount` fields already double as the stable liveness epoch and attempts-consumed counters -- no new columns were needed for those. `fingerprint` is a structured `source_scoped_recovery:<companyId>:<issueId>:<cause>:<epoch>` string with the discriminating value at the end, not a git-style hash, so UI surfaces render its tail rather than a leading prefix slice.
+`IssueRecoveryAction` additionally carries `evidenceOnlyReason` (a fixed explanation of why a detached PID, log tail, or shell watcher is evidence only, never liveness on its own) and `nextEligibleRetryAt` (computed backoff timing, currently only for the provider-quota monitor-only wake policy; other causes report `null` rather than guess at retry timing they don't own). `IssueRecoveryAction`'s own `fingerprint` and `attemptCount` fields still double as that recovery action's dedup key and attempts-consumed counter, but the stable liveness epoch described above is not derived from them: `issues` carries its own persisted `liveness_epoch` integer column, bumped by a dedicated trigger (`packages/db/src/migrations/0189_issue_liveness_epoch.sql`) whenever the durable action-path signature changes, so recovery can key off the issue's epoch directly instead of reconstructing it from recovery-action bookkeeping.
 
 ### Agent-assigned `todo`
 
@@ -417,10 +492,11 @@ A healthy active-work state means at least one of these is true:
 
 - there is an active run for the issue
 - there is already a queued continuation wake
+- there is a same-company active routine binding that owns the next scheduled invocation
 - there is an active one-shot monitor that will wake the assignee for a future check
 - there is an open explicit recovery action for the lost execution path
 
-An agent-owned `in_progress` issue is stalled when it has no active run, no queued continuation, no persisted monitor, and no explicit recovery surface. An unmanaged local/background watcher does not satisfy any of those conditions. A Paperclip-tracked run that is still running but silent is not automatically stalled; it is handled by the active-run watchdog contract.
+An agent-owned `in_progress` issue is stalled when it has no active run, no queued continuation, no active routine binding, no persisted monitor, and no explicit recovery surface. An unmanaged local/background watcher does not satisfy any of those conditions. A Paperclip-tracked run that is still running but silent is not automatically stalled; it is handled by the active-run watchdog contract.
 
 ### `in_review`
 
@@ -515,7 +591,7 @@ Recovery rule:
 
 This is an active-work continuity recovery.
 
-The same bounded rule applies when the previous heartbeat reported waiting on a local/background watcher and that watcher was killed, disappeared, or was never represented by a durable Paperclip primitive. Paperclip queues at most one continuation for the same recovery fingerprint. If the continuation also leaves only local watcher evidence, Paperclip must surface a real blocker or explicit recovery action instead of repeating continuation recovery. A new monitor, scheduled wake, healthy delegated blocker issue, or other durable source mutation resolves that recovery fingerprint normally.
+The same bounded rule applies when the previous heartbeat reported waiting on a local/background watcher and that watcher was killed, disappeared, or was never represented by a durable Paperclip primitive. Paperclip queues at most one continuation for the same liveness epoch and cause. If the continuation also leaves only local watcher evidence, Paperclip must surface a real blocker or explicit recovery action instead of repeating continuation recovery. A new monitor, active routine binding, scheduled wake, healthy delegated blocker issue, or other durable source mutation advances the epoch normally. A fresh recovery run id, comment, annotation, PID, or repeated process observation does not.
 
 #### Deliberate wait is not a lost run
 
