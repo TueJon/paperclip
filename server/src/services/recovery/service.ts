@@ -39,6 +39,13 @@ import { budgetService } from "../budgets.js";
 import { instanceSettingsService } from "../instance-settings.js";
 import { issueRecoveryActionService } from "../issue-recovery-actions.js";
 import { issueTreeControlService } from "../issue-tree-control.js";
+import {
+  CONTINUATION_RECOVERY_TRANSIENT_BASE_BACKOFF_MS,
+  PROVIDER_QUOTA_RECOVERY_DEFAULT_BACKOFF_MS,
+  continuationRecoveryBackoffMs,
+} from "./backoff-constants.js";
+
+export { PROVIDER_QUOTA_RECOVERY_DEFAULT_BACKOFF_MS, continuationRecoveryBackoffMs };
 import { TERMINAL_HEARTBEAT_RUN_STATUSES, issueService } from "../issues.js";
 import {
   applyIssueMonitorPolicyTransition,
@@ -300,16 +307,6 @@ const INTERACTION_CONTINUATION_REQUEUE_MAX_ATTEMPTS = 3;
 
 const CONTINUATION_RECOVERY_TRANSIENT_MAX_ATTEMPTS = 4;
 const CONTINUATION_RECOVERY_DEFAULT_MAX_ATTEMPTS = 1;
-const CONTINUATION_RECOVERY_TRANSIENT_BASE_BACKOFF_MS = 60_000;
-const CONTINUATION_RECOVERY_TRANSIENT_BACKOFF_STEPS_MS = [60_000, 5 * 60_000, 15 * 60_000] as const;
-export const PROVIDER_QUOTA_RECOVERY_DEFAULT_BACKOFF_MS = 60 * 60 * 1000;
-
-export function continuationRecoveryBackoffMs(attempt: number) {
-  const normalizedAttempt = Math.max(1, Math.trunc(attempt));
-  return CONTINUATION_RECOVERY_TRANSIENT_BACKOFF_STEPS_MS[
-    Math.min(normalizedAttempt - 1, CONTINUATION_RECOVERY_TRANSIENT_BACKOFF_STEPS_MS.length - 1)
-  ] ?? CONTINUATION_RECOVERY_TRANSIENT_BACKOFF_STEPS_MS.at(-1)!;
-}
 
 export function summarizeContinuationRetriesForEpoch(
   rows: Array<{
