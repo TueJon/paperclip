@@ -277,7 +277,7 @@ describe("server adapter registry", () => {
       }),
       expect.objectContaining({
         key: "flagship",
-        adapterConfig: expect.objectContaining({ model: "claude-fable-5" }),
+        adapterConfig: expect.objectContaining({ model: "claude-opus-5" }),
         source: "adapter_default",
       }),
     ]);

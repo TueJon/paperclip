@@ -6,6 +6,8 @@ export const label = "Claude Code";
 export const SANDBOX_INSTALL_COMMAND = "npm install -g @anthropic-ai/claude-code";
 
 export const models = [
+  { id: "claude-opus-5", label: "Claude Opus 5" },
+  { id: "claude-opus-5[1m]", label: "Claude Opus 5 (1M context)" },
   { id: "claude-opus-4-8", label: "Claude Opus 4.8" },
   { id: "claude-fable-5", label: "Claude Fable 5" },
   { id: "claude-mythos-5", label: "Claude Mythos 5" },
@@ -51,9 +53,9 @@ export const modelProfiles: AdapterModelProfileDefinition[] = [
   {
     key: "flagship",
     label: "Flagship",
-    description: "Claude Fable 5 at high effort — the most demanding long-horizon or novel work. Priced above Opus; use deliberately.",
+    description: "Claude Opus 5 at high effort — the most demanding long-horizon or novel work. Use deliberately.",
     adapterConfig: {
-      model: "claude-fable-5",
+      model: "claude-opus-5",
       effort: "high",
     },
     source: "adapter_default",
