@@ -152,7 +152,17 @@ describeEmbeddedPostgres("activeRoutineContinuationWhere", () => {
       });
     }
 
-    return { companyId, routineId, trackerId, makeIssue, linkLatestRun };
+    async function recordSuppressedRun(status = "skipped") {
+      await db.insert(routineRuns).values({
+        companyId,
+        routineId,
+        source: "schedule",
+        status,
+        linkedIssueId: null,
+      });
+    }
+
+    return { companyId, routineId, trackerId, makeIssue, linkLatestRun, recordSuppressedRun };
   }
 
   it("matches the routine's parent tracker issue", async () => {
@@ -228,6 +238,29 @@ describeEmbeddedPostgres("activeRoutineContinuationWhere", () => {
     const { companyId, routineId, makeIssue, linkLatestRun } = await seed();
     const execIssueId = await makeIssue({ originKind: "routine_execution", originId: routineId });
     await linkLatestRun(execIssueId, status);
+    expect(
+      await matches({ companyId, id: execIssueId, originKind: "routine_execution", originId: routineId }),
+    ).toBe(false);
+  });
+
+  // TWB-4983 (TWB-4753 fix B2): a null-linked suppressed run (paused project,
+  // worktree cutoff, quiet activity gate) must never supersede the real latest
+  // linked dispatch when picking the current target.
+  it("still matches through a later null-linked suppressed run", async () => {
+    const { companyId, routineId, makeIssue, linkLatestRun, recordSuppressedRun } = await seed();
+    const execIssueId = await makeIssue({ originKind: "routine_execution", originId: routineId });
+    await linkLatestRun(execIssueId);
+    await recordSuppressedRun("skipped");
+    expect(
+      await matches({ companyId, id: execIssueId, originKind: "routine_execution", originId: routineId }),
+    ).toBe(true);
+  });
+
+  it("does not resurrect a failed target via a later null-linked suppressed run", async () => {
+    const { companyId, routineId, makeIssue, linkLatestRun, recordSuppressedRun } = await seed();
+    const execIssueId = await makeIssue({ originKind: "routine_execution", originId: routineId });
+    await linkLatestRun(execIssueId, "failed");
+    await recordSuppressedRun("skipped");
     expect(
       await matches({ companyId, id: execIssueId, originKind: "routine_execution", originId: routineId }),
     ).toBe(false);
