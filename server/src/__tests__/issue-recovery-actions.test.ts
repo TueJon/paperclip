@@ -16,6 +16,7 @@ import {
   issueRecoveryActions,
   issueRelations,
   issues,
+  routines,
 } from "@paperclipai/db";
 import {
   getEmbeddedPostgresTestSupport,
@@ -140,6 +141,7 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     await db.delete(heartbeatRuns);
     await db.delete(agentWakeupRequests);
     await db.delete(environments);
+    await db.delete(routines);
     await db.delete(issues);
     await db.delete(agents);
     await db.delete(companies);
@@ -1529,6 +1531,121 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     const list = await request(app).get(`/api/issues/${sourceIssueId}/recovery-actions`).expect(200);
     expect(list.body.active).toMatchObject({ id: action.id });
     expect(list.body.actions).toHaveLength(1);
+
+    // TWB-4849: recovery-action observability fields (fixed policy reason,
+    // computed next-retry) ride along on the same read model.
+    expect(typeof detail.body.activeRecoveryAction.evidenceOnlyReason).toBe("string");
+    expect(detail.body.activeRecoveryAction.evidenceOnlyReason.length).toBeGreaterThan(0);
+    // This action's wake policy is "wake_owner", not the provider-quota
+    // monitor-only wait, so there is no computed backoff to report.
+    expect(detail.body.activeRecoveryAction.nextEligibleRetryAt).toBeNull();
+  });
+
+  it("computes nextEligibleRetryAt from the provider-quota monitor backoff", async () => {
+    const { companyId, sourceIssueId } = await seedCompany();
+    const lastAttemptAt = new Date("2026-05-09T19:30:00.000Z");
+    await issueRecoveryActionService(db).upsertSourceScoped({
+      companyId,
+      sourceIssueId,
+      kind: "active_run_watchdog",
+      ownerType: "system",
+      cause: "provider_quota",
+      fingerprint: "provider-quota:fingerprint",
+      nextAction: "Wait for provider quota recovery, then retry the original assignee.",
+      wakePolicy: { type: "monitor_only", reason: "provider_quota" },
+      lastAttemptAt,
+    });
+
+    const detail = await request(createApp()).get(`/api/issues/${sourceIssueId}`).expect(200);
+    expect(detail.body.activeRecoveryAction.nextEligibleRetryAt).toBe(
+      new Date(lastAttemptAt.getTime() + 60 * 60 * 1000).toISOString(),
+    );
+  });
+
+  it("exposes the liveness primitive that satisfies (or fails to satisfy) an issue", async () => {
+    const { companyId, managerId, sourceIssueId } = await seedCompany();
+    const app = createApp();
+
+    // No routine, monitor, blocker, participant, or recovery action yet.
+    const bare = await request(app).get(`/api/issues/${sourceIssueId}/heartbeat-context`).expect(200);
+    expect(bare.body.issue.livenessPrimitive.type).toBe("none");
+
+    // An active recovery action is the weakest signal: the system reacting to
+    // a liveness gap it found, not a durable owner of the next check.
+    const action = await issueRecoveryActionService(db).upsertSourceScoped({
+      companyId,
+      sourceIssueId,
+      kind: "missing_disposition",
+      ownerType: "agent",
+      ownerAgentId: managerId,
+      cause: "successful_run_missing_issue_disposition",
+      fingerprint: "missing-disposition:fingerprint",
+      nextAction: "Choose a valid issue disposition.",
+      wakePolicy: { type: "wake_owner" },
+    });
+    const withRecovery = await request(app).get(`/api/issues/${sourceIssueId}`).expect(200);
+    expect(withRecovery.body.livenessPrimitive).toEqual({
+      type: "recovery_action",
+      detail:
+        "No durable continuation was found; an active recovery action is currently correcting this issue's liveness gap.",
+      recoveryActionId: action.id,
+    });
+
+    // A first-class blocker outranks a bare recovery action: the dependent
+    // resumes automatically once the blocker resolves.
+    const blockerId = randomUUID();
+    await db.insert(issues).values({
+      id: blockerId,
+      companyId,
+      title: "Blocking work",
+      status: "todo",
+      priority: "medium",
+      issueNumber: 2,
+      identifier: `RA-BLOCKER-${blockerId.slice(0, 6)}`,
+    });
+    await db.insert(issueRelations).values({
+      companyId,
+      issueId: blockerId,
+      relatedIssueId: sourceIssueId,
+      type: "blocks",
+    });
+    const withBlocker = await request(app).get(`/api/issues/${sourceIssueId}`).expect(200);
+    expect(withBlocker.body.livenessPrimitive.type).toBe("blocker");
+
+    // An active routine bound to this issue as its parent tracker outranks
+    // everything else -- this is exactly the TWB-4738 shape.
+    const routineId = randomUUID();
+    await db.insert(routines).values({
+      id: routineId,
+      companyId,
+      title: "Recurring sweep",
+      assigneeAgentId: managerId,
+      status: "active",
+      parentIssueId: sourceIssueId,
+    });
+    const withRoutine = await request(app).get(`/api/issues/${sourceIssueId}`).expect(200);
+    expect(withRoutine.body.livenessPrimitive).toMatchObject({
+      type: "routine",
+      routineId,
+    });
+  });
+
+  it("scopes the liveness primitive to the issue's own company", async () => {
+    const seedA = await seedCompany();
+    const seedB = await seedCompany();
+    // A routine in company B, bound to an issue with the same identifier
+    // shape, must never satisfy company A's issue.
+    await db.insert(routines).values({
+      id: randomUUID(),
+      companyId: seedB.companyId,
+      title: "Other company's routine",
+      assigneeAgentId: seedB.managerId,
+      status: "active",
+      parentIssueId: seedB.sourceIssueId,
+    });
+
+    const detail = await request(createApp()).get(`/api/issues/${seedA.sourceIssueId}`).expect(200);
+    expect(detail.body.livenessPrimitive.type).toBe("none");
   });
 
   it("projects recovery action metadata into the structured wake payload", async () => {
