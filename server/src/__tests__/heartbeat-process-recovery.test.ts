@@ -118,6 +118,7 @@ import {
   UNMANAGED_BACKGROUND_TASK_LIVENESS_REASON,
   UNMANAGED_BACKGROUND_TASK_STOP_REASON,
 } from "@paperclipai/adapter-utils/server-utils";
+import { PaperclipApiPreflightError } from "@paperclipai/adapter-utils/execution-target";
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
 
@@ -1182,6 +1183,50 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
 
     return { companyId, agentId, runId, wakeupRequestId, issueId };
   }
+
+  it("persists classified API preflight failures in the heartbeat error and annotation record", async () => {
+    const preflightError = new PaperclipApiPreflightError({
+      code: "paperclip_api_unreachable",
+      classification: "unreachable",
+      message:
+        "Paperclip API preflight failed before executor launch: the executor could not connect to the API or sandbox bridge.",
+    });
+    mockAdapterExecute.mockRejectedValueOnce(preflightError);
+    const { runId } = await seedQueuedIssueRunFixture();
+    const heartbeat = heartbeatService(db);
+
+    await heartbeat.resumeQueuedRuns();
+    const failedRun = await waitForRunToSettle(heartbeat, runId);
+
+    expect(failedRun).toMatchObject({
+      status: "failed",
+      errorCode: "paperclip_api_unreachable",
+      error: expect.stringContaining(
+        "Paperclip API preflight failed before executor launch",
+      ),
+      resultJson: {
+        paperclipApiPreflight: {
+          phase: "executor_start",
+          classification: "unreachable",
+          endpoint: "/api/agents/me",
+          authenticated: true,
+        },
+      },
+    });
+    const errorEvents = await db
+      .select()
+      .from(heartbeatRunEvents)
+      .where(
+        and(
+          eq(heartbeatRunEvents.runId, runId),
+          eq(heartbeatRunEvents.eventType, "error"),
+        ),
+      );
+    expect(errorEvents).toHaveLength(1);
+    expect(errorEvents[0]?.message).toContain(
+      "Paperclip API preflight failed before executor launch",
+    );
+  });
 
   it("keeps a local run active when the recorded pid is still alive", async () => {
     const child = spawnAliveProcess();

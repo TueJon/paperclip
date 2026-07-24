@@ -1246,18 +1246,18 @@ async function buildRuntime(input: {
       (entry): entry is [string, string] => typeof entry[1] === "string",
     ),
   );
-  if (parseObject(context.paperclipApiPreflight).required === true) {
-    await preflightPaperclipApiReachability({
-      runId,
-      target: executionTarget,
-      cwd: effectiveExecutionCwd,
-      env: runtimeEnv,
-      expectedAgentId: agent.id,
-      onLog: input.ctx.onLog,
-    });
-  }
   let processSessionBridge: AdapterExecutionTargetProcessSessionBridgeHandle | null = null;
   try {
+    if (parseObject(context.paperclipApiPreflight).required === true) {
+      await preflightPaperclipApiReachability({
+        runId,
+        target: executionTarget,
+        cwd: effectiveExecutionCwd,
+        env: runtimeEnv,
+        expectedAgentId: agent.id,
+        onLog: input.ctx.onLog,
+      });
+    }
     processSessionBridge =
       executionTarget?.kind === "remote" &&
       executionTarget.transport === "sandbox" &&

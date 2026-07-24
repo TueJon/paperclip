@@ -28,7 +28,6 @@ import type {
 } from "@paperclipai/adapter-utils";
 
 import {
-  runChildProcess,
   buildPaperclipEnv,
   renderTemplate,
   ensureAbsoluteDirectory,
@@ -38,6 +37,10 @@ import {
   stringifyPaperclipWakePayload,
   isPaperclipRecoveryWakePayload,
 } from "@paperclipai/adapter-utils/server-utils";
+import {
+  readAdapterExecutionTarget,
+  runAdapterExecutionTargetProcess,
+} from "@paperclipai/adapter-utils/execution-target";
 
 import {
   HERMES_CLI,
@@ -328,6 +331,10 @@ export async function execute(
   ctx: AdapterExecutionContext,
 ): Promise<AdapterExecutionResult> {
   const config = (ctx.config ?? ctx.agent?.adapterConfig ?? {}) as Record<string, unknown>;
+  const executionTarget = readAdapterExecutionTarget({
+    executionTarget: ctx.executionTarget,
+    legacyRemoteExecution: ctx.executionTransport?.remoteExecution,
+  });
 
   // ── Resolve configuration ──────────────────────────────────────────────
   const hermesCmd = resolveHermesCommand(config);
@@ -524,14 +531,27 @@ export async function execute(
     return ctx.onLog(stream, chunk);
   };
 
-  const result = await runChildProcess(ctx.runId, hermesCmd, args, {
-    cwd,
-    env,
-    timeoutSec,
-    graceSec,
-    onLog: wrappedOnLog,
-    onSpawn: ctx.onSpawn,
-  });
+  const result = await runAdapterExecutionTargetProcess(
+    ctx.runId,
+    executionTarget,
+    hermesCmd,
+    args,
+    {
+      cwd,
+      env,
+      timeoutSec,
+      graceSec,
+      onLog: wrappedOnLog,
+      onSpawn: ctx.onSpawn,
+      paperclipApiPreflight:
+        ctxContext.paperclipApiPreflight &&
+        typeof ctxContext.paperclipApiPreflight === "object" &&
+        !Array.isArray(ctxContext.paperclipApiPreflight) &&
+        (ctxContext.paperclipApiPreflight as Record<string, unknown>).required === true
+          ? { expectedAgentId: ctx.agent.id }
+          : null,
+    },
+  );
 
   // ── Parse output ───────────────────────────────────────────────────────
   const parsed = parseHermesOutput(result.stdout || "", result.stderr || "");
