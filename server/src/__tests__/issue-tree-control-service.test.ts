@@ -370,7 +370,7 @@ describeEmbeddedPostgres("issueTreeControlService", () => {
     expect(cancelled.updatedIssueIds.sort()).toEqual([runningChildId, todoChildId].sort());
 
     const afterCancel = await db
-      .select({ id: issues.id, status: issues.status })
+      .select({ id: issues.id, status: issues.status, livenessEpoch: issues.livenessEpoch })
       .from(issues)
       .where(inArray(issues.id, [runningChildId, todoChildId, doneChildId]));
     expect(Object.fromEntries(afterCancel.map((issue) => [issue.id, issue.status]))).toMatchObject({
@@ -378,6 +378,10 @@ describeEmbeddedPostgres("issueTreeControlService", () => {
       [todoChildId]: "cancelled",
       [doneChildId]: "done",
     });
+    const cancelledEpochById = Object.fromEntries(afterCancel.map((issue) => [issue.id, issue.livenessEpoch]));
+    expect(cancelledEpochById[runningChildId]).toBeGreaterThan(0);
+    expect(cancelledEpochById[todoChildId]).toBeGreaterThan(0);
+    expect(cancelledEpochById[doneChildId]).toBe(0);
 
     await db
       .update(issues)
@@ -405,7 +409,7 @@ describeEmbeddedPostgres("issueTreeControlService", () => {
     expect(restored.updatedIssueIds).toEqual([runningChildId]);
 
     const afterRestore = await db
-      .select({ id: issues.id, status: issues.status, checkoutRunId: issues.checkoutRunId, executionRunId: issues.executionRunId })
+      .select({ id: issues.id, status: issues.status, checkoutRunId: issues.checkoutRunId, executionRunId: issues.executionRunId, livenessEpoch: issues.livenessEpoch })
       .from(issues)
       .where(inArray(issues.id, [runningChildId, todoChildId, doneChildId]));
     expect(Object.fromEntries(afterRestore.map((issue) => [issue.id, issue.status]))).toMatchObject({
@@ -413,6 +417,8 @@ describeEmbeddedPostgres("issueTreeControlService", () => {
       [todoChildId]: "blocked",
       [doneChildId]: "done",
     });
+    const restoredEpochById = Object.fromEntries(afterRestore.map((issue) => [issue.id, issue.livenessEpoch]));
+    expect(restoredEpochById[runningChildId]).toBe(cancelledEpochById[runningChildId] + 1);
 
     const holds = await db
       .select({ id: issueTreeHolds.id, mode: issueTreeHolds.mode, status: issueTreeHolds.status })
