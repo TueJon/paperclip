@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  ANCESTOR_LOOKUP_CONCURRENCY,
   checkAiAttribution,
   createUpstreamAncestorChecker,
   findAiAttributionTrailers,
@@ -173,8 +174,8 @@ test('createUpstreamAncestorChecker accepts only upstream-master ancestors', asy
   const seenPaths = [];
   const checker = createUpstreamAncestorChecker(async path => {
     seenPaths.push(path);
-    if (path.endsWith('...aaaaaaaaaaaa')) return { status: 'behind' };
-    if (path.endsWith('...bbbbbbbbbbbb')) return { status: 'diverged' };
+    if (path.includes('...aaaaaaaaaaaa')) return { status: 'behind' };
+    if (path.includes('...bbbbbbbbbbbb')) return { status: 'diverged' };
     throw new Error('GitHub API GET → 404');
   }, 'token');
 
@@ -183,8 +184,61 @@ test('createUpstreamAncestorChecker accepts only upstream-master ancestors', asy
   assert.equal(await checker('404040404040'), false, 'API errors fail closed');
   assert.equal(await checker('not-a-sha!'), false, 'invalid SHAs are never looked up');
   assert.deepEqual(seenPaths, [
-    '/repos/paperclipai/paperclip/compare/master...aaaaaaaaaaaa',
-    '/repos/paperclipai/paperclip/compare/master...bbbbbbbbbbbb',
-    '/repos/paperclipai/paperclip/compare/master...404040404040',
+    '/repos/paperclipai/paperclip/compare/master...aaaaaaaaaaaa?per_page=1',
+    '/repos/paperclipai/paperclip/compare/master...bbbbbbbbbbbb?per_page=1',
+    '/repos/paperclipai/paperclip/compare/master...404040404040?per_page=1',
   ]);
+});
+
+test('manual-sync: a checker that rejects for some commits keeps those flagged (fail closed)', async () => {
+  const result = await checkAiAttribution(
+    [
+      commit('aaaaaaaaaaaa', 'feat: upstream one\n\nCo-Authored-By: Claude <noreply@anthropic.com>'),
+      commit('bbbbbbbbbbbb', 'feat: upstream two\n\nCo-Authored-By: Claude <noreply@anthropic.com>'),
+      commit('cccccccccccc', 'feat: upstream three\n\nCo-Authored-By: Claude <noreply@anthropic.com>'),
+    ],
+    3,
+    {
+      branch: 'manual-sync/TWX-1750-upstream-2026-07-13',
+      isUpstreamAncestor: async sha => {
+        if (sha === 'bbbbbbbbbbbb') throw new Error('GitHub API GET → 403 secondary rate limit');
+        return true;
+      },
+    }
+  );
+
+  // The rejected lookup must not take down the whole check (Promise.all
+  // semantics) nor exempt the commit — it alone stays flagged.
+  assert.equal(result.passed, false);
+  assert.match(result.failures[0], /1 commit\b/);
+  assert.match(result.failures[0], /bbbbbbbbbbbb/);
+  assert.doesNotMatch(result.failures[0], /aaaaaaaaaaaa/);
+  assert.doesNotMatch(result.failures[0], /cccccccccccc/);
+});
+
+test('manual-sync: ancestor lookups are bounded to the concurrency pool', async () => {
+  const commits = Array.from({ length: 40 }, (_, index) =>
+    commit(
+      `${index}`.padStart(12, 'f'),
+      `feat: upstream ${index}\n\nCo-Authored-By: Claude <noreply@anthropic.com>`
+    )
+  );
+  let inFlight = 0;
+  let maxInFlight = 0;
+  const result = await checkAiAttribution(commits, commits.length, {
+    branch: 'manual-sync/TWX-1750-upstream-2026-07-13',
+    isUpstreamAncestor: async () => {
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      await new Promise(resolve => setImmediate(resolve));
+      inFlight -= 1;
+      return true;
+    },
+  });
+
+  assert.equal(result.passed, true);
+  assert.ok(
+    maxInFlight <= ANCESTOR_LOOKUP_CONCURRENCY,
+    `expected at most ${ANCESTOR_LOOKUP_CONCURRENCY} concurrent lookups, saw ${maxInFlight}`
+  );
 });

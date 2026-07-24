@@ -22,9 +22,31 @@
 import { fileURLToPath } from 'node:url';
 
 export const UPSTREAM_REPO = 'paperclipai/paperclip';
+// Default branch of UPSTREAM_REPO. If upstream ever renames master→main the
+// compare API would 404 for every commit and the exemption would silently
+// fail closed on each sync — update this constant alongside that rename.
+export const UPSTREAM_DEFAULT_BRANCH = 'master';
+// A weekly upstream sync can carry 100+ trailer-bearing commits; firing one
+// compare request per commit all at once risks GitHub secondary rate limits
+// (which fail closed and collapse the exemption), so lookups run in a small
+// pool instead.
+export const ANCESTOR_LOOKUP_CONCURRENCY = 5;
 
 export function isManualSyncBranch(branch) {
   return typeof branch === 'string' && branch.startsWith('manual-sync/');
+}
+
+async function mapWithConcurrency(items, limit, fn) {
+  const results = new Array(items.length);
+  let next = 0;
+  const workers = Array.from({ length: Math.max(1, Math.min(limit, items.length)) }, async () => {
+    while (next < items.length) {
+      const index = next++;
+      results[index] = await fn(items[index], index);
+    }
+  });
+  await Promise.all(workers);
+  return results;
 }
 
 /**
@@ -35,8 +57,9 @@ export function createUpstreamAncestorChecker(fetchFromGitHub, token, upstreamRe
   return async sha => {
     if (!/^[0-9a-f]{7,40}$/i.test(sha ?? '')) return false;
     try {
+      // per_page=1: only `status` is read, so skip the commit-list payload.
       const comparison = await fetchFromGitHub(
-        `/repos/${upstreamRepo}/compare/master...${sha}`,
+        `/repos/${upstreamRepo}/compare/${UPSTREAM_DEFAULT_BRANCH}...${sha}?per_page=1`,
         token
       );
       // "identical"/"behind" ⇒ sha is reachable from upstream master, i.e.
@@ -112,7 +135,17 @@ export async function checkAiAttribution(commits, expectedCommitCount = commits.
   });
 
   if (violations.length > 0 && isManualSyncBranch(branch) && typeof isUpstreamAncestor === 'function') {
-    const inherited = await Promise.all(violations.map(v => isUpstreamAncestor(v.sha)));
+    const inherited = await mapWithConcurrency(
+      violations,
+      ANCESTOR_LOOKUP_CONCURRENCY,
+      async violation => {
+        try {
+          return await isUpstreamAncestor(violation.sha);
+        } catch {
+          return false; // unverifiable commits stay flagged (fail closed)
+        }
+      }
+    );
     violations = violations.filter((_, index) => !inherited[index]);
   }
 
