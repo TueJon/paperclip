@@ -58,7 +58,10 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       runId,
       target: null,
       cwd,
-      env: runtimeEnv,
+      // Match runChildProcess's boundary exactly: only explicitly constructed
+      // run env may carry PAPERCLIP_* values. The child-process helper adds
+      // sanitized inherited non-Paperclip env itself.
+      env,
       expectedAgentId: agent.id,
       onLog,
     });
