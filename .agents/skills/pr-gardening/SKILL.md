@@ -58,7 +58,7 @@ For every candidate, the script re-fetches the current head SHA and records:
 
 - open/draft state and mergeability/conflicts;
 - `statusCheckRollup` check-run and legacy status inventory;
-- a completed Greptile check-run on the exact head, clean only for `success` or `neutral`;
+- a completed Greptile check-run on the exact head, clean only for `success` or `neutral` — enforced when the current head or historical Greptile-authored PR activity shows the integration is installed, or when the repo requires it (org policy list or a Greptile required status check on the base branch); absent-and-not-required Greptile is reported, not blocking;
 - `reviewDecision`;
 - commits behind the base branch.
 
@@ -154,8 +154,8 @@ node .agents/skills/pr-gardening/scripts/render-report.mjs \
 The report groups open PRs by confidence:
 
 - **High:** current-head checks green, no conflicts, Greptile clean, base fresh, originating issue terminal.
-- **Medium:** otherwise green but base stale, review not complete, or originating issue active.
-- **Low:** failing/pending checks, missing Greptile, draft/just-fixed-unverified state, or no identifiable origin.
+- **Medium:** otherwise green but base stale, review not complete, originating issue active, or Greptile unavailable-but-not-required (relying on CI + independent review, no AI-review signal).
+- **Low:** failing/pending checks, required-but-missing/not-clean Greptile, draft/just-fixed-unverified state, or no identifiable origin.
 
 Upload `candidates.json`, `readiness.json`, and `gardening-report.md` to the gardening issue, create/update the `gardening-report` issue document with the Markdown body, and leave a summary comment linking the artifacts. The report is the deliverable; it is never authorization to merge.
 

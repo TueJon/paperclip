@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { confidenceFor, readinessVerdict } from "./check-readiness.mjs";
+import { confidenceFor, hasGreptileReviewEvidence, isGreptileRequired, readinessVerdict } from "./check-readiness.mjs";
 import { findCandidates } from "./find-candidates.mjs";
 import { chooseOriginatingIssue, extractPullRequestNumber, isMissingPullRequestError, normalizeCheck } from "./lib.mjs";
 import { renderReport } from "./render-report.mjs";
@@ -109,16 +109,60 @@ test("normalizes check runs and status contexts", () => {
   assert.equal(normalizeCheck({ __typename: "StatusContext", context: "legacy", state: "FAILURE" }).green, false);
 });
 
-test("drafts are report-only and missing Greptile blocks normal PRs", () => {
+test("drafts are report-only and missing Greptile blocks only when repo-required", () => {
   const base = {
     pullRequest: { state: "OPEN", isDraft: false, mergeable: "MERGEABLE", reviewDecision: "APPROVED" },
     checks: { checks: [{}], pending: [], failing: [] },
-    greptile: { present: false, pending: false, clean: false },
+    greptile: { present: false, required: true, pending: false, clean: false },
     behindBy: 0,
     originatingIssue: { status: "done", identifier: "PAP-1" },
   };
-  assert.equal(readinessVerdict(base).verdict, "needs_gardening");
+  // Repo requires Greptile -> a missing Greptile check blocks readiness.
+  const required = readinessVerdict(base);
+  assert.equal(required.verdict, "needs_gardening");
+  assert.ok(required.reasons.some((entry) => entry.code === "greptile_missing" && entry.severity === "blocking"));
   assert.equal(readinessVerdict({ ...base, pullRequest: { ...base.pullRequest, isDraft: true } }).verdict, "report_only");
+});
+
+test("Greptile unavailable-but-not-required does not block; relies on CI", () => {
+  const base = {
+    pullRequest: { state: "OPEN", isDraft: false, mergeable: "MERGEABLE", reviewDecision: "APPROVED" },
+    checks: { checks: [{}], pending: [], failing: [] },
+    greptile: { present: false, required: false, pending: false, clean: false },
+    behindBy: 0,
+    originatingIssue: { status: "done", identifier: "PAP-1" },
+  };
+  const result = readinessVerdict(base);
+  // No blocking reason is emitted for an absent-and-not-required Greptile.
+  assert.equal(result.verdict, "ready");
+  const greptileReason = result.reasons.find((entry) => entry.code.startsWith("greptile"));
+  assert.equal(greptileReason.code, "greptile_unavailable");
+  assert.equal(greptileReason.severity, "reporting");
+  assert.ok(!result.reasons.some((entry) => entry.code === "greptile_missing"));
+  // Confidence is capped at medium: green CI, but no independent AI-review signal.
+  assert.equal(confidenceFor({ ...result, verdict: "ready" }), "medium");
+});
+
+test("historical Greptile evidence keeps exact-head freshness blocking", () => {
+  assert.equal(hasGreptileReviewEvidence({ reviews: [{ author: { login: "greptile-apps[bot]" } }] }), true);
+  assert.equal(hasGreptileReviewEvidence({ comments: [{ author: { login: "human-reviewer" } }] }), false);
+
+  const result = readinessVerdict({
+    pullRequest: { state: "OPEN", isDraft: false, mergeable: "MERGEABLE", reviewDecision: "APPROVED" },
+    checks: { checks: [{}], pending: [], failing: [] },
+    greptile: { present: false, installed: true, required: false, pending: false, clean: false },
+    behindBy: 0,
+    originatingIssue: { status: "done", identifier: "PAP-1" },
+  });
+  assert.equal(result.verdict, "needs_gardening");
+  assert.ok(result.reasons.some((entry) => entry.code === "greptile_missing" && entry.severity === "blocking"));
+});
+
+test("isGreptileRequired keys off org policy list and branch-protection contexts", () => {
+  assert.equal(isGreptileRequired({ repository: "paperclipai/paperclip", requiredContexts: [] }), true);
+  assert.equal(isGreptileRequired({ repository: "TueJon/paperclip", requiredContexts: [] }), false);
+  assert.equal(isGreptileRequired({ repository: "TueJon/paperclip", requiredContexts: ["ci", "greptile"] }), true);
+  assert.equal(isGreptileRequired({ repository: "TueJon/paperclip", requiredContexts: ["ci", "build"] }), false);
 });
 
 test("unresolved nullable mergeability is reported instead of crashing", () => {
