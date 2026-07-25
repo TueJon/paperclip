@@ -89,6 +89,34 @@ describe("redaction", () => {
     expect(result).not.toContain(jwt);
   });
 
+  it("redacts credential-bearing prose and URL passwords while preserving context", () => {
+    const input = [
+      "Keep the useful rollout context.",
+      "Password: synthetic-password-value",
+      "**Access token:** synthetic-token-value",
+      "API key: synthetic-api-key-value",
+      "Credential is synthetic-credential-value",
+      "Private key = synthetic-private-key-value",
+      "Connect at https://synthetic-user:synthetic-url-password@example.invalid/path.",
+    ].join("\n");
+
+    const result = redactSensitiveText(input);
+
+    expect(result).toContain("Keep the useful rollout context.");
+    expect(result).toContain(`Password: ${REDACTED_EVENT_VALUE}`);
+    expect(result).toContain(`**Access token:** ${REDACTED_EVENT_VALUE}`);
+    expect(result).toContain(`API key: ${REDACTED_EVENT_VALUE}`);
+    expect(result).toContain(`Credential is ${REDACTED_EVENT_VALUE}`);
+    expect(result).toContain(`Private key = ${REDACTED_EVENT_VALUE}`);
+    expect(result).toContain(`https://synthetic-user:${REDACTED_EVENT_VALUE}@example.invalid/path.`);
+    expect(result).not.toContain("synthetic-password-value");
+    expect(result).not.toContain("synthetic-token-value");
+    expect(result).not.toContain("synthetic-api-key-value");
+    expect(result).not.toContain("synthetic-credential-value");
+    expect(result).not.toContain("synthetic-private-key-value");
+    expect(result).not.toContain("synthetic-url-password");
+  });
+
   it("redacts inline secrets from command metadata without hiding safe command text", () => {
     const input = {
       command: "custom-acp --token ghp_example_secret env OPENAI_API_KEY=sk-live-example custom-acp",
