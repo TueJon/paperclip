@@ -4,6 +4,10 @@
 // instrumentationReady before opening DB connections or constructing the
 // HTTP server, so trace coverage does not depend on incidental timing.
 import { instrumentationReady, shutdownInstrumentation } from "./instrumentation.js";
+import {
+  claimShutdownSignals,
+  drainBeforeStoppingEmbeddedPostgres,
+} from "./shutdown-signals.js";
 import { existsSync, readFileSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
 import { resolve } from "node:path";
@@ -1229,26 +1233,30 @@ export async function startServer(): Promise<StartedServer> {
         await telemetryClient.flush();
       }
 
-      if (!skipHeartbeatDrain && drainHeartbeatRunsForShutdown) {
-        try {
-          const drain = await drainHeartbeatRunsForShutdown(signal);
-          logger.info({ signal, drain }, "graceful heartbeat run drain complete");
-        } catch (err) {
-          logger.error({ err, signal }, "graceful heartbeat run drain failed");
-        }
-      }
-
       const appShutdown = (app as { locals?: { paperclipShutdown?: () => void } }).locals?.paperclipShutdown;
-      appShutdown?.();
-
-      if (embeddedPostgres && embeddedPostgresStartedByThisProcess) {
-        logger.info({ signal }, "Stopping embedded PostgreSQL");
-        try {
-          await embeddedPostgres?.stop();
-        } catch (err) {
+      await drainBeforeStoppingEmbeddedPostgres({
+        signal,
+        drainRunningRunsForShutdown: skipHeartbeatDrain
+          ? undefined
+          : (drainHeartbeatRunsForShutdown ?? undefined),
+        onDrainComplete: (drain) => {
+          logger.info({ signal, drain }, "graceful heartbeat run drain complete");
+        },
+        onDrainError: (err) => {
+          logger.error({ err, signal }, "graceful heartbeat run drain failed");
+        },
+        shutdownApplication: appShutdown,
+        stopEmbeddedPostgres:
+          embeddedPostgres && embeddedPostgresStartedByThisProcess
+            ? async () => {
+                logger.info({ signal }, "Stopping embedded PostgreSQL");
+                await embeddedPostgres.stop();
+              }
+            : undefined,
+        onEmbeddedPostgresStopError: (err) => {
           logger.error({ err }, "Failed to stop embedded PostgreSQL cleanly");
-        }
-      }
+        },
+      });
 
       // Flush buffered OTel spans before the process goes away; without this
       // await the exporter's final batch is dropped on exit.
@@ -1256,6 +1264,18 @@ export async function startServer(): Promise<StartedServer> {
 
       process.exit(0);
     };
+
+    // embedded-postgres (via async-exit-hook) installs SIGTERM/SIGINT
+    // listeners at module load that stop the clusters while the graceful drain
+    // is still querying. The server owns that lifecycle explicitly above, so
+    // claim the signals before registering its shutdown handlers.
+    const removedSignalListeners = claimShutdownSignals();
+    if (removedSignalListeners > 0) {
+      logger.info(
+        { removedSignalListeners },
+        "removed foreign shutdown signal listeners before registering graceful shutdown",
+      );
+    }
 
     process.once("SIGINT", () => {
       void shutdown("SIGINT");
