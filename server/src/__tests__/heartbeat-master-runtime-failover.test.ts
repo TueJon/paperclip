@@ -4,6 +4,7 @@ import {
   coerceMasterRuntimeFallbackConfig,
   computeMasterRuntimeAllLimitedRetryDelayMs,
   computeMasterRuntimeAllLimitedRetryPlan,
+  hardMasterRuntimeLimitForResult,
   isHardMasterRuntimeLimitResult,
   normalizeMasterRuntimeFailoverSettings,
   resolveMasterRuntimeAdapter,
@@ -131,6 +132,38 @@ describe("master runtime failover", () => {
       errorMessage: "temporary service unavailable",
       errorFamily: "transient_upstream",
     })).toBe(false);
+
+    expect(isHardMasterRuntimeLimitResult("codex_local", {
+      exitCode: 1,
+      signal: null,
+      timedOut: false,
+      errorCode: "provider_quota",
+      errorFamily: "provider_quota",
+      errorMessage: "stream disconnected before completion",
+      retryNotBefore: "2026-06-06T03:31:00.000Z",
+    })).toBe(false);
+  });
+
+  it("attributes forwarded provider limit messages to the provider that emitted them", () => {
+    expect(hardMasterRuntimeLimitForResult("codex_local", {
+      exitCode: 1,
+      signal: null,
+      timedOut: false,
+      errorCode: "provider_quota",
+      errorFamily: "provider_quota",
+      errorMessage: "Claude run failed: subtype=success: You've hit your session limit; resets 4:30pm (UTC)",
+      retryNotBefore: "2026-06-06T03:31:00.000Z",
+    })).toBe("claude");
+
+    expect(hardMasterRuntimeLimitForResult("claude_local", {
+      exitCode: 1,
+      signal: null,
+      timedOut: false,
+      errorCode: "provider_quota",
+      errorFamily: "provider_quota",
+      errorMessage: "Codex run failed: You've hit your usage limit for GPT-5.6; try again later.",
+      retryNotBefore: "2026-06-06T03:31:00.000Z",
+    })).toBe("codex");
   });
 
   it("clears stale active runtime when auto mode has no future limited windows", () => {
