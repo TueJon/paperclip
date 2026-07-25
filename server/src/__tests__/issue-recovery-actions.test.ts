@@ -1298,7 +1298,7 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     expect(recoveryIssues[0]?.status).toBe("in_review");
   });
 
-  it("reconciles unchanged failed recovery work once and resets after a durable recovery disposition", async () => {
+  it("serializes concurrent failed recovery reconciliation and refreshes only for a newer failed run", async () => {
     const { companyId, managerId, sourceIssueId, prefix } = await seedCompany();
     const recoveryIssueId = randomUUID();
     const firstRunId = randomUUID();
@@ -1331,14 +1331,16 @@ describeEmbeddedPostgres("issue recovery actions", () => {
         retryReason: "issue_continuation_needed",
       },
     });
-    const recovery = recoveryService(db, { enqueueWakeup: vi.fn(async () => null) });
+    const reconcile = () => recoveryService(db, {
+      enqueueWakeup: vi.fn(async () => null),
+    }).reconcileStrandedAssignedIssues();
 
-    const first = await recovery.reconcileStrandedAssignedIssues();
-    const second = await recovery.reconcileStrandedAssignedIssues();
+    const firstPasses = await Promise.all(
+      Array.from({ length: 8 }, reconcile),
+    );
 
-    expect(first).toMatchObject({ escalated: 1, issueIds: [recoveryIssueId] });
-    expect(second).toMatchObject({ escalated: 0 });
-    expect(second.issueIds).not.toContain(recoveryIssueId);
+    expect(firstPasses.reduce((count, result) => count + result.escalated, 0)).toBe(1);
+    expect(firstPasses.filter((result) => result.issueIds.includes(recoveryIssueId))).toHaveLength(1);
     const [actionAfterSecond] = await db.select().from(issueRecoveryActions);
     expect(actionAfterSecond).toMatchObject({
       sourceIssueId: recoveryIssueId,
@@ -1364,9 +1366,12 @@ describeEmbeddedPostgres("issue recovery actions", () => {
       },
     });
 
-    const third = await recovery.reconcileStrandedAssignedIssues();
+    const newerPasses = await Promise.all(
+      Array.from({ length: 8 }, reconcile),
+    );
 
-    expect(third).toMatchObject({ escalated: 1, issueIds: [recoveryIssueId] });
+    expect(newerPasses.reduce((count, result) => count + result.escalated, 0)).toBe(1);
+    expect(newerPasses.filter((result) => result.issueIds.includes(recoveryIssueId))).toHaveLength(1);
     const [actionAfterThird] = await db.select().from(issueRecoveryActions);
     expect(actionAfterThird).toMatchObject({
       id: actionAfterSecond?.id,
