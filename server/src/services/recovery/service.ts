@@ -84,6 +84,7 @@ import {
   withRecoveryModelProfileHint,
 } from "./model-profile-hint.js";
 import { isAutomaticRecoverySuppressedByPauseHold } from "./pause-hold-guard.js";
+import { hasUnmanagedBackgroundTaskEvidence } from "../run-liveness.js";
 
 const EXECUTION_PATH_HEARTBEAT_RUN_STATUSES = ["queued", "running", "scheduled_retry"] as const;
 const UNSUCCESSFUL_HEARTBEAT_RUN_TERMINAL_STATUSES = ["interrupted", "failed", "cancelled", "timed_out"] as const;
@@ -2839,6 +2840,12 @@ export function recoveryService(db: Db, deps: { enqueueWakeup: RecoveryWakeup })
       missingDisposition: input.successfulRunHandoffEvidence?.missingDisposition ?? null,
       handoffAttempt: input.successfulRunHandoffEvidence?.handoffAttempt ?? null,
       maxHandoffAttempts: input.successfulRunHandoffEvidence?.maxHandoffAttempts ?? null,
+      // TWB-4997: the operator-facing "not a durable owner" explanation should reflect what the
+      // evidence actually shows, not just which cause fired -- a detached-process observation can
+      // surface on any stranded cause (e.g. successful_run_missing_state), not only "process_lost".
+      hasUnmanagedBackgroundTaskEvidence: hasUnmanagedBackgroundTaskEvidence(
+        parseObject(input.latestRun?.resultJson),
+      ),
       ...(workspaceValidation ? { workspaceValidation } : {}),
     };
   }

@@ -1539,11 +1539,86 @@ describeEmbeddedPostgres("issue recovery actions", () => {
 
     // TWB-4849: recovery-action observability fields (fixed policy reason,
     // computed next-retry) ride along on the same read model.
-    expect(typeof detail.body.activeRecoveryAction.evidenceOnlyReason).toBe("string");
-    expect(detail.body.activeRecoveryAction.evidenceOnlyReason.length).toBeGreaterThan(0);
+    // TWB-4986: this action's cause is a missing disposition, not a
+    // detached-process observation, so it carries no process-only evidence.
+    expect(detail.body.activeRecoveryAction.hasProcessOnlyEvidence).toBe(false);
     // This action's wake policy is "wake_owner", not the provider-quota
     // monitor-only wait, so there is no computed backoff to report.
     expect(detail.body.activeRecoveryAction.nextEligibleRetryAt).toBeNull();
+  });
+
+  it("marks a process_lost recovery action as carrying process-only evidence", async () => {
+    const { companyId, managerId, sourceIssueId } = await seedCompany();
+    const recoveryActionSvc = issueRecoveryActionService(db);
+    const action = await recoveryActionSvc.upsertSourceScoped({
+      companyId,
+      sourceIssueId,
+      kind: "stranded_assigned_issue",
+      ownerType: "agent",
+      ownerAgentId: managerId,
+      cause: "process_lost",
+      fingerprint: "process-lost:fingerprint",
+      evidence: { latestRunErrorCode: "process_lost" },
+      nextAction: "Retry the original assignee from durable progress.",
+      wakePolicy: { type: "wake_owner" },
+    });
+    const app = createApp();
+
+    const detail = await request(app).get(`/api/issues/${sourceIssueId}`).expect(200);
+    expect(detail.body.activeRecoveryAction).toMatchObject({
+      id: action.id,
+      hasProcessOnlyEvidence: true,
+    });
+  });
+
+  it("marks a successful_run_missing_state action as process-only when its evidence carries the unmanaged-background-task marker (TWB-4997)", async () => {
+    const { companyId, managerId, sourceIssueId } = await seedCompany();
+    const recoveryActionSvc = issueRecoveryActionService(db);
+    const action = await recoveryActionSvc.upsertSourceScoped({
+      companyId,
+      sourceIssueId,
+      kind: "missing_disposition",
+      ownerType: "agent",
+      ownerAgentId: managerId,
+      cause: "successful_run_missing_state",
+      fingerprint: "successful-run-missing-state:fingerprint",
+      // The gate used to be a `cause === "process_lost"` allowlist, which missed exactly the
+      // incident that motivated it: a detached host watcher observed under a different cause.
+      evidence: { hasUnmanagedBackgroundTaskEvidence: true },
+      nextAction: "Choose and record a valid issue disposition.",
+      wakePolicy: { type: "wake_owner" },
+    });
+    const app = createApp();
+
+    const detail = await request(app).get(`/api/issues/${sourceIssueId}`).expect(200);
+    expect(detail.body.activeRecoveryAction).toMatchObject({
+      id: action.id,
+      hasProcessOnlyEvidence: true,
+    });
+  });
+
+  it("does not mark a successful_run_missing_state action as process-only when its evidence has no unmanaged-background-task marker", async () => {
+    const { companyId, managerId, sourceIssueId } = await seedCompany();
+    const recoveryActionSvc = issueRecoveryActionService(db);
+    const action = await recoveryActionSvc.upsertSourceScoped({
+      companyId,
+      sourceIssueId,
+      kind: "missing_disposition",
+      ownerType: "agent",
+      ownerAgentId: managerId,
+      cause: "successful_run_missing_state",
+      fingerprint: "successful-run-missing-state:no-evidence:fingerprint",
+      evidence: { hasUnmanagedBackgroundTaskEvidence: false },
+      nextAction: "Choose and record a valid issue disposition.",
+      wakePolicy: { type: "wake_owner" },
+    });
+    const app = createApp();
+
+    const detail = await request(app).get(`/api/issues/${sourceIssueId}`).expect(200);
+    expect(detail.body.activeRecoveryAction).toMatchObject({
+      id: action.id,
+      hasProcessOnlyEvidence: false,
+    });
   });
 
   it("computes nextEligibleRetryAt from the provider-quota monitor backoff", async () => {

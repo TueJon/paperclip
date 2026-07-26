@@ -4497,7 +4497,7 @@ export function IssueChatThreadClassic({
                     resuming={resumeFromBacklogPending}
                   />
                   {livenessPrimitive && !(recoveryAction && livenessPrimitive.type === "recovery_action") ? (
-                    <IssueLivenessPrimitiveNotice primitive={livenessPrimitive} />
+                    <IssueLivenessPrimitiveNotice primitive={livenessPrimitive} issueStatus={issueStatus} />
                   ) : null}
                   {recoveryAction ? (
                     <IssueRecoveryActionCard

@@ -306,10 +306,23 @@ export type IssueWatchdogDiscoveryKind = (typeof ISSUE_WATCHDOG_DISCOVERY_KINDS)
 export const ISSUE_SURFACE_VISIBILITIES = ["default", "plugin_operation"] as const;
 export type IssueSurfaceVisibility = (typeof ISSUE_SURFACE_VISIBILITIES)[number];
 
+// Fixed product-contract explanation for why external-process evidence (a
+// PID, a log tail, a detached shell watcher) never counts as liveness on its
+// own. Lives in @paperclipai/shared (not the server) so the server can send
+// a boolean (`hasProcessOnlyEvidence`) instead of repeating this ~340-byte
+// string on every recovery action in every response -- the UI renders it
+// from this constant directly. See TWB-4753's plan document, "Product
+// contract".
+export const EXTERNAL_PROCESS_EVIDENCE_ONLY_REASON =
+  "A detached PID, log file, or shell watcher is evidence that work may be happening, not a durable Paperclip owner for the next check. " +
+  "Liveness requires an active routine execution, a persisted monitor/scheduled wake, a live run, a pending agent wake, a first-class blocker, " +
+  "or an execution participant -- not external-process observation alone.";
+
 // TWB-4849 (Phase 4A of TWB-4753): the durable Paperclip primitive that
 // currently satisfies liveness for an issue, if any. External-process
 // evidence (a detached PID, a log tail, a shell watcher) is never a member
-// of this set on its own -- see `evidenceOnlyReason` on IssueRecoveryAction.
+// of this set on its own -- see `hasProcessOnlyEvidence` on
+// IssueRecoveryAction.
 export const ISSUE_LIVENESS_PRIMITIVE_TYPES = [
   "routine",
   "monitor",

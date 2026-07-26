@@ -107,8 +107,7 @@ function buildAction(overrides: Partial<IssueRecoveryAction> = {}): IssueRecover
     createdAt: "2026-05-09T19:30:00.000Z",
     updatedAt: "2026-05-09T19:30:00.000Z",
     nextEligibleRetryAt: null,
-    evidenceOnlyReason:
-      "A recorded PID, log tail, or detached-process observation is evidence only — it never establishes liveness on its own.",
+    hasProcessOnlyEvidence: false,
     ...overrides,
   };
 }
@@ -159,27 +158,62 @@ describe("IssueRecoveryActionCard", () => {
   it("shows the evidence-only reason prominently so evidence is never read as ownership", () => {
     const node = render(
       <IssueRecoveryActionCard
-        action={buildAction({
-          evidenceOnlyReason: "A detached PID surviving on the host is evidence only, never liveness.",
-        })}
+        action={buildAction({ cause: "process_lost", hasProcessOnlyEvidence: true })}
       />,
     );
     const evidenceOnly = node.querySelector('[data-testid="recovery-evidence-only-reason"]');
     expect(evidenceOnly).not.toBeNull();
-    expect(evidenceOnly?.textContent).toContain(
-      "A detached PID surviving on the host is evidence only, never liveness.",
+    expect(evidenceOnly?.textContent).toContain("not a durable Paperclip owner for the next check");
+  });
+
+  it("omits the evidence-only reason when the action carries no process evidence", () => {
+    const node = render(
+      <IssueRecoveryActionCard action={buildAction({ hasProcessOnlyEvidence: false })} />,
     );
+    expect(node.querySelector('[data-testid="recovery-evidence-only-reason"]')).toBeNull();
   });
 
   it("shows the epoch/fingerprint and attempts consumed even at attempt 1", () => {
+    const fingerprint = "source_scoped_recovery:company-1:issue-1:workspace_validation_failed:epoch-abc123def456";
     const node = render(
-      <IssueRecoveryActionCard action={buildAction({ fingerprint: "epoch-abc123def456", attemptCount: 1, maxAttempts: 3 })} />,
+      <IssueRecoveryActionCard action={buildAction({ fingerprint, attemptCount: 1, maxAttempts: 3 })} />,
     );
-    const fingerprint = node.querySelector('[data-testid="recovery-fingerprint"]');
-    expect(fingerprint).not.toBeNull();
-    expect(fingerprint?.getAttribute("title")).toBe("epoch-abc123def456");
+    const fingerprintNode = node.querySelector('[data-testid="recovery-fingerprint"]');
+    expect(fingerprintNode).not.toBeNull();
+    expect(fingerprintNode?.getAttribute("title")).toBe(fingerprint);
+    // Rendered as a short hash of the whole fingerprint, not a prefix/suffix slice.
+    expect(fingerprintNode?.textContent).toMatch(/^…[0-9a-f]{8}$/);
+    expect(fingerprintNode?.textContent).not.toContain("source_sco");
     const attempt = node.querySelector('[data-testid="recovery-attempt-count"]');
     expect(attempt?.textContent).toContain("attempt 1 of 3");
+  });
+
+  it("distinguishes two epochs of a stranded_assigned_issue fallback fingerprint, which ends in the cause string not the epoch", () => {
+    // General fallback shape from buildIssueLivenessEpochFingerprint: `<issueId>:<epoch>:<cause>`.
+    // Every cause is longer than a 12-char tail slice, so a naive tail render collided on
+    // "signed_issue" for every card regardless of epoch (see TWB-4997).
+    const fingerprintEpoch1 =
+      "source_scoped_recovery:company-1:issue-1:stranded_assigned_issue:issue-1:1:stranded_assigned_issue";
+    const fingerprintEpoch2 =
+      "source_scoped_recovery:company-1:issue-1:stranded_assigned_issue:issue-1:2:stranded_assigned_issue";
+
+    const node1 = render(
+      <IssueRecoveryActionCard
+        action={buildAction({ cause: "stranded_assigned_issue", fingerprint: fingerprintEpoch1 })}
+      />,
+    );
+    const text1 = node1.querySelector('[data-testid="recovery-fingerprint"]')?.textContent;
+
+    const node2 = render(
+      <IssueRecoveryActionCard
+        action={buildAction({ cause: "stranded_assigned_issue", fingerprint: fingerprintEpoch2 })}
+      />,
+    );
+    const text2 = node2.querySelector('[data-testid="recovery-fingerprint"]')?.textContent;
+
+    expect(text1).toMatch(/^…[0-9a-f]{8}$/);
+    expect(text2).toMatch(/^…[0-9a-f]{8}$/);
+    expect(text1).not.toBe(text2);
   });
 
   it("shows an uncapped attempts label when maxAttempts is null", () => {

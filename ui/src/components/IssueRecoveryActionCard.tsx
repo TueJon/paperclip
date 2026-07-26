@@ -1,11 +1,12 @@
 import { useMemo, useState } from "react";
-import type {
-  Agent,
-  GitWorktreeBranchAncestryVerdict,
-  IssueRecoveryAction,
-  IssueRecoveryActionKind,
-  IssueRecoveryActionOutcome,
-  IssueRecoveryActionStatus,
+import {
+  EXTERNAL_PROCESS_EVIDENCE_ONLY_REASON,
+  type Agent,
+  type GitWorktreeBranchAncestryVerdict,
+  type IssueRecoveryAction,
+  type IssueRecoveryActionKind,
+  type IssueRecoveryActionOutcome,
+  type IssueRecoveryActionStatus,
 } from "@paperclipai/shared";
 import {
   Eye,
@@ -259,6 +260,24 @@ function asAncestryVerdict(value: unknown): GitWorktreeBranchAncestryVerdict | n
 function formatShortSha(sha: string | null): string | null {
   if (!sha) return null;
   return sha.length > 10 ? sha.slice(0, 10) : sha;
+}
+
+// Recovery fingerprints are structured strings (`source_scoped_recovery:<companyId>:<issueId>:
+// <cause>:<epoch>`), but the discriminating epoch is not reliably the last segment: the general
+// fallback fingerprint is `<issueId>:<livenessEpoch>:<causeCode>`, so it ends with the cause
+// string, and every cause is longer than a 12-char tail slice (e.g. every
+// "stranded_assigned_issue" card would render the same "signed_issue"). A leading-character
+// slice has the same collision problem the other way (every fingerprint shares the
+// `source_scoped_recovery:` prefix). Render a short deterministic hash of the whole string
+// instead, so any two distinct fingerprints (whichever segment actually differs) render
+// distinct labels.
+function formatFingerprintTail(fingerprint: string | null): string | null {
+  if (!fingerprint) return null;
+  let hash = 0;
+  for (let i = 0; i < fingerprint.length; i++) {
+    hash = (Math.imul(hash, 31) + fingerprint.charCodeAt(i)) | 0;
+  }
+  return `…${(hash >>> 0).toString(16).padStart(8, "0")}`;
 }
 
 /**
@@ -933,7 +952,7 @@ export function IssueRecoveryActionCard({
   // attempt 1 of N (or with no declared cap) — always show it, not just once retries pile up.
   const showAttempt = action.attemptCount >= 1;
   const nextRetryLabel = cardState === "resolved" ? null : formatTimeShort(action.nextEligibleRetryAt);
-  const shortFingerprint = action.fingerprint ? formatShortSha(action.fingerprint) : null;
+  const shortFingerprint = action.fingerprint ? formatFingerprintTail(action.fingerprint) : null;
   const showTimeoutInline = (() => {
     if (!action.timeoutAt) return false;
     try {
@@ -1043,13 +1062,13 @@ export function IssueRecoveryActionCard({
             ) : null}
           </div>
           <p className="mt-1 text-sm leading-6">{headline}</p>
-          {action.evidenceOnlyReason ? (
+          {action.hasProcessOnlyEvidence ? (
             <p
               data-testid="recovery-evidence-only-reason"
               className="mt-1.5 flex items-start gap-1.5 text-xs leading-5 text-muted-foreground"
             >
               <Eye className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden />
-              <span>{action.evidenceOnlyReason}</span>
+              <span>{EXTERNAL_PROCESS_EVIDENCE_ONLY_REASON}</span>
             </p>
           ) : null}
         </div>

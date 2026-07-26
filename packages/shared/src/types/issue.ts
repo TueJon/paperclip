@@ -538,11 +538,14 @@ export interface IssueRecoveryAction {
   // (e.g. a manual-repair or board-escalation wake policy, or a kind whose
   // retry timing isn't backoff-driven).
   nextEligibleRetryAt: Date | string | null;
-  // Why the evidence recorded on this action (a PID, a log tail, a detached
-  // process observation, ...) does not by itself establish liveness. Always
-  // present: this is a fixed product-contract explanation, not a situational
-  // computation. See TWB-4753's plan document, "Product contract".
-  evidenceOnlyReason: string;
+  // True when the evidence recorded on this action actually carries a PID,
+  // log tail, or other detached-process observation. Only those actions
+  // should render `EXTERNAL_PROCESS_EVIDENCE_ONLY_REASON` (imported from
+  // this package, not shipped as a per-action string) -- most recovery
+  // causes (workspace validation, missing disposition, configuration, ...)
+  // carry no process evidence at all, so the explanation doesn't apply. See
+  // TWB-4753's plan document, "Product contract".
+  hasProcessOnlyEvidence: boolean;
 }
 
 // TWB-4849 (Phase 4A of TWB-4753): which durable Paperclip primitive
