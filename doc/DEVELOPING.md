@@ -527,6 +527,25 @@ pnpm paperclipai worktree:make my-feature --start-point origin/main
 pnpm paperclipai worktree:make experiment --no-seed
 ```
 
+**`pnpm paperclipai worktree:list [--json]`** — List the git worktrees visible from this repo, whether each looks like a Paperclip worktree, and whether its metadata is `prunable` (the checkout it points at is gone).
+
+**`pnpm paperclipai worktree:prune [options]`** — Remove stale worktree *metadata only*: entries whose gitdir target no longer exists, typically expired `/tmp` run worktrees. Live worktrees, branches, and isolated instance data are never touched — use `worktree:cleanup` when you actually want to delete a worktree and its instance.
+
+| Option | Description |
+|---|---|
+| `--apply` | Prune the stale entries after previewing them (default: preview only) |
+| `--json` | Print JSON instead of text output |
+
+```sh
+pnpm paperclipai worktree:prune            # preview stale entries
+pnpm paperclipai worktree:prune --apply    # remove the stale metadata
+pnpm paperclipai worktree:prune --json     # machine-readable inventory for audits
+```
+
+Prefer this over raw `git worktree prune` so worktree maintenance stays on the supported CLI path.
+
+**`pnpm paperclipai worktree:cleanup <name> [options]`** — Safely remove a worktree, its branch, and its isolated instance data. Refuses to delete a branch with unpushed unique commits or a worktree with uncommitted changes unless `--force`.
+
 **`pnpm paperclipai worktree env [options]`** — Print shell exports for the current worktree-local Paperclip instance.
 
 | Option | Description |

@@ -35,6 +35,7 @@ import {
   worktreeInitCommand,
   worktreeMakeCommand,
   worktreeReseedCommand,
+  worktreePruneCommand,
 } from "../commands/worktree.js";
 import {
   buildWorktreeConfig,
@@ -1107,6 +1108,56 @@ describe("worktree helpers", () => {
       }),
     ).toBeNull();
   });
+
+  it("previews stale worktree metadata and only removes it with --apply", async () => {
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "paperclip-worktree-prune-"));
+    const repoRoot = path.join(tempRoot, "repo");
+    const stalePath = path.join(tempRoot, "repo-stale");
+    const livePath = path.join(tempRoot, "repo-live");
+    const originalCwd = process.cwd();
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+
+    try {
+      fs.mkdirSync(repoRoot, { recursive: true });
+      execFileSync("git", ["init"], { cwd: repoRoot, stdio: "ignore" });
+      execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: repoRoot, stdio: "ignore" });
+      execFileSync("git", ["config", "user.name", "Test User"], { cwd: repoRoot, stdio: "ignore" });
+      fs.writeFileSync(path.join(repoRoot, "README.md"), "# temp\n", "utf8");
+      execFileSync("git", ["add", "README.md"], { cwd: repoRoot, stdio: "ignore" });
+      execFileSync("git", ["commit", "-m", "Initial commit"], { cwd: repoRoot, stdio: "ignore" });
+
+      execFileSync("git", ["worktree", "add", "--detach", stalePath], { cwd: repoRoot, stdio: "ignore" });
+      execFileSync("git", ["worktree", "add", "--detach", livePath], { cwd: repoRoot, stdio: "ignore" });
+      // Simulate an expired run worktree: the checkout is gone but the metadata survives.
+      fs.rmSync(stalePath, { recursive: true, force: true });
+
+      process.chdir(repoRoot);
+
+      await worktreePruneCommand({ json: true });
+      const preview = JSON.parse(logSpy.mock.calls.at(-1)?.[0] as string);
+      expect(preview.applied).toBe(false);
+      expect(preview.prunable).toHaveLength(1);
+      expect(path.basename(preview.prunable[0].worktree)).toBe("repo-stale");
+      expect(fs.existsSync(path.join(repoRoot, ".git", "worktrees", "repo-stale"))).toBe(true);
+
+      await worktreePruneCommand({ json: true, apply: true });
+      const applied = JSON.parse(logSpy.mock.calls.at(-1)?.[0] as string);
+      expect(applied.applied).toBe(true);
+      expect(fs.existsSync(path.join(repoRoot, ".git", "worktrees", "repo-stale"))).toBe(false);
+      // The live worktree and its metadata are untouched.
+      expect(fs.existsSync(path.join(repoRoot, ".git", "worktrees", "repo-live"))).toBe(true);
+      expect(fs.existsSync(livePath)).toBe(true);
+
+      await worktreePruneCommand({ json: true, apply: true });
+      const rerun = JSON.parse(logSpy.mock.calls.at(-1)?.[0] as string);
+      expect(rerun.applied).toBe(false);
+      expect(rerun.prunable).toHaveLength(0);
+    } finally {
+      logSpy.mockRestore();
+      process.chdir(originalCwd);
+      fs.rmSync(tempRoot, { recursive: true, force: true });
+    }
+  }, 15_000);
 
   it("copies shared git hooks into a linked worktree git dir", () => {
     const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "paperclip-worktree-hooks-"));
