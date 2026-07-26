@@ -113,6 +113,11 @@ type WorktreeListOptions = {
   json?: boolean;
 };
 
+type WorktreePruneOptions = {
+  apply?: boolean;
+  json?: boolean;
+};
+
 type WorktreeMergeHistoryOptions = {
   from?: string;
   to?: string;
@@ -900,6 +905,7 @@ function resolveExistingGitWorktree(selector: string, cwd: string): MergeSourceC
       branchLabel: path.basename(directPath),
       hasPaperclipConfig: existsSync(path.resolve(directPath, ".paperclip", "config.json")),
       isCurrent: directPath === path.resolve(cwd),
+      prunable: null,
     };
   }
 
@@ -1622,6 +1628,7 @@ type GitWorktreeListEntry = {
   branch: string | null;
   bare: boolean;
   detached: boolean;
+  prunable: string | null;
 };
 
 type MergeSourceChoice = {
@@ -1630,6 +1637,7 @@ type MergeSourceChoice = {
   branchLabel: string;
   hasPaperclipConfig: boolean;
   isCurrent: boolean;
+  prunable: string | null;
 };
 
 type ResolvedWorktreeEndpoint = {
@@ -1669,12 +1677,15 @@ function parseGitWorktreeList(cwd: string): GitWorktreeListEntry[] {
       current.bare = true;
     } else if (line === "detached") {
       current.detached = true;
+    } else if (line === "prunable" || line.startsWith("prunable ")) {
+      current.prunable = nonEmpty(line.slice("prunable".length)) ?? "gitdir target is missing";
     } else if (line === "" && current.worktree) {
       entries.push({
         worktree: current.worktree,
         branch: current.branch ?? null,
         bare: current.bare ?? false,
         detached: current.detached ?? false,
+        prunable: current.prunable ?? null,
       });
       current = {};
     }
@@ -1685,6 +1696,7 @@ function parseGitWorktreeList(cwd: string): GitWorktreeListEntry[] {
       branch: current.branch ?? null,
       bare: current.bare ?? false,
       detached: current.detached ?? false,
+      prunable: current.prunable ?? null,
     });
   }
   return entries;
@@ -1701,6 +1713,7 @@ function toMergeSourceChoices(cwd: string): MergeSourceChoice[] {
       branchLabel,
       hasPaperclipConfig: existsSync(path.resolve(worktreePath, ".paperclip", "config.json")),
       isCurrent: worktreePath === currentCwd,
+      prunable: entry.prunable,
     };
   });
 }
@@ -2498,9 +2511,74 @@ export async function worktreeListCommand(opts: WorktreeListOptions): Promise<vo
     const flags = [
       choice.isCurrent ? "current" : null,
       choice.hasPaperclipConfig ? "paperclip" : "no-paperclip-config",
+      choice.prunable ? "prunable" : null,
     ].filter((value): value is string => value !== null);
     p.log.message(`${choice.branchLabel}  ${choice.worktree}  [${flags.join(", ")}]`);
   }
+}
+
+export async function worktreePruneCommand(opts: WorktreePruneOptions): Promise<void> {
+  const cwd = process.cwd();
+  const stale = parseGitWorktreeList(cwd).filter((entry) => entry.prunable !== null);
+
+  if (opts.json) {
+    console.log(
+      JSON.stringify(
+        {
+          applied: opts.apply === true && stale.length > 0,
+          prunable: stale.map((entry) => ({
+            worktree: entry.worktree,
+            branch: entry.branch,
+            reason: entry.prunable,
+          })),
+        },
+        null,
+        2,
+      ),
+    );
+    if (opts.apply === true && stale.length > 0) {
+      pruneStaleWorktreeMetadata(cwd);
+    }
+    return;
+  }
+
+  printPaperclipCliBanner();
+  p.intro(pc.bgCyan(pc.black(" paperclipai worktree:prune ")));
+
+  if (stale.length === 0) {
+    p.log.info("No prunable worktree entries — inventory is already clean.");
+    p.outro(pc.green("Nothing to prune."));
+    return;
+  }
+
+  for (const entry of stale) {
+    const branchLabel = entry.branch?.replace(/^refs\/heads\//, "") ?? "(detached)";
+    p.log.message(`${branchLabel}  ${entry.worktree}  [${entry.prunable}]`);
+  }
+
+  if (opts.apply !== true) {
+    p.log.info(`${stale.length} prunable entr${stale.length === 1 ? "y" : "ies"}. Re-run with --apply to remove them.`);
+    p.outro(pc.green("Preview only — nothing was changed."));
+    return;
+  }
+
+  const spinner = p.spinner();
+  spinner.start(`Pruning ${stale.length} stale worktree entr${stale.length === 1 ? "y" : "ies"}...`);
+  pruneStaleWorktreeMetadata(cwd);
+  const remaining = parseGitWorktreeList(cwd).filter((entry) => entry.prunable !== null);
+  spinner.stop(`Pruned ${stale.length - remaining.length} stale worktree entr${stale.length - remaining.length === 1 ? "y" : "ies"}.`);
+
+  if (remaining.length > 0) {
+    p.log.warning(`${remaining.length} entr${remaining.length === 1 ? "y" : "ies"} still prunable — inspect them manually.`);
+  }
+  p.outro(pc.green("Prune complete."));
+}
+
+function pruneStaleWorktreeMetadata(cwd: string): void {
+  execFileSync("git", ["worktree", "prune"], {
+    cwd,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
 }
 
 function resolveEndpointFromChoice(choice: MergeSourceChoice): ResolvedWorktreeEndpoint {
@@ -3324,6 +3402,13 @@ export function registerWorktreeCommands(program: Command): void {
     .description("List git worktrees visible from this repo and whether they look like Paperclip worktrees")
     .option("--json", "Print JSON instead of text output")
     .action(worktreeListCommand);
+
+  program
+    .command("worktree:prune")
+    .description("Remove stale git worktree metadata (entries whose gitdir target no longer exists); live worktrees, branches, and instance data are never touched")
+    .option("--apply", "Prune the stale entries after previewing them", false)
+    .option("--json", "Print JSON instead of text output")
+    .action(worktreePruneCommand);
 
   program
     .command("worktree:merge-history")
