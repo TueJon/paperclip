@@ -491,4 +491,110 @@ describeEmbeddedPostgres("stale issue execution lock routes", () => {
       executionRunId: replacementRunId,
     });
   });
+
+  // TWX-2355: a stalled routine-execution issue (lock cleared, still open) used
+  // to become permanently unmutable once the same routine fired again — the
+  // adoption write claimed the execution lock and collided with the current
+  // execution issue inside issues_open_routine_execution_uq, so PATCH, release
+  // and comments all 500'd for the only agent that could clean it up.
+  async function seedStalledAndCurrentRoutineExecutions() {
+    const seeded = await seedCompanyAgentAndRuns();
+    const routineId = randomUUID();
+    const stalledIssueId = randomUUID();
+    const currentIssueId = randomUUID();
+    const origin = {
+      originKind: "routine_execution",
+      originId: routineId,
+      originFingerprint: `routine:${routineId}`,
+    };
+
+    await db.insert(issues).values([
+      {
+        id: stalledIssueId,
+        companyId: seeded.companyId,
+        title: "Stalled routine execution",
+        status: "in_progress",
+        priority: "high",
+        assigneeAgentId: seeded.agentId,
+        checkoutRunId: null,
+        executionRunId: null,
+        ...origin,
+      },
+      {
+        id: currentIssueId,
+        companyId: seeded.companyId,
+        title: "Current routine execution",
+        status: "in_progress",
+        priority: "high",
+        assigneeAgentId: seeded.agentId,
+        checkoutRunId: seeded.currentRunId,
+        executionRunId: seeded.currentRunId,
+        executionAgentNameKey: "codexcoder",
+        executionLockedAt: new Date(),
+        ...origin,
+      },
+    ]);
+
+    return { ...seeded, stalledIssueId, currentIssueId };
+  }
+
+  it("lets the current run close a stalled sibling routine execution without claiming its execution lock", async () => {
+    const { companyId, agentId, currentRunId, stalledIssueId } =
+      await seedStalledAndCurrentRoutineExecutions();
+
+    const res = await request(createApp(agentActor(companyId, agentId, currentRunId)))
+      .patch(`/api/issues/${stalledIssueId}`)
+      .send({ status: "cancelled" });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+
+    const row = await db
+      .select({
+        status: issues.status,
+        checkoutRunId: issues.checkoutRunId,
+        executionRunId: issues.executionRunId,
+      })
+      .from(issues)
+      .where(eq(issues.id, stalledIssueId))
+      .then((rows) => rows[0]);
+    expect(row).toEqual({
+      status: "cancelled",
+      checkoutRunId: null,
+      executionRunId: null,
+    });
+  });
+
+  it("lets the current run release a stalled sibling routine execution", async () => {
+    const { companyId, agentId, currentRunId, currentIssueId, stalledIssueId } =
+      await seedStalledAndCurrentRoutineExecutions();
+
+    const res = await request(createApp(agentActor(companyId, agentId, currentRunId)))
+      .post(`/api/issues/${stalledIssueId}/release`)
+      .send();
+
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+
+    const rows = await db
+      .select({
+        id: issues.id,
+        status: issues.status,
+        checkoutRunId: issues.checkoutRunId,
+        executionRunId: issues.executionRunId,
+      })
+      .from(issues);
+    expect(rows.find((row) => row.id === stalledIssueId)).toEqual({
+      id: stalledIssueId,
+      status: "todo",
+      checkoutRunId: null,
+      executionRunId: null,
+    });
+    // The actor keeps its own execution lock — teardown of the stalled sibling
+    // must not steal or drop it.
+    expect(rows.find((row) => row.id === currentIssueId)).toEqual({
+      id: currentIssueId,
+      status: "in_progress",
+      checkoutRunId: currentRunId,
+      executionRunId: currentRunId,
+    });
+  });
 });

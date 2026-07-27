@@ -136,6 +136,7 @@ import {
   sanitizeRuntimeServiceBaseEnv,
 } from "./workspace-runtime.js";
 import { issueService } from "./issues.js";
+import { isOpenRoutineExecutionLockConflict } from "./routine-execution-lock.js";
 import { createToolGatewayService } from "./tool-gateway.js";
 import { toolAccessService } from "./tool-access.js";
 import { visibleIssueCondition } from "./issue-visibility.js";
@@ -11295,19 +11296,6 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
     }
 
     return claimed;
-  }
-
-  function isOpenRoutineExecutionLockConflict(error: unknown): boolean {
-    let current: unknown = error;
-    for (let depth = 0; current && typeof current === "object" && depth < 5; depth += 1) {
-      const candidate = current as { code?: string; constraint?: string; constraint_name?: string };
-      const constraint = candidate.constraint ?? candidate.constraint_name;
-      if (candidate.code === "23505" && constraint === "issues_open_routine_execution_uq") {
-        return true;
-      }
-      current = (current as { cause?: unknown }).cause;
-    }
-    return false;
   }
 
   async function cancelClaimedRunForDuplicateRoutineExecution(
