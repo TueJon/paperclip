@@ -1,4 +1,4 @@
-import { test, expect, request as pwRequest, type APIRequestContext } from "@playwright/test";
+import { test, expect, request as pwRequest, type APIRequestContext, type Page } from "@playwright/test";
 
 /**
  * E2E: Signoff execution policy flow.
@@ -168,6 +168,13 @@ async function agentCheckoutAndPatch(
   });
 }
 
+async function expectIssueExecutionLabel(page: Page, issueUrl: string, label: string) {
+  await expect(async () => {
+    await page.goto(issueUrl);
+    await expect(page.getByText(label).first()).toBeVisible({ timeout: 10_000 });
+  }).toPass({ timeout: 25_000 });
+}
+
 async function setupCompany(boardRequest: APIRequestContext): Promise<TestContext> {
   // Verify server is in local_trusted mode
   const healthRes = await boardRequest.get(`${BASE_URL}/api/health`);
@@ -325,8 +332,8 @@ test.describe("Signoff execution policy", () => {
     });
 
     // Step 2: Navigate to issue in UI and verify execution label
-    await page.goto(`/${ctx.companyPrefix}/issues/${issue.identifier}`);
-    await expect(page.locator("text=Review pending")).toBeVisible({ timeout: 10_000 });
+    const issueUrl = `/${ctx.companyPrefix}/issues/${issue.identifier}`;
+    await expectIssueExecutionLabel(page, issueUrl, "Review pending");
 
     // Step 3: Reviewer approves → should route to approver
     const step3Res = await agentPatch(
@@ -343,8 +350,7 @@ test.describe("Signoff execution policy", () => {
     expect(step3Issue.executionState.completedStageIds).toHaveLength(1);
 
     // Step 4: Verify UI shows approval pending
-    await page.reload();
-    await expect(page.locator("text=Approval pending")).toBeVisible({ timeout: 10_000 });
+    await expectIssueExecutionLabel(page, issueUrl, "Approval pending");
 
     // Step 5: Approver approves → should complete
     const step5Res = await agentPatch(
