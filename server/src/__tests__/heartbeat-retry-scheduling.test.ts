@@ -568,6 +568,30 @@ describeEmbeddedPostgres("heartbeat bounded retry scheduling", () => {
     expect(newRetry.run.agentId).toBe(newAgentId);
   });
 
+  it("does not reuse a cooldown retry after the issue reaches a terminal state", async () => {
+    const { issueId, runId, now } = await seedMaxTurnFixture();
+    const retryOptions = {
+      now,
+      retryReason: MASTER_RUNTIME_FAILOVER_DEFERRED_RETRY_REASON,
+      wakeReason: MASTER_RUNTIME_FAILOVER_DEFERRED_RETRY_REASON,
+      maxAttempts: 6,
+      delayMs: 1_000,
+    };
+    const first = await heartbeat.scheduleBoundedRetry(runId, retryOptions);
+    expect(first.outcome).toBe("scheduled");
+    await db
+      .update(issues)
+      .set({ status: "done", updatedAt: now })
+      .where(eq(issues.id, issueId));
+
+    const duplicate = await heartbeat.scheduleBoundedRetry(runId, retryOptions);
+
+    expect(duplicate).toMatchObject({
+      outcome: "not_scheduled",
+      errorCode: "issue_terminal_status",
+    });
+  });
+
   it.each(
     [
       MASTER_RUNTIME_ALL_LIMITED_RETRY_REASON,

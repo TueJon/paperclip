@@ -9,6 +9,7 @@ import {
   isHardMasterRuntimeLimitResult,
   normalizeMasterRuntimeFailoverSettings,
   readAgentMasterRuntimeFailoverPolicy,
+  resolveAgentMasterRuntimeFailoverPolicy,
   resolveMasterRuntimeAdapter,
 } from "../services/heartbeat.js";
 
@@ -104,7 +105,19 @@ describe("master runtime failover", () => {
     })).toBe("defer");
     expect(readAgentMasterRuntimeFailoverPolicy({
       masterRuntimeFailover: { policy: "unknown" },
-    })).toBe("allow");
+    })).toBe("defer");
+    expect(resolveAgentMasterRuntimeFailoverPolicy({
+      masterRuntimeFailover: { policy: "Defer" },
+    })).toEqual({
+      policy: "defer",
+      invalidPolicy: true,
+    });
+    expect(resolveAgentMasterRuntimeFailoverPolicy({
+      masterRuntimeFailover: {},
+    })).toEqual({
+      policy: "allow",
+      invalidPolicy: false,
+    });
   });
 
   it("detects hard usage limits even without transient_upstream classification", () => {
@@ -312,7 +325,7 @@ describe("master runtime failover", () => {
       });
     });
 
-    it("uses an attempt-preserving policy recheck when source availability is unknown", () => {
+    it("caps policy rechecks when source availability is unknown", () => {
       expect(computeMasterRuntimeDeferredRetryPlan(
         settings({
           mode: "force_codex",

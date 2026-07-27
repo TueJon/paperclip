@@ -380,7 +380,7 @@ describeEmbeddedPostgres("heartbeat master runtime failover execution", () => {
     });
   }, 15_000);
 
-  it("refuses a forced cross-runtime switch without consuming the retry budget", async () => {
+  it("fails closed on an invalid policy during a forced cross-runtime switch", async () => {
     const companyId = randomUUID();
     const agentId = randomUUID();
 
@@ -403,7 +403,7 @@ describeEmbeddedPostgres("heartbeat master runtime failover execution", () => {
       },
       runtimeConfig: {
         masterRuntimeFailover: {
-          policy: "defer",
+          policy: "Defer",
         },
       },
       permissions: {},
@@ -447,15 +447,123 @@ describeEmbeddedPostgres("heartbeat master runtime failover execution", () => {
       expect(retry).toMatchObject({
         status: "scheduled_retry",
         reason: MASTER_RUNTIME_FAILOVER_DEFERRED_RETRY_REASON,
-        attempt: 0,
+        attempt: 1,
       });
       expect(retry?.scheduledAt?.getTime()).toBeGreaterThan(
         beforeWake + 6 * 60 * 60 * 1_000,
       );
     }, { timeout: 5_000 });
 
+    const events = await db
+      .select({ message: heartbeatRunEvents.message })
+      .from(heartbeatRunEvents)
+      .where(eq(heartbeatRunEvents.runId, run!.id));
+    expect(events).toContainEqual({
+      message:
+        "Invalid agent master-runtime failover policy was coerced to defer; only allow or defer are accepted",
+    });
     expect(adapterExecute).not.toHaveBeenCalled();
   }, 15_000);
+
+  it("parks a forced cross-runtime deferral after bounded policy checks", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const issueId = randomUUID();
+    const runId = randomUUID();
+    const now = new Date();
+
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Paperclip",
+      issuePrefix: `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+      requireBoardApprovalForNewAgents: false,
+      defaultResponsibleUserId: "responsible-user",
+    });
+    await db.insert(agents).values({
+      id: agentId,
+      companyId,
+      name: "HostOps",
+      role: "engineer",
+      status: "idle",
+      adapterType: "claude_local",
+      adapterConfig: {},
+      runtimeConfig: {
+        masterRuntimeFailover: {
+          policy: "defer",
+        },
+      },
+      permissions: {},
+    });
+    await db.insert(heartbeatRuns).values({
+      id: runId,
+      companyId,
+      agentId,
+      invocationSource: "automation",
+      triggerDetail: "system",
+      status: "queued",
+      responsibleUserId: "responsible-user",
+      scheduledRetryAttempt: 6,
+      scheduledRetryReason: MASTER_RUNTIME_FAILOVER_DEFERRED_RETRY_REASON,
+      contextSnapshot: {
+        issueId,
+        wakeReason: MASTER_RUNTIME_FAILOVER_DEFERRED_RETRY_REASON,
+      },
+      updatedAt: now,
+      createdAt: now,
+    });
+    await db.insert(issues).values({
+      id: issueId,
+      companyId,
+      title: "Wait for the host-capable runtime",
+      status: "in_progress",
+      priority: "medium",
+      responsibleUserId: "responsible-user",
+      assigneeAgentId: agentId,
+      executionRunId: runId,
+      executionAgentNameKey: "hostops",
+      executionLockedAt: now,
+    });
+    await instanceSettingsService(db).updateExperimental({
+      masterRuntimeFailover: {
+        ...DEFAULT_MASTER_RUNTIME_FAILOVER,
+        mode: "force_codex",
+        activeRuntime: "codex",
+      },
+    });
+
+    const heartbeat = heartbeatService(db);
+    await heartbeat.resumeQueuedRuns();
+    await vi.waitFor(async () => {
+      expect(await heartbeat.getRun(runId)).toMatchObject({
+        status: "failed",
+        errorCode: "master_runtime_failover_deferred",
+      });
+      const issue = await db
+        .select({ status: issues.status, executionRunId: issues.executionRunId })
+        .from(issues)
+        .where(eq(issues.id, issueId))
+        .then((rows) => rows[0] ?? null);
+      expect(issue).toEqual({
+        status: "blocked",
+        executionRunId: null,
+      });
+    }, { timeout: 5_000 });
+
+    const retries = await db
+      .select({ id: heartbeatRuns.id })
+      .from(heartbeatRuns)
+      .where(eq(heartbeatRuns.retryOfRunId, runId));
+    expect(retries).toHaveLength(0);
+    const comments = await db
+      .select({ body: issueComments.body })
+      .from(issueComments)
+      .where(eq(issueComments.issueId, issueId));
+    expect(comments).toHaveLength(1);
+    expect(comments[0]?.body).toContain(
+      "unset force mode or set the agent policy to allow",
+    );
+    expect(adapterExecute).not.toHaveBeenCalled();
+  }, 20_000);
 
   it("uses target profile defaults while preserving disabled agent profile policy during failover", async () => {
     const companyId = randomUUID();

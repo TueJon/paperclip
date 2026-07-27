@@ -114,8 +114,8 @@ pnpm paperclipai runtime force-claude --clear-limits
 4. Wake one non-critical agent configured with `policy: "defer"`. Confirm the
    fallback adapter is not invoked, the run ends with
    `master_runtime_failover_deferred`, and a `scheduled_retry` is created for
-   a six-hour policy recheck. Forced mode has no expiry, so these rechecks
-   preserve the retry attempt and do not exhaust into a blocked issue.
+   a six-hour policy recheck. Forced mode has no expiry, so Paperclip performs
+   at most six checks before blocking the issue with an operator-facing action.
 
 ## Notes
 
@@ -127,9 +127,11 @@ pnpm paperclipai runtime force-claude --clear-limits
 - Per-agent `policy: "defer"` also applies to a forced cross-runtime switch.
   This is intentional: an incident-response override must not silently discard
   an agent's declared execution-capability boundary. Paperclip refuses the run
-  with an operator-facing error and rechecks the policy every six hours without
-  consuming the retry budget. Returning to automatic mode or otherwise waking
-  the agent re-evaluates the current policy immediately.
+  with an operator-facing error and rechecks the policy every six hours. After
+  six checks, it blocks the issue and names the two recovery actions: unset
+  forced mode or explicitly set the agent policy to `allow`. Returning to
+  automatic mode or otherwise waking the agent re-evaluates the current policy
+  immediately.
 - Automatic mode still keeps the old rate-limit failover behavior:
   `claude_local` fails over to `codex_local` when Claude is limited, and vice
   versa. If both master runtimes are marked limited, Paperclip blocks the issue
