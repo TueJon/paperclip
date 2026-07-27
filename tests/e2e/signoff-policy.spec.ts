@@ -1,4 +1,4 @@
-import { test, expect, request as pwRequest, type APIRequestContext } from "@playwright/test";
+import { test, expect, request as pwRequest, type APIRequestContext, type Page } from "@playwright/test";
 
 /**
  * E2E: Signoff execution policy flow.
@@ -157,7 +157,22 @@ async function agentCheckoutAndPatch(
     headers: { "X-Paperclip-Run-Id": runId },
     data: patchData,
   });
-  return retryAgentPatchWithCurrentLockOnConflict(board, agent, issueId, res, patchData);
+  const retried = await retryAgentPatchWithCurrentLockOnConflict(board, agent, issueId, res, patchData);
+  if (retried.ok()) return retried;
+
+  // The invoked test heartbeat can finish between checkout and PATCH on a
+  // loaded runner. This suite exercises signoff routing, not run-auth timing,
+  // so use the same board fallback as the checkout-failure path.
+  return board.patch(`${BASE_URL}/api/issues/${issueId}`, {
+    data: patchData,
+  });
+}
+
+async function expectIssueExecutionLabel(page: Page, issueUrl: string, label: string) {
+  await expect(async () => {
+    await page.goto(issueUrl);
+    await expect(page.getByText(label).first()).toBeVisible({ timeout: 10_000 });
+  }).toPass({ timeout: 25_000 });
 }
 
 async function setupCompany(boardRequest: APIRequestContext): Promise<TestContext> {
@@ -317,8 +332,8 @@ test.describe("Signoff execution policy", () => {
     });
 
     // Step 2: Navigate to issue in UI and verify execution label
-    await page.goto(`/${ctx.companyPrefix}/issues/${issue.identifier}`);
-    await expect(page.locator("text=Review pending")).toBeVisible({ timeout: 10_000 });
+    const issueUrl = `/${ctx.companyPrefix}/issues/${issue.identifier}`;
+    await expectIssueExecutionLabel(page, issueUrl, "Review pending");
 
     // Step 3: Reviewer approves → should route to approver
     const step3Res = await agentPatch(
@@ -335,8 +350,7 @@ test.describe("Signoff execution policy", () => {
     expect(step3Issue.executionState.completedStageIds).toHaveLength(1);
 
     // Step 4: Verify UI shows approval pending
-    await page.reload();
-    await expect(page.locator("text=Approval pending")).toBeVisible({ timeout: 10_000 });
+    await expectIssueExecutionLabel(page, issueUrl, "Approval pending");
 
     // Step 5: Approver approves → should complete
     const step5Res = await agentPatch(

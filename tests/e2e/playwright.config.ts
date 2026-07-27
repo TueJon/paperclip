@@ -48,10 +48,12 @@ export default defineConfig({
       },
     },
   ],
-  // The webServer directive bootstraps a throwaway instance and then starts it.
-  // `onboard --yes --run` works in a non-interactive temp PAPERCLIP_HOME.
+  // Build the UI before booting the throwaway instance so the health check and
+  // the browser observe the same ready application. The Vite dev middleware
+  // reports API health before its cold module graph has finished transforming,
+  // which can leave the first navigated page blank for tens of seconds.
   webServer: {
-    command: `pnpm paperclipai onboard --yes --run`,
+    command: `pnpm --filter @paperclipai/ui build && pnpm paperclipai onboard --yes --run`,
     url: `${BASE_URL}/api/health`,
     // Always boot a dedicated throwaway instance for e2e so browser tests
     // never attach to the developer's active Paperclip home/server.
@@ -68,6 +70,7 @@ export default defineConfig({
       PAPERCLIP_CONFIG,
       PAPERCLIP_AGENT_JWT_SECRET,
       PAPERCLIP_TOOL_ACTION_SIGNING_SECRET,
+      PAPERCLIP_UI_DEV_MIDDLEWARE: "false",
       PAPERCLIP_BIND: "loopback",
       PAPERCLIP_DEPLOYMENT_MODE: "local_trusted",
       PAPERCLIP_DEPLOYMENT_EXPOSURE: "private",

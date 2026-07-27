@@ -428,6 +428,31 @@ describe("issue validators", () => {
     expect(parsed.success).toBe(false);
   });
 
+  it("validates per-agent master runtime failover policy", () => {
+    const parsed = createAgentSchema.parse({
+      name: "HostOps",
+      adapterType: "claude_local",
+      runtimeConfig: {
+        masterRuntimeFailover: {
+          policy: "defer",
+        },
+      },
+    });
+
+    expect(parsed.runtimeConfig.masterRuntimeFailover).toEqual({
+      policy: "defer",
+    });
+    expect(createAgentSchema.safeParse({
+      name: "HostOps",
+      adapterType: "claude_local",
+      runtimeConfig: {
+        masterRuntimeFailover: {
+          policy: "run_blind",
+        },
+      },
+    }).success).toBe(false);
+  });
+
   it("rejects unknown agent runtime model profile keys", () => {
     const parsed = createAgentSchema.safeParse({
       name: "Coder",

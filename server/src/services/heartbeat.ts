@@ -350,6 +350,7 @@ const TRANSIENT_AGENT_ERROR_CODES = new Set<string>([
   "codex_transient_upstream",
   "claude_transient_upstream",
   "master_runtime_all_limited",
+  "master_runtime_failover_deferred",
   "timeout",
 ]);
 const HARD_AGENT_ERROR_CODES = new Set<string>([
@@ -395,6 +396,8 @@ const MAX_TURN_CONTINUATION_MAX_DELAY_MS = 5 * 60 * 1000;
 const MAX_TURN_CONTINUATION_LIVE_RUN_STATUSES = ["scheduled_retry", "queued", "running"] as const;
 export const MASTER_RUNTIME_ALL_LIMITED_RETRY_REASON = "master_runtime_all_limited_retry";
 const MASTER_RUNTIME_ALL_LIMITED_WAKE_REASON = "master_runtime_all_limited_retry";
+export const MASTER_RUNTIME_FAILOVER_DEFERRED_RETRY_REASON = "master_runtime_failover_deferred_retry";
+const MASTER_RUNTIME_FAILOVER_DEFERRED_WAKE_REASON = "master_runtime_failover_deferred_retry";
 const MASTER_RUNTIME_ALL_LIMITED_RETRY_MAX_ATTEMPTS = 6;
 const MASTER_RUNTIME_ALL_LIMITED_RETRY_MAX_WAIT_MS = 6 * 60 * 60 * 1000;
 const MASTER_RUNTIME_ALL_LIMITED_RETRY_FALLBACK_DELAY_MS = 5 * 60 * 1000;
@@ -2224,8 +2227,50 @@ export function computeMasterRuntimeAllLimitedRetryPlan(
   return { delayMs: waitMs + jitter, waitCapped };
 }
 
+export function computeMasterRuntimeDeferredRetryPlan(
+  settings: MasterRuntimeFailoverSettings | null | undefined,
+  sourceRuntime: MasterRuntimeKey,
+  now = new Date(),
+  random: () => number = Math.random,
+): { delayMs: number; waitCapped: boolean } {
+  const normalized = normalizeMasterRuntimeFailoverSettings(settings, now);
+  const sourceLimitedUntil =
+    sourceRuntime === "claude" ? normalized.claudeLimitedUntil : normalized.codexLimitedUntil;
+  const sourceAvailableAt = sourceLimitedUntil ? new Date(sourceLimitedUntil).getTime() : Number.NaN;
+  const sourceAvailabilityUnknown = !Number.isFinite(sourceAvailableAt);
+  const uncappedWaitMs = sourceAvailabilityUnknown
+    ? MASTER_RUNTIME_ALL_LIMITED_RETRY_MAX_WAIT_MS
+    : sourceAvailableAt - now.getTime();
+  const waitCapped =
+    sourceAvailabilityUnknown ||
+    uncappedWaitMs > MASTER_RUNTIME_ALL_LIMITED_RETRY_MAX_WAIT_MS;
+  const waitMs = Math.min(uncappedWaitMs, MASTER_RUNTIME_ALL_LIMITED_RETRY_MAX_WAIT_MS);
+  const jitter = MASTER_RUNTIME_ALL_LIMITED_RETRY_GRACE_MS +
+    Math.floor(random() * MASTER_RUNTIME_ALL_LIMITED_RETRY_JITTER_MS);
+  return { delayMs: waitMs + jitter, waitCapped };
+}
+
 function isMasterRuntimeLimited(settings: MasterRuntimeFailoverSettings, runtime: MasterRuntimeKey, now: Date) {
   return parseFutureInstant(runtime === "claude" ? settings.claudeLimitedUntil : settings.codexLimitedUntil, now) !== null;
+}
+
+export function readAgentMasterRuntimeFailoverPolicy(runtimeConfig: unknown): "allow" | "defer" {
+  return resolveAgentMasterRuntimeFailoverPolicy(runtimeConfig).policy;
+}
+
+export function resolveAgentMasterRuntimeFailoverPolicy(runtimeConfig: unknown): {
+  policy: "allow" | "defer";
+  invalidPolicy: boolean;
+} {
+  const failoverConfig = parseObject(parseObject(runtimeConfig).masterRuntimeFailover);
+  if (!Object.prototype.hasOwnProperty.call(failoverConfig, "policy")) {
+    return { policy: "allow", invalidPolicy: false };
+  }
+  const policy = readNonEmptyString(failoverConfig.policy);
+  if (policy === "allow" || policy === "defer") {
+    return { policy, invalidPolicy: false };
+  }
+  return { policy: "defer", invalidPolicy: true };
 }
 
 export function resolveMasterRuntimeAdapter(input: {
@@ -10198,7 +10243,10 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
         }
       }
 
-      if (retryReason === MASTER_RUNTIME_ALL_LIMITED_RETRY_REASON) {
+      const isMasterRuntimeCooldownReason =
+        retryReason === MASTER_RUNTIME_ALL_LIMITED_RETRY_REASON ||
+        retryReason === MASTER_RUNTIME_FAILOVER_DEFERRED_RETRY_REASON;
+      if (isMasterRuntimeCooldownReason) {
         if (issueId) {
           await tx.execute(
             sql`select id from issues where company_id = ${run.companyId} and id = ${issueId} for update`,
@@ -10232,28 +10280,6 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
           .orderBy(asc(heartbeatRuns.createdAt), asc(heartbeatRuns.id))
           .limit(1)
           .then((rows) => rows[0] ?? null);
-
-        if (existingCooldownRetry) {
-          if (existingCooldownRetry.wakeupRequestId) {
-            const existingWakeup = await tx
-              .select({ coalescedCount: agentWakeupRequests.coalescedCount })
-              .from(agentWakeupRequests)
-              .where(eq(agentWakeupRequests.id, existingCooldownRetry.wakeupRequestId))
-              .then((rows) => rows[0] ?? null);
-            await tx
-              .update(agentWakeupRequests)
-              .set({
-                coalescedCount: (existingWakeup?.coalescedCount ?? 0) + 1,
-                updatedAt: now,
-              })
-              .where(eq(agentWakeupRequests.id, existingCooldownRetry.wakeupRequestId));
-          }
-          return {
-            outcome: "scheduled",
-            run: existingCooldownRetry,
-            reusedExisting: true,
-          };
-        }
 
         if (issueId) {
           const lockedIssue = await tx
@@ -10298,7 +10324,11 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
               details: { issueId, currentStatus: lockedIssue.status },
             };
           }
-          if (lockedIssue.executionRunId != null && lockedIssue.executionRunId !== run.id) {
+          if (
+            lockedIssue.executionRunId != null &&
+            lockedIssue.executionRunId !== run.id &&
+            lockedIssue.executionRunId !== existingCooldownRetry?.id
+          ) {
             return {
               outcome: "not_scheduled",
               reason:
@@ -10312,6 +10342,28 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
               },
             };
           }
+        }
+
+        if (existingCooldownRetry) {
+          if (existingCooldownRetry.wakeupRequestId) {
+            const existingWakeup = await tx
+              .select({ coalescedCount: agentWakeupRequests.coalescedCount })
+              .from(agentWakeupRequests)
+              .where(eq(agentWakeupRequests.id, existingCooldownRetry.wakeupRequestId))
+              .then((rows) => rows[0] ?? null);
+            await tx
+              .update(agentWakeupRequests)
+              .set({
+                coalescedCount: (existingWakeup?.coalescedCount ?? 0) + 1,
+                updatedAt: now,
+              })
+              .where(eq(agentWakeupRequests.id, existingCooldownRetry.wakeupRequestId));
+          }
+          return {
+            outcome: "scheduled",
+            run: existingCooldownRetry,
+            reusedExisting: true,
+          };
         }
       }
 
@@ -12622,6 +12674,27 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
     });
     const sourceAdapterType = agent.adapterType;
     const executionAdapterType = masterRuntimeResolution.adapterType;
+    const masterRuntimeFailoverPolicyResolution =
+      resolveAgentMasterRuntimeFailoverPolicy(agent.runtimeConfig);
+    const masterRuntimeFailoverPolicy = masterRuntimeFailoverPolicyResolution.policy;
+    if (masterRuntimeFailoverPolicyResolution.invalidPolicy) {
+      await appendRunEvent(run, await nextRunEventSeq(run.id), {
+        eventType: "lifecycle",
+        stream: "system",
+        level: "warn",
+        message:
+          "Invalid agent master-runtime failover policy was coerced to defer; only allow or defer are accepted",
+        payload: {
+          policy: "defer",
+          reason: "invalid_master_runtime_failover_policy",
+        },
+      });
+    }
+    const deferCrossRuntimeFailover =
+      !masterRuntimeResolution.blocked &&
+      masterRuntimeFailoverPolicy === "defer" &&
+      masterRuntimeResolution.sourceRuntime !== null &&
+      executionAdapterType !== sourceAdapterType;
     const executionConfig = coerceMasterRuntimeFallbackConfig({
       config: parseObject(agent.adapterConfig),
       sourceAdapterType,
@@ -12630,8 +12703,6 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
     const executionAgent = executionAdapterType === sourceAdapterType
       ? agent
       : { ...agent, adapterType: executionAdapterType, adapterConfig: executionConfig };
-    const runtime = await ensureRuntimeState(executionAgent);
-    const sessionCodec = getAdapterSessionCodec(executionAdapterType);
     let issueContext = issueId ? await getIssueExecutionContext(agent.companyId, issueId) : null;
     const issueDependencyReadiness = issueId
       ? await issuesSvc.listDependencyReadiness(agent.companyId, [issueId]).then((rows) => rows.get(issueId) ?? null)
@@ -12793,6 +12864,66 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
       await finalizeAgentStatus(agent.id, "failed");
       return;
     }
+    if (deferCrossRuntimeFailover && masterRuntimeResolution.sourceRuntime) {
+      const forcedOverride =
+        masterRuntimeResolution.reason === "forced_claude_override" ||
+        masterRuntimeResolution.reason === "forced_codex_override";
+      const message = forcedOverride
+        ? `Agent runtime policy refused the operator-forced cross-runtime switch from ${sourceAdapterType} to ` +
+          `${executionAdapterType}. Paperclip will retry six policy checks; unset force mode or set the agent policy to allow.`
+        : `Agent runtime policy deferred cross-runtime failover from ${sourceAdapterType} to ` +
+          `${executionAdapterType} until the source runtime is available.`;
+      const failedRun = await setRunStatus(runId, "failed", {
+        error: message,
+        errorCode: "master_runtime_failover_deferred",
+        finishedAt: new Date(),
+        resultJson: {
+          stopReason: "master_runtime_failover_deferred",
+          sourceAdapterType,
+          deferredAdapterType: executionAdapterType,
+          sourceRuntime: masterRuntimeResolution.sourceRuntime,
+          reason: masterRuntimeResolution.reason,
+          policy: masterRuntimeFailoverPolicy,
+          masterRuntimeFailover: normalizeMasterRuntimeFailoverSettings(
+            experimentalSettings.masterRuntimeFailover,
+          ),
+        },
+      });
+      await setWakeupStatus(run.wakeupRequestId, "failed", {
+        finishedAt: new Date(),
+        error: message,
+      });
+      let retryOutcome: Awaited<ReturnType<typeof scheduleBoundedRetryForRun>> | null = null;
+      if (failedRun) {
+        const retryPlan = computeMasterRuntimeDeferredRetryPlan(
+          experimentalSettings.masterRuntimeFailover,
+          masterRuntimeResolution.sourceRuntime,
+        );
+        retryOutcome = await scheduleBoundedRetryForRun(failedRun, agent, {
+          retryReason: MASTER_RUNTIME_FAILOVER_DEFERRED_RETRY_REASON,
+          wakeReason: MASTER_RUNTIME_FAILOVER_DEFERRED_WAKE_REASON,
+          maxAttempts: MASTER_RUNTIME_ALL_LIMITED_RETRY_MAX_ATTEMPTS,
+          delayMs: retryPlan.delayMs,
+          preserveRetryAttempt: retryPlan.waitCapped && !forcedOverride,
+        });
+      }
+      if (retryOutcome?.outcome === "retry_exhausted" && issueId) {
+        await parkIssueBlockedForMasterRuntimeExhaustion({
+          companyId: agent.companyId,
+          issueId,
+          agentId: agent.id,
+          runId: run.id,
+          message: forcedOverride
+            ? `${message} Forced-mode policy checks are exhausted; parking the issue as blocked until an operator changes one of those settings.`
+            : `${message} Automatic cooldown retries are exhausted; parking the issue as blocked.`,
+        });
+      }
+      if (failedRun) await releaseIssueExecutionAndPromote(failedRun);
+      await finalizeAgentStatus(agent.id, "failed");
+      return;
+    }
+    const runtime = await ensureRuntimeState(executionAgent);
+    const sessionCodec = getAdapterSessionCodec(executionAdapterType);
     if (masterRuntimeResolution.reason) {
       context.paperclipMasterRuntime = {
         mode: experimentalSettings.masterRuntimeFailover.mode,

@@ -127,6 +127,22 @@ describeEmbeddedPostgres("heartbeat transient agent error auto-clear", () => {
     expect(await agentStatus(agentId)).toBe("idle");
   });
 
+  it("auto-clears a deferred master-runtime wait after the backoff", async () => {
+    const now = new Date("2026-06-06T12:00:00.000Z");
+    const { companyId, agentId } = await seedCompanyAndErroredAgent({ agentName: "HostOps" });
+    await insertFailedRun({
+      companyId,
+      agentId,
+      finishedAt: new Date(now.getTime() - 5 * 60 * 1000),
+      errorCode: "master_runtime_failover_deferred",
+    });
+
+    const result = await heartbeat.reconcileTransientAgentErrors(now);
+
+    expect(result.cleared).toBe(1);
+    expect(await agentStatus(agentId)).toBe("idle");
+  });
+
   it("retains a transient error while the backoff has not yet elapsed", async () => {
     const now = new Date("2026-06-06T12:00:00.000Z");
     const { companyId, agentId } = await seedCompanyAndErroredAgent({ agentName: "DevOps" });
