@@ -7,7 +7,8 @@ The switch is reversible and does not rewrite agent rows. It changes the
 instance-wide master-runtime routing setting so every `claude_local` and
 `codex_local` heartbeat execution resolves to `codex_local`. Agent ownership,
 task assignment, sessions, comments, and audit records stay attached to the
-source agent.
+source agent. Agents with `runtimeConfig.masterRuntimeFailover.policy = "defer"`
+are deliberately excluded from cross-runtime execution.
 
 ## Preconditions
 
@@ -19,6 +20,21 @@ source agent.
 - Keep a single active writer per `CODEX_HOME`. Do not point multiple concurrent
   Codex runtimes at one subscription OAuth token store unless that token store is
   designed for concurrent refresh.
+- Identify agents whose work needs capabilities the fallback runtime does not
+  have, such as host systemd or Docker socket access, and configure them to defer
+  cross-runtime work:
+
+```json
+{
+  "runtimeConfig": {
+    "masterRuntimeFailover": {
+      "policy": "defer"
+    }
+  }
+}
+```
+
+Missing policy or `policy: "allow"` preserves normal fleet failover.
 
 ## Status
 
@@ -95,6 +111,11 @@ pnpm paperclipai runtime force-claude --clear-limits
 }
 ```
 
+4. Wake one non-critical agent configured with `policy: "defer"`. Confirm the
+   fallback adapter is not invoked, the run ends with
+   `master_runtime_failover_deferred`, and a `scheduled_retry` is created for
+   the source runtime availability window.
+
 ## Notes
 
 - This is a fleet execution switch, not a data migration. Do not bulk-edit
@@ -102,6 +123,9 @@ pnpm paperclipai runtime force-claude --clear-limits
 - `force_codex` bypasses automatic Claude/Codex limit protection by design. If
   Codex itself hard-limits while force mode is active, runs fail instead of
   silently downgrading to another adapter.
+- Per-agent `policy: "defer"` also applies to a forced cross-runtime switch.
+  This is intentional: an incident-response override must not silently discard
+  an agent's declared execution-capability boundary.
 - Automatic mode still keeps the old rate-limit failover behavior:
   `claude_local` fails over to `codex_local` when Claude is limited, and vice
   versa. If both master runtimes are marked limited, Paperclip blocks the issue

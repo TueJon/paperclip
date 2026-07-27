@@ -29,8 +29,13 @@ export interface AgentModelProfileConfig {
   adapterConfig: Record<string, unknown>;
 }
 
+export type AgentMasterRuntimeFailoverPolicy = "allow" | "defer";
+
 export interface AgentRuntimeConfig extends Record<string, unknown> {
   modelProfiles?: Partial<Record<ModelProfileKey, AgentModelProfileConfig>>;
+  masterRuntimeFailover?: {
+    policy?: AgentMasterRuntimeFailoverPolicy;
+  };
 }
 
 export type AgentInstructionsBundleMode = "managed" | "external";

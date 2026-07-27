@@ -19,6 +19,7 @@ import {
 } from "./helpers/embedded-postgres.js";
 import {
   MASTER_RUNTIME_ALL_LIMITED_RETRY_REASON,
+  MASTER_RUNTIME_FAILOVER_DEFERRED_RETRY_REASON,
   heartbeatService,
 } from "../services/heartbeat.ts";
 import { instanceSettingsService } from "../services/instance-settings.ts";
@@ -277,6 +278,98 @@ describeEmbeddedPostgres("heartbeat master runtime failover execution", () => {
         executionAdapterType: "codex_local",
       },
     });
+  }, 15_000);
+
+  it("defers a cross-runtime run when the agent requires its source runtime", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const issueId = randomUUID();
+    const now = Date.now();
+
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Paperclip",
+      issuePrefix: `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+      requireBoardApprovalForNewAgents: false,
+      defaultResponsibleUserId: "responsible-user",
+    });
+    await db.insert(agents).values({
+      id: agentId,
+      companyId,
+      name: "HostOps",
+      role: "engineer",
+      status: "idle",
+      adapterType: "claude_local",
+      adapterConfig: {
+        promptTemplate: "Inspect host services.",
+      },
+      runtimeConfig: {
+        masterRuntimeFailover: {
+          policy: "defer",
+        },
+      },
+      permissions: {},
+    });
+    await db.insert(issues).values({
+      id: issueId,
+      companyId,
+      title: "Run the host health sweep",
+      status: "todo",
+      priority: "medium",
+      responsibleUserId: "responsible-user",
+      assigneeAgentId: agentId,
+    });
+    await instanceSettingsService(db).updateExperimental({
+      masterRuntimeFailover: {
+        ...DEFAULT_MASTER_RUNTIME_FAILOVER,
+        claudeLimitedUntil: new Date(now + 60 * 60 * 1_000).toISOString(),
+      },
+    });
+
+    const heartbeat = heartbeatService(db);
+    const run = await heartbeat.wakeup(agentId, {
+      source: "on_demand",
+      triggerDetail: "manual",
+      contextSnapshot: { issueId },
+    });
+
+    expect(run).not.toBeNull();
+    await vi.waitFor(async () => {
+      expect(await heartbeat.getRun(run!.id)).toMatchObject({
+        status: "failed",
+        errorCode: "master_runtime_failover_deferred",
+        resultJson: {
+          stopReason: "master_runtime_failover_deferred",
+          sourceAdapterType: "claude_local",
+          deferredAdapterType: "codex_local",
+          sourceRuntime: "claude",
+          policy: "defer",
+        },
+      });
+      const retry = await db
+        .select({
+          status: heartbeatRuns.status,
+          reason: heartbeatRuns.scheduledRetryReason,
+          attempt: heartbeatRuns.scheduledRetryAttempt,
+        })
+        .from(heartbeatRuns)
+        .where(eq(heartbeatRuns.retryOfRunId, run!.id))
+        .then((rows) => rows[0] ?? null);
+      expect(retry).toMatchObject({
+        status: "scheduled_retry",
+        reason: MASTER_RUNTIME_FAILOVER_DEFERRED_RETRY_REASON,
+        attempt: 1,
+      });
+    }, { timeout: 5_000 });
+
+    expect(adapterExecute).not.toHaveBeenCalled();
+    const issue = await db
+      .select({ status: issues.status, executionRunId: issues.executionRunId })
+      .from(issues)
+      .where(eq(issues.id, issueId))
+      .then((rows) => rows[0] ?? null);
+    expect(issue?.status).toBe("todo");
+    expect(issue?.executionRunId).not.toBe(run!.id);
   }, 15_000);
 
   it("uses target profile defaults while preserving disabled agent profile policy during failover", async () => {

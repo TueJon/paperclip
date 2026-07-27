@@ -69,6 +69,9 @@ export const agentRuntimeConfigSchema = z.object({
     premium: agentModelProfileConfigSchema.optional(),
     flagship: agentModelProfileConfigSchema.optional(),
   }).strict().optional(),
+  masterRuntimeFailover: z.object({
+    policy: z.enum(["allow", "defer"]).optional(),
+  }).strict().optional(),
 }).catchall(z.unknown());
 
 export const createAgentSchema = z.object({

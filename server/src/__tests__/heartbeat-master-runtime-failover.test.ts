@@ -4,9 +4,11 @@ import {
   coerceMasterRuntimeFallbackConfig,
   computeMasterRuntimeAllLimitedRetryDelayMs,
   computeMasterRuntimeAllLimitedRetryPlan,
+  computeMasterRuntimeDeferredRetryPlan,
   hardMasterRuntimeLimitForResult,
   isHardMasterRuntimeLimitResult,
   normalizeMasterRuntimeFailoverSettings,
+  readAgentMasterRuntimeFailoverPolicy,
   resolveMasterRuntimeAdapter,
 } from "../services/heartbeat.js";
 
@@ -93,6 +95,16 @@ describe("master runtime failover", () => {
       reason: "forced_codex_override",
       blocked: false,
     });
+  });
+
+  it("defaults agent failover policy to allow and recognizes explicit deferral", () => {
+    expect(readAgentMasterRuntimeFailoverPolicy({})).toBe("allow");
+    expect(readAgentMasterRuntimeFailoverPolicy({
+      masterRuntimeFailover: { policy: "defer" },
+    })).toBe("defer");
+    expect(readAgentMasterRuntimeFailoverPolicy({
+      masterRuntimeFailover: { policy: "unknown" },
+    })).toBe("allow");
   });
 
   it("detects hard usage limits even without transient_upstream classification", () => {
@@ -265,6 +277,39 @@ describe("master runtime failover", () => {
         () => 0,
       );
       expect(delay).toBe(5 * 60 * 1000 + GRACE_MS);
+    });
+  });
+
+  describe("computeMasterRuntimeDeferredRetryPlan", () => {
+    const GRACE_MS = 15_000;
+
+    it("waits for the source runtime even when the fallback runtime is available", () => {
+      expect(computeMasterRuntimeDeferredRetryPlan(
+        settings({
+          claudeLimitedUntil: "2026-06-06T02:00:00.000Z",
+          codexLimitedUntil: null,
+        }),
+        "claude",
+        now,
+        () => 0,
+      )).toEqual({
+        delayMs: 4 * 60 * 60 * 1000 + GRACE_MS,
+        waitCapped: false,
+      });
+    });
+
+    it("caps long source-runtime waits for periodic policy re-evaluation", () => {
+      expect(computeMasterRuntimeDeferredRetryPlan(
+        settings({
+          claudeLimitedUntil: "2026-06-12T22:00:00.000Z",
+        }),
+        "claude",
+        now,
+        () => 0,
+      )).toEqual({
+        delayMs: 6 * 60 * 60 * 1000 + GRACE_MS,
+        waitCapped: true,
+      });
     });
   });
 });
