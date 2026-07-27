@@ -116,6 +116,7 @@ import {
 import { visibleIssueCondition } from "./issue-visibility.js";
 import { resolveOwnedRunId } from "./persisted-run-id.js";
 import { finalizeSummarySlotsForTerminalIssue } from "./summary-slot-finalization.js";
+import { isOpenRoutineExecutionLockConflict } from "./routine-execution-lock.js";
 
 const ALL_ISSUE_STATUSES = ["backlog", "todo", "in_progress", "in_review", "blocked", "done", "cancelled"];
 const MAX_ISSUE_COMMENT_PAGE_LIMIT = 500;
@@ -4636,6 +4637,65 @@ export function issueService(db: Db) {
     return TERMINAL_HEARTBEAT_RUN_STATUSES.has(run.status);
   }
 
+  // Takes checkout ownership of one issue row for `actorRunId`.
+  //
+  // Checkout adoption normally also claims the execution lock. That write can
+  // collide with `issues_open_routine_execution_uq` when the adopted row is a
+  // *stalled* routine-execution issue whose lock is null: the actor run's own
+  // execution issue already occupies the index under the identical
+  // (company, origin kind/id, fingerprint) key, so writing a lock onto the old
+  // row duplicates it and every mutation path 500s — the stalled issue becomes
+  // permanently unmutable by the only agent that would clean it up (TWX-2355).
+  //
+  // The execution lock serializes routine *work*; checkout ownership is what
+  // mutation authorization actually needs. So on that specific collision, fall
+  // back to a checkout-only adoption and leave the execution columns alone. The
+  // row is already outside the index (null lock), so no concurrency guarantee is
+  // weakened, and the actor keeps its real execution lock on its own issue.
+  async function adoptCheckout(
+    tx: Parameters<Parameters<Db["transaction"]>[0]>[0],
+    input: { actorRunId: string; now: Date; where: SQL },
+  ) {
+    const returning = {
+      id: issues.id,
+      status: issues.status,
+      assigneeAgentId: issues.assigneeAgentId,
+      checkoutRunId: issues.checkoutRunId,
+      executionRunId: issues.executionRunId,
+    };
+
+    try {
+      // Nested drizzle transaction => SAVEPOINT, so a constraint violation here
+      // rolls back to the savepoint and leaves the outer transaction usable.
+      return await tx.transaction(async (inner) =>
+        inner
+          .update(issues)
+          .set({
+            checkoutRunId: input.actorRunId,
+            executionRunId: input.actorRunId,
+            executionLockedAt: input.now,
+            updatedAt: input.now,
+          })
+          .where(input.where)
+          .returning(returning)
+          .then((rows) => rows[0] ?? null),
+      );
+    } catch (error) {
+      if (!isOpenRoutineExecutionLockConflict(error)) throw error;
+      logger.info(
+        { actorRunId: input.actorRunId },
+        "adoptCheckout: routine-execution lock already held for this fingerprint; adopting checkout without the execution lock",
+      );
+    }
+
+    return tx
+      .update(issues)
+      .set({ checkoutRunId: input.actorRunId, updatedAt: input.now })
+      .where(input.where)
+      .returning(returning)
+      .then((rows) => rows[0] ?? null);
+  }
+
   async function adoptStaleCheckoutRun(input: {
     issueId: string;
     actorAgentId: string;
@@ -4694,30 +4754,16 @@ export function issueService(db: Db) {
       }
 
       const now = new Date();
-      const adopted = await tx
-        .update(issues)
-        .set({
-          checkoutRunId: input.actorRunId,
-          executionRunId: input.actorRunId,
-          executionLockedAt: now,
-          updatedAt: now,
-        })
-        .where(
-          and(
-            eq(issues.id, input.issueId),
-            eq(issues.status, "in_progress"),
-            eq(issues.assigneeAgentId, input.actorAgentId),
-            eq(issues.checkoutRunId, input.expectedCheckoutRunId),
-          ),
-        )
-        .returning({
-          id: issues.id,
-          status: issues.status,
-          assigneeAgentId: issues.assigneeAgentId,
-          checkoutRunId: issues.checkoutRunId,
-          executionRunId: issues.executionRunId,
-        })
-        .then((rows) => rows[0] ?? null);
+      const adopted = await adoptCheckout(tx, {
+        actorRunId: input.actorRunId,
+        now,
+        where: and(
+          eq(issues.id, input.issueId),
+          eq(issues.status, "in_progress"),
+          eq(issues.assigneeAgentId, input.actorAgentId),
+          eq(issues.checkoutRunId, input.expectedCheckoutRunId),
+        )!,
+      });
       if (adopted) {
         return { adopted, latest: adopted };
       }
@@ -4754,33 +4800,17 @@ export function issueService(db: Db) {
       if (!actorRun || TERMINAL_HEARTBEAT_RUN_STATUSES.has(actorRun.status)) return null;
 
       const now = new Date();
-      const adopted = await tx
-        .update(issues)
-        .set({
-          checkoutRunId: input.actorRunId,
-          executionRunId: input.actorRunId,
-          executionLockedAt: now,
-          updatedAt: now,
-        })
-        .where(
-          and(
-            eq(issues.id, input.issueId),
-            eq(issues.status, "in_progress"),
-            eq(issues.assigneeAgentId, input.actorAgentId),
-            isNull(issues.checkoutRunId),
-            or(isNull(issues.executionRunId), eq(issues.executionRunId, input.actorRunId)),
-          ),
-        )
-        .returning({
-          id: issues.id,
-          status: issues.status,
-          assigneeAgentId: issues.assigneeAgentId,
-          checkoutRunId: issues.checkoutRunId,
-          executionRunId: issues.executionRunId,
-        })
-        .then((rows) => rows[0] ?? null);
-
-      return adopted;
+      return adoptCheckout(tx, {
+        actorRunId: input.actorRunId,
+        now,
+        where: and(
+          eq(issues.id, input.issueId),
+          eq(issues.status, "in_progress"),
+          eq(issues.assigneeAgentId, input.actorAgentId),
+          isNull(issues.checkoutRunId),
+          or(isNull(issues.executionRunId), eq(issues.executionRunId, input.actorRunId)),
+        )!,
+      });
     });
   }
 
