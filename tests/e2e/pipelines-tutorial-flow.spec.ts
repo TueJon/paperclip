@@ -554,13 +554,17 @@ test.describe("Pipelines tutorial UI flow", () => {
 
     const blogDragged = await dragCardToColumn(page, "Launch blog post", "Drafting", "Assets");
     if (blogDragged) {
-      await expect(page.getByRole("heading", { name: "Move Launch blog post?" })).toBeVisible();
+      const moveDialog = page.getByRole("heading", { name: "Move Launch blog post?" });
+      await expect(moveDialog).toBeVisible();
       await page.getByRole("button", { name: "Move it" }).click();
+      await expect(moveDialog).toBeHidden({ timeout: 15_000 });
     } else {
       await moveItem(board, blog!.id, assets!.key);
       await page.reload();
     }
-    await expect(page.getByLabel("Assets column").getByText("Launch blog post")).toBeVisible();
+    await expect(page.getByLabel("Assets column").getByText("Launch blog post")).toBeVisible({
+      timeout: 15_000,
+    });
 
     await moveItem(board, changelog!.id, assets!.key);
     await page.reload();

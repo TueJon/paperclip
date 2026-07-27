@@ -8,6 +8,11 @@ test("captures planning mode UI for desktop and mobile", async ({ page }) => {
   const companyName = `PAP-3413-${timestamp}`;
   const screenshotDir = "test-results/planning-mode";
 
+  const flagRes = await page.request.patch("/api/instance/settings/experimental", {
+    data: { enableConferenceRoomChat: true },
+  });
+  expect(flagRes.ok()).toBe(true);
+
   await page.route("**/test-environment", (route) =>
     route.fulfill({
       contentType: "application/json",
