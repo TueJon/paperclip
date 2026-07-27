@@ -311,5 +311,20 @@ describe("master runtime failover", () => {
         waitCapped: true,
       });
     });
+
+    it("uses an attempt-preserving policy recheck when source availability is unknown", () => {
+      expect(computeMasterRuntimeDeferredRetryPlan(
+        settings({
+          mode: "force_codex",
+          claudeLimitedUntil: null,
+        }),
+        "claude",
+        now,
+        () => 0,
+      )).toEqual({
+        delayMs: 6 * 60 * 60 * 1000 + GRACE_MS,
+        waitCapped: true,
+      });
+    });
   });
 });

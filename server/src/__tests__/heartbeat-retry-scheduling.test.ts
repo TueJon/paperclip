@@ -28,6 +28,7 @@ import {
   INTERACTION_CONTINUATION_INFRA_RETRY_REASON,
   INTERACTION_CONTINUATION_INFRA_WAKE_REASON,
   MASTER_RUNTIME_ALL_LIMITED_RETRY_REASON,
+  MASTER_RUNTIME_FAILOVER_DEFERRED_RETRY_REASON,
   MAX_TURN_CONTINUATION_RETRY_REASON,
   MAX_TURN_CONTINUATION_WAKE_REASON,
   heartbeatService,
@@ -469,12 +470,15 @@ describeEmbeddedPostgres("heartbeat bounded retry scheduling", () => {
     expect(promotedRun?.status).toBe("queued");
   });
 
-  it("coalesces concurrent master-runtime cooldown schedules by issue and agent", async () => {
+  it.each([
+    MASTER_RUNTIME_ALL_LIMITED_RETRY_REASON,
+    MASTER_RUNTIME_FAILOVER_DEFERRED_RETRY_REASON,
+  ])("coalesces concurrent %s schedules by issue and agent", async (retryReason) => {
     const { issueId, runId, now } = await seedMaxTurnFixture();
     const retryOptions = {
       now,
-      retryReason: MASTER_RUNTIME_ALL_LIMITED_RETRY_REASON,
-      wakeReason: MASTER_RUNTIME_ALL_LIMITED_RETRY_REASON,
+      retryReason,
+      wakeReason: retryReason,
       maxAttempts: 6,
       delayMs: 1_000,
     };
@@ -493,7 +497,7 @@ describeEmbeddedPostgres("heartbeat bounded retry scheduling", () => {
       .select({ id: heartbeatRuns.id })
       .from(heartbeatRuns)
       .where(and(
-        eq(heartbeatRuns.scheduledRetryReason, MASTER_RUNTIME_ALL_LIMITED_RETRY_REASON),
+        eq(heartbeatRuns.scheduledRetryReason, retryReason),
         sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}`,
       ));
     expect(cooldownRuns).toHaveLength(1);
@@ -564,11 +568,16 @@ describeEmbeddedPostgres("heartbeat bounded retry scheduling", () => {
     expect(newRetry.run.agentId).toBe(newAgentId);
   });
 
-  it.each([
-    { name: "reassigned issue", kind: "reassigned" as const, errorCode: "issue_reassigned" },
-    { name: "terminal issue", kind: "terminal" as const, errorCode: "issue_terminal_status" },
-    { name: "foreign execution lock", kind: "execution_lock" as const, errorCode: "issue_execution_lock_changed" },
-  ])("suppresses master-runtime cooldown scheduling for a $name", async ({ kind, errorCode }) => {
+  it.each(
+    [
+      MASTER_RUNTIME_ALL_LIMITED_RETRY_REASON,
+      MASTER_RUNTIME_FAILOVER_DEFERRED_RETRY_REASON,
+    ].flatMap((retryReason) => [
+      { retryReason, name: "reassigned issue", kind: "reassigned" as const, errorCode: "issue_reassigned" },
+      { retryReason, name: "terminal issue", kind: "terminal" as const, errorCode: "issue_terminal_status" },
+      { retryReason, name: "foreign execution lock", kind: "execution_lock" as const, errorCode: "issue_execution_lock_changed" },
+    ]),
+  )("suppresses $retryReason scheduling for a $name", async ({ retryReason, kind, errorCode }) => {
     const { companyId, agentId, issueId, runId, now } = await seedMaxTurnFixture();
     let patch: Partial<typeof issues.$inferInsert>;
     if (kind === "reassigned") {
@@ -606,8 +615,8 @@ describeEmbeddedPostgres("heartbeat bounded retry scheduling", () => {
 
     const scheduled = await heartbeat.scheduleBoundedRetry(runId, {
       now,
-      retryReason: MASTER_RUNTIME_ALL_LIMITED_RETRY_REASON,
-      wakeReason: MASTER_RUNTIME_ALL_LIMITED_RETRY_REASON,
+      retryReason,
+      wakeReason: retryReason,
       maxAttempts: 6,
       delayMs: 1_000,
     });

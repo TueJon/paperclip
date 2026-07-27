@@ -350,6 +350,7 @@ const TRANSIENT_AGENT_ERROR_CODES = new Set<string>([
   "codex_transient_upstream",
   "claude_transient_upstream",
   "master_runtime_all_limited",
+  "master_runtime_failover_deferred",
   "timeout",
 ]);
 const HARD_AGENT_ERROR_CODES = new Set<string>([
@@ -2236,10 +2237,13 @@ export function computeMasterRuntimeDeferredRetryPlan(
   const sourceLimitedUntil =
     sourceRuntime === "claude" ? normalized.claudeLimitedUntil : normalized.codexLimitedUntil;
   const sourceAvailableAt = sourceLimitedUntil ? new Date(sourceLimitedUntil).getTime() : Number.NaN;
-  const uncappedWaitMs = Number.isFinite(sourceAvailableAt)
-    ? sourceAvailableAt - now.getTime()
-    : MASTER_RUNTIME_ALL_LIMITED_RETRY_FALLBACK_DELAY_MS;
-  const waitCapped = uncappedWaitMs > MASTER_RUNTIME_ALL_LIMITED_RETRY_MAX_WAIT_MS;
+  const sourceAvailabilityUnknown = !Number.isFinite(sourceAvailableAt);
+  const uncappedWaitMs = sourceAvailabilityUnknown
+    ? MASTER_RUNTIME_ALL_LIMITED_RETRY_MAX_WAIT_MS
+    : sourceAvailableAt - now.getTime();
+  const waitCapped =
+    sourceAvailabilityUnknown ||
+    uncappedWaitMs > MASTER_RUNTIME_ALL_LIMITED_RETRY_MAX_WAIT_MS;
   const waitMs = Math.min(uncappedWaitMs, MASTER_RUNTIME_ALL_LIMITED_RETRY_MAX_WAIT_MS);
   const jitter = MASTER_RUNTIME_ALL_LIMITED_RETRY_GRACE_MS +
     Math.floor(random() * MASTER_RUNTIME_ALL_LIMITED_RETRY_JITTER_MS);
@@ -10227,7 +10231,10 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
         }
       }
 
-      if (retryReason === MASTER_RUNTIME_ALL_LIMITED_RETRY_REASON) {
+      const isMasterRuntimeCooldownReason =
+        retryReason === MASTER_RUNTIME_ALL_LIMITED_RETRY_REASON ||
+        retryReason === MASTER_RUNTIME_FAILOVER_DEFERRED_RETRY_REASON;
+      if (isMasterRuntimeCooldownReason) {
         if (issueId) {
           await tx.execute(
             sql`select id from issues where company_id = ${run.companyId} and id = ${issueId} for update`,
@@ -12827,9 +12834,14 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
       return;
     }
     if (deferCrossRuntimeFailover && masterRuntimeResolution.sourceRuntime) {
-      const message =
-        `Agent runtime policy deferred cross-runtime failover from ${sourceAdapterType} to ` +
-        `${executionAdapterType} until the source runtime is available.`;
+      const forcedOverride =
+        masterRuntimeResolution.reason === "forced_claude_override" ||
+        masterRuntimeResolution.reason === "forced_codex_override";
+      const message = forcedOverride
+        ? `Agent runtime policy refused the operator-forced cross-runtime switch from ${sourceAdapterType} to ` +
+          `${executionAdapterType}. Paperclip will periodically recheck the policy without consuming the retry budget.`
+        : `Agent runtime policy deferred cross-runtime failover from ${sourceAdapterType} to ` +
+          `${executionAdapterType} until the source runtime is available.`;
       const failedRun = await setRunStatus(runId, "failed", {
         error: message,
         errorCode: "master_runtime_failover_deferred",

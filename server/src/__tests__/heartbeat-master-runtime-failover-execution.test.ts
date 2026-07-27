@@ -330,7 +330,7 @@ describeEmbeddedPostgres("heartbeat master runtime failover execution", () => {
     const run = await heartbeat.wakeup(agentId, {
       source: "on_demand",
       triggerDetail: "manual",
-      contextSnapshot: { issueId },
+      contextSnapshot: { issueId, wakeReason: "issue_assigned" },
     });
 
     expect(run).not.toBeNull();
@@ -348,6 +348,7 @@ describeEmbeddedPostgres("heartbeat master runtime failover execution", () => {
       });
       const retry = await db
         .select({
+          id: heartbeatRuns.id,
           status: heartbeatRuns.status,
           reason: heartbeatRuns.scheduledRetryReason,
           attempt: heartbeatRuns.scheduledRetryAttempt,
@@ -368,8 +369,92 @@ describeEmbeddedPostgres("heartbeat master runtime failover execution", () => {
       .from(issues)
       .where(eq(issues.id, issueId))
       .then((rows) => rows[0] ?? null);
-    expect(issue?.status).toBe("todo");
-    expect(issue?.executionRunId).not.toBe(run!.id);
+    const retry = await db
+      .select({ id: heartbeatRuns.id })
+      .from(heartbeatRuns)
+      .where(eq(heartbeatRuns.retryOfRunId, run!.id))
+      .then((rows) => rows[0] ?? null);
+    expect(issue).toEqual({
+      status: "in_progress",
+      executionRunId: retry?.id,
+    });
+  }, 15_000);
+
+  it("refuses a forced cross-runtime switch without consuming the retry budget", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Paperclip",
+      issuePrefix: `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+      requireBoardApprovalForNewAgents: false,
+      defaultResponsibleUserId: "responsible-user",
+    });
+    await db.insert(agents).values({
+      id: agentId,
+      companyId,
+      name: "HostOps",
+      role: "engineer",
+      status: "idle",
+      adapterType: "claude_local",
+      adapterConfig: {
+        promptTemplate: "Inspect host services.",
+      },
+      runtimeConfig: {
+        masterRuntimeFailover: {
+          policy: "defer",
+        },
+      },
+      permissions: {},
+    });
+    await instanceSettingsService(db).updateExperimental({
+      masterRuntimeFailover: {
+        ...DEFAULT_MASTER_RUNTIME_FAILOVER,
+        mode: "force_codex",
+        activeRuntime: "codex",
+      },
+    });
+
+    const beforeWake = Date.now();
+    const heartbeat = heartbeatService(db);
+    const run = await heartbeat.wakeup(agentId, {
+      source: "on_demand",
+      triggerDetail: "manual",
+      contextSnapshot: {},
+    });
+
+    expect(run).not.toBeNull();
+    await vi.waitFor(async () => {
+      expect(await heartbeat.getRun(run!.id)).toMatchObject({
+        status: "failed",
+        errorCode: "master_runtime_failover_deferred",
+        resultJson: {
+          reason: "forced_codex_override",
+          policy: "defer",
+        },
+      });
+      const retry = await db
+        .select({
+          status: heartbeatRuns.status,
+          reason: heartbeatRuns.scheduledRetryReason,
+          attempt: heartbeatRuns.scheduledRetryAttempt,
+          scheduledAt: heartbeatRuns.scheduledRetryAt,
+        })
+        .from(heartbeatRuns)
+        .where(eq(heartbeatRuns.retryOfRunId, run!.id))
+        .then((rows) => rows[0] ?? null);
+      expect(retry).toMatchObject({
+        status: "scheduled_retry",
+        reason: MASTER_RUNTIME_FAILOVER_DEFERRED_RETRY_REASON,
+        attempt: 0,
+      });
+      expect(retry?.scheduledAt?.getTime()).toBeGreaterThan(
+        beforeWake + 6 * 60 * 60 * 1_000,
+      );
+    }, { timeout: 5_000 });
+
+    expect(adapterExecute).not.toHaveBeenCalled();
   }, 15_000);
 
   it("uses target profile defaults while preserving disabled agent profile policy during failover", async () => {
