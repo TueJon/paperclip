@@ -101,7 +101,7 @@ describeEmbeddedPostgres("resolveIssueLivenessPrimitive", () => {
     originKind: string | null;
     originId: string | null;
     monitorNextCheckAt?: Date | null;
-    executionState?: { status?: unknown; currentParticipant?: unknown } | null;
+    executionState?: unknown;
   }) {
     return {
       id: issue.id,
@@ -173,7 +173,14 @@ describeEmbeddedPostgres("resolveIssueLivenessPrimitive", () => {
         originId: null,
         executionState: {
           status: "changes_requested",
+          currentStageId: randomUUID(),
+          currentStageIndex: 0,
+          currentStageType: "review",
           currentParticipant: { type: "agent", agentId },
+          returnAssignee: { type: "agent", agentId },
+          completedStageIds: [],
+          lastDecisionId: randomUUID(),
+          lastDecisionOutcome: "changes_requested",
         },
       }),
       { hasLiveBlocker: false, activeRecoveryAction: null },
@@ -194,12 +201,40 @@ describeEmbeddedPostgres("resolveIssueLivenessPrimitive", () => {
         originId: null,
         executionState: {
           status: "pending",
+          currentStageId: randomUUID(),
+          currentStageIndex: 0,
+          currentStageType: "review",
           currentParticipant: { type: "agent", agentId },
+          returnAssignee: { type: "agent", agentId },
+          completedStageIds: [],
+          lastDecisionId: null,
+          lastDecisionOutcome: null,
         },
       }),
       { hasLiveBlocker: false, activeRecoveryAction: null },
     );
     expect(result.type).toBe("participant");
+  });
+
+  it("does not report a participant from a malformed pending execution state", async () => {
+    const { companyId, agentId } = await seedCompanyAndAgent();
+    const issueId = await makeIssue(companyId, agentId, { status: "in_progress" });
+
+    const result = await resolveIssueLivenessPrimitive(
+      db,
+      resolverRow({
+        id: issueId,
+        companyId,
+        originKind: "manual",
+        originId: null,
+        executionState: {
+          status: "pending",
+          currentParticipant: { type: "agent", agentId: "not-a-uuid" },
+        },
+      }),
+      { hasLiveBlocker: false, activeRecoveryAction: null },
+    );
+    expect(result.type).toBe("none");
   });
 
   it("does not report a routine bound to a paused or archived tracker routine", async () => {

@@ -4,6 +4,7 @@ import { routines } from "@paperclipai/db";
 import type { IssueLivenessPrimitive } from "@paperclipai/shared";
 import { activeRoutineContinuationWhere } from "./recovery/index.js";
 import { classifyIssueLivenessPrimitive } from "./issue-liveness-primitive.js";
+import { parseIssueExecutionState } from "./issue-execution-policy.js";
 
 export type IssueLivenessPrimitiveResolverIssueRow = {
   id: string;
@@ -11,7 +12,7 @@ export type IssueLivenessPrimitiveResolverIssueRow = {
   originKind: string | null;
   originId: string | null;
   monitorNextCheckAt: Date | null;
-  executionState: { status?: unknown; currentParticipant?: unknown } | null;
+  executionState: unknown;
 };
 
 // TWB-4849 (Phase 4A of TWB-4753): route-facing resolver for
@@ -69,9 +70,14 @@ export async function resolveIssueLivenessPrimitive(
     // (TWB-4984).
     hasLiveBlocker: boolean;
     activeRecoveryAction: { id: string } | null;
+    activeRoutine?: { routineId: string } | null;
   },
 ): Promise<IssueLivenessPrimitive> {
-  const activeRoutine = await findActiveRoutineForLivenessPrimitive(db, issue);
+  const activeRoutine =
+    signals.activeRoutine === undefined
+      ? await findActiveRoutineForLivenessPrimitive(db, issue)
+      : signals.activeRoutine;
+  const executionState = parseIssueExecutionState(issue.executionState);
 
   return classifyIssueLivenessPrimitive({
     activeRoutine,
@@ -80,8 +86,7 @@ export async function resolveIssueLivenessPrimitive(
     hasPendingWake: false,
     hasLiveBlocker: signals.hasLiveBlocker,
     hasExecutionParticipant: Boolean(
-      issue.executionState?.status === "pending" &&
-        issue.executionState.currentParticipant,
+      executionState?.status === "pending" && executionState.currentParticipant,
     ),
     activeRecoveryAction: signals.activeRecoveryAction,
   });

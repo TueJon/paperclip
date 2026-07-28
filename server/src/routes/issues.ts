@@ -128,8 +128,10 @@ import {
   taskWatchdogScopeAllowsIssueMutation,
 } from "../services/task-watchdog-scope.js";
 import { resolveRootHumanRequesterFromIssuePath } from "../services/issue-requester.js";
-import { findActiveRoutineForLivenessPrimitive } from "../services/issue-liveness-primitive-resolver.js";
-import { classifyIssueLivenessPrimitive } from "../services/issue-liveness-primitive.js";
+import {
+  findActiveRoutineForLivenessPrimitive,
+  resolveIssueLivenessPrimitive,
+} from "../services/issue-liveness-primitive-resolver.js";
 import {
   resolvePullRequestAssignee,
   resolvePullRequestAssigneeForRootRequester,
@@ -5571,18 +5573,12 @@ export function issueRoutes(
       actor: getActorInfo(req),
       activeRecoveryAction,
     });
-    const livenessPrimitive = classifyIssueLivenessPrimitive({
-      activeRoutine: activeRoutineForLiveness,
-      hasPersistedMonitor: Boolean(issue.monitorNextCheckAt),
-      hasActiveRun: false,
-      hasPendingWake: false,
+    const livenessPrimitive = await resolveIssueLivenessPrimitive(db, issue, {
       hasLiveBlocker,
-      hasExecutionParticipant: Boolean(
-        issue.executionState?.status === "pending" && issue.executionState.currentParticipant,
-      ),
       activeRecoveryAction: revalidatedActiveRecoveryAction
         ? { id: revalidatedActiveRecoveryAction.id }
         : null,
+      activeRoutine: activeRoutineForLiveness,
     });
     const rootHumanRequester = resolveRootHumanRequesterFromIssuePath({ issue, ancestors });
     // TWX-1103: surface the instance-wide PR assignee so an agent that opens the
@@ -5879,18 +5875,12 @@ export function issueRoutes(
       actor: getActorInfo(req),
       activeRecoveryAction,
     });
-    const livenessPrimitive = classifyIssueLivenessPrimitive({
-      activeRoutine: activeRoutineForLiveness,
-      hasPersistedMonitor: Boolean(issue.monitorNextCheckAt),
-      hasActiveRun: false,
-      hasPendingWake: false,
+    const livenessPrimitive = await resolveIssueLivenessPrimitive(db, issue, {
       hasLiveBlocker,
-      hasExecutionParticipant: Boolean(
-        issue.executionState?.status === "pending" && issue.executionState.currentParticipant,
-      ),
       activeRecoveryAction: revalidatedActiveRecoveryAction
         ? { id: revalidatedActiveRecoveryAction.id }
         : null,
+      activeRoutine: activeRoutineForLiveness,
     });
     const mentionedProjects = mentionedProjectIds.length > 0
       ? await projectsSvc.listByIds(issue.companyId, mentionedProjectIds)
