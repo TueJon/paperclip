@@ -4,7 +4,16 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { and, eq, or, inArray, sql } from "drizzle-orm";
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
 import {
   activityLog,
   agents,
@@ -62,6 +71,19 @@ const mockAdapterExecute = vi.hoisted(() =>
     model: "test-model",
   })),
 );
+
+function resetMockAdapterExecute() {
+  mockAdapterExecute.mockReset();
+  mockAdapterExecute.mockImplementation(async () => ({
+    exitCode: 0,
+    signal: null,
+    timedOut: false,
+    errorMessage: null,
+    summary: "Recovered stranded heartbeat work.",
+    provider: "test",
+    model: "test-model",
+  }));
+}
 
 vi.mock("../telemetry.ts", () => ({
   getTelemetryClient: () => mockTelemetryClient,
@@ -309,21 +331,17 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
     db = createDb(tempDb.connectionString);
   }, 20_000);
 
+  beforeEach(() => {
+    resetMockAdapterExecute();
+  });
+
   afterEach(async () => {
     vi.clearAllMocks();
     const localServiceSupervisor = await vi.importActual<typeof import("../services/local-service-supervisor.js")>(
       "../services/local-service-supervisor.js",
     );
     mockTerminateLocalService.mockImplementation(localServiceSupervisor.terminateLocalService);
-    mockAdapterExecute.mockImplementation(async () => ({
-      exitCode: 0,
-      signal: null,
-      timedOut: false,
-      errorMessage: null,
-      summary: "Recovered stranded heartbeat work.",
-      provider: "test",
-      model: "test-model",
-    }));
+    resetMockAdapterExecute();
     runningProcesses.clear();
     for (const child of childProcesses) {
       child.kill("SIGKILL");
@@ -1242,6 +1260,7 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
     await heartbeat.resumeQueuedRuns();
     const failedRun = await waitForRunToSettle(heartbeat, runId);
 
+    expect(mockAdapterExecute).toHaveBeenCalledTimes(1);
     expect(failedRun).toMatchObject({
       status: "failed",
       errorCode: "paperclip_api_unreachable",
