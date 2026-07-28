@@ -16,6 +16,7 @@ const mockIssueService = vi.hoisted(() => ({
   getCurrentScheduledRetry: vi.fn(),
   getActiveInboxArchiveFields: vi.fn(),
   listAttachments: vi.fn(),
+  hasLiveBlocker: vi.fn(),
 }));
 
 const mockProjectService = vi.hoisted(() => ({
@@ -225,6 +226,7 @@ describe.sequential("issue goal context routes", () => {
     mockIssueService.getCurrentScheduledRetry.mockResolvedValue(null);
     mockIssueService.getActiveInboxArchiveFields.mockResolvedValue({});
     mockIssueService.listAttachments.mockResolvedValue([]);
+    mockIssueService.hasLiveBlocker.mockResolvedValue(false);
     mockDocumentsService.getIssueDocumentPayload.mockResolvedValue({});
     mockDocumentsService.getIssueDocumentByKey.mockResolvedValue(null);
     mockExecutionWorkspaceService.getById.mockResolvedValue(null);

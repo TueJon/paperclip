@@ -4436,6 +4436,35 @@ export function issueService(db: Db) {
     );
   }
 
+  // Mirrors the blocker predicate in `hasPersistedDurableWaitPath`
+  // (recovery/service.ts): a blocker only counts as "live" while it is
+  // non-terminal and not hidden. `getIssueRelationSummaryMap`'s `blockedBy`
+  // list intentionally keeps done/cancelled/hidden relations for UI/history
+  // display, so liveness callers must not derive `hasLiveBlocker` from its
+  // length (TWB-4984) -- they must ask this predicate instead.
+  async function hasLiveBlockingIssue(
+    companyId: string,
+    issueId: string,
+    dbOrTx: DbReader = db,
+  ): Promise<boolean> {
+    return dbOrTx
+      .select({ id: issueRelations.issueId })
+      .from(issueRelations)
+      .innerJoin(issues, eq(issueRelations.issueId, issues.id))
+      .where(
+        and(
+          eq(issueRelations.companyId, companyId),
+          eq(issueRelations.relatedIssueId, issueId),
+          eq(issueRelations.type, "blocks"),
+          eq(issues.companyId, companyId),
+          notInArray(issues.status, [...BLOCKED_INBOX_TERMINAL_STATUSES]),
+          isNull(issues.hiddenAt),
+        ),
+      )
+      .limit(1)
+      .then((rows) => rows.length > 0);
+  }
+
   async function getIssueRelationSummaryMap(
     companyId: string,
     issueIds: string[],
@@ -5386,6 +5415,10 @@ export function issueService(db: Db) {
       if (!issue) throw notFound("Issue not found");
       const relations = await getIssueRelationSummaryMap(issue.companyId, [issueId], db);
       return relations.get(issueId) ?? { blockedBy: [], blocks: [] };
+    },
+
+    hasLiveBlocker: async (companyId: string, issueId: string, dbOrTx: DbReader = db) => {
+      return hasLiveBlockingIssue(companyId, issueId, dbOrTx);
     },
 
     getBlockerDiagnostics: async (

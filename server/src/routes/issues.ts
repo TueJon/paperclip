@@ -128,7 +128,10 @@ import {
   taskWatchdogScopeAllowsIssueMutation,
 } from "../services/task-watchdog-scope.js";
 import { resolveRootHumanRequesterFromIssuePath } from "../services/issue-requester.js";
-import { resolveIssueLivenessPrimitive } from "../services/issue-liveness-primitive-resolver.js";
+import {
+  findActiveRoutineForLivenessPrimitive,
+  resolveIssueLivenessPrimitive,
+} from "../services/issue-liveness-primitive-resolver.js";
 import {
   resolvePullRequestAssignee,
   resolvePullRequestAssigneeForRootRequester,
@@ -5536,6 +5539,8 @@ export function issueRoutes(
       continuationSummary,
       currentExecutionWorkspace,
       activeRecoveryAction,
+      hasLiveBlocker,
+      activeRoutineForLiveness,
     ] =
       await Promise.all([
         resolveIssueProjectAndGoal(issue),
@@ -5550,6 +5555,8 @@ export function issueRoutes(
         documentsSvc.getIssueDocumentByKey(issue.id, ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY),
         currentExecutionWorkspacePromise,
         recoveryActionsSvc.getActiveForIssue(issue.companyId, issue.id),
+        svc.hasLiveBlocker(issue.companyId, issue.id, db),
+        findActiveRoutineForLivenessPrimitive(db, issue),
       ]);
     const recoveryActionsByRelationIssue = await relationRecoveryActionMap(
       recoveryActionsSvc,
@@ -5567,10 +5574,11 @@ export function issueRoutes(
       activeRecoveryAction,
     });
     const livenessPrimitive = await resolveIssueLivenessPrimitive(db, issue, {
-      hasLiveBlocker: relationsWithRecoveryActions.blockedBy.length > 0,
+      hasLiveBlocker,
       activeRecoveryAction: revalidatedActiveRecoveryAction
         ? { id: revalidatedActiveRecoveryAction.id }
         : null,
+      activeRoutine: activeRoutineForLiveness,
     });
     const rootHumanRequester = resolveRootHumanRequesterFromIssuePath({ issue, ancestors });
     // TWX-1103: surface the instance-wide PR assignee so an agent that opens the
@@ -5833,6 +5841,8 @@ export function issueRoutes(
       activeRecoveryAction,
       linkedCases,
       inboxArchiveFields,
+      hasLiveBlocker,
+      activeRoutineForLiveness,
     ] = await Promise.all([
       resolveIssueProjectAndGoal(issue),
       svc.getAncestors(issue.id),
@@ -5847,6 +5857,8 @@ export function issueRoutes(
       recoveryActionsSvc.getActiveForIssue(issue.companyId, issue.id),
       listIssueLinkedCases(db, issue.companyId, issue.id),
       inboxArchiveFieldsPromise,
+      svc.hasLiveBlocker(issue.companyId, issue.id, db),
+      findActiveRoutineForLivenessPrimitive(db, issue),
     ]);
     const recoveryActionsByRelationIssue = await relationRecoveryActionMap(
       recoveryActionsSvc,
@@ -5864,10 +5876,11 @@ export function issueRoutes(
       activeRecoveryAction,
     });
     const livenessPrimitive = await resolveIssueLivenessPrimitive(db, issue, {
-      hasLiveBlocker: relationsWithRecoveryActions.blockedBy.length > 0,
+      hasLiveBlocker,
       activeRecoveryAction: revalidatedActiveRecoveryAction
         ? { id: revalidatedActiveRecoveryAction.id }
         : null,
+      activeRoutine: activeRoutineForLiveness,
     });
     const mentionedProjects = mentionedProjectIds.length > 0
       ? await projectsSvc.listByIds(issue.companyId, mentionedProjectIds)

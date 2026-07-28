@@ -1728,6 +1728,60 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     expect(detail.body.livenessPrimitive.type).toBe("none");
   });
 
+  it("keeps both issue read routes on the filtered liveness resolver path", async () => {
+    const { companyId, managerId, sourceIssueId } = await seedCompany();
+    const app = createApp();
+    const blockerId = randomUUID();
+    await db.insert(issues).values({
+      id: blockerId,
+      companyId,
+      title: "Completed blocker",
+      status: "done",
+      priority: "medium",
+      issueNumber: 2,
+      identifier: `RA-DONE-${blockerId.slice(0, 6)}`,
+    });
+    await db.insert(issueRelations).values({
+      companyId,
+      issueId: blockerId,
+      relatedIssueId: sourceIssueId,
+      type: "blocks",
+    });
+
+    async function expectLivenessType(type: string) {
+      const [detail, heartbeatContext] = await Promise.all([
+        request(app).get(`/api/issues/${sourceIssueId}`).expect(200),
+        request(app).get(`/api/issues/${sourceIssueId}/heartbeat-context`).expect(200),
+      ]);
+      expect(detail.body.livenessPrimitive.type).toBe(type);
+      expect(heartbeatContext.body.issue.livenessPrimitive.type).toBe(type);
+    }
+
+    await expectLivenessType("none");
+
+    await db.update(issues).set({ status: "todo" }).where(eq(issues.id, blockerId));
+    await expectLivenessType("blocker");
+
+    await db.update(issues).set({ status: "done" }).where(eq(issues.id, blockerId));
+    await db
+      .update(issues)
+      .set({
+        executionState: {
+          status: "changes_requested",
+          currentStageId: randomUUID(),
+          currentStageIndex: 0,
+          currentStageType: "review",
+          currentParticipant: { type: "agent", agentId: managerId },
+          returnAssignee: { type: "agent", agentId: managerId },
+          completedStageIds: [],
+          lastDecisionId: randomUUID(),
+          lastDecisionOutcome: "changes_requested",
+        },
+      })
+      .where(eq(issues.id, sourceIssueId));
+    await expectLivenessType("none");
+  });
+
   it("projects recovery action metadata into the structured wake payload", async () => {
     const { companyId, managerId, coderId, sourceIssueId } = await seedCompany();
     const action = await issueRecoveryActionService(db).upsertSourceScoped({
