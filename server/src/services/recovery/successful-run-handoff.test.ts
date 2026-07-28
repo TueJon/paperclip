@@ -33,6 +33,7 @@ const issue = {
   assigneeAgentId: "agent-1",
   assigneeUserId: null,
   executionState: null,
+  livenessEpoch: 3,
 } as any;
 
 const agent = {
@@ -59,7 +60,7 @@ function decide(overrides: Partial<Parameters<typeof decideSuccessfulRunHandoff>
     hasActiveRoutineContinuation: false,
     budgetBlocked: false,
     idempotentWakeExists: false,
-    livenessEpoch: "epoch-1",
+    livenessEpochFingerprint: "epoch-1",
     ...overrides,
   });
 }
@@ -80,7 +81,8 @@ describe("successful run handoff decision", () => {
       missingDisposition: "clear_next_step",
       handoffAttempt: 1,
       maxHandoffAttempts: 1,
-      livenessEpoch: "epoch-1",
+      livenessEpoch: 3,
+      livenessEpochFingerprint: "epoch-1",
       resumeIntent: true,
       resumeFromRunId: "run-1",
       modelProfile: "cheap",
@@ -305,7 +307,7 @@ describe("successful run handoff decision", () => {
     expect(buildIssueLivenessEpochFingerprint(base)).toBe(first);
     expect(decide({
       run: { ...run, id: "recovery-run-with-new-id" },
-      livenessEpoch: first,
+      livenessEpochFingerprint: first,
     })).toMatchObject({
       kind: "enqueue",
       idempotencyKey: `finish_successful_run_handoff:issue-1:${first}:1`,

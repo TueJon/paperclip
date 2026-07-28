@@ -102,7 +102,15 @@ export function activeRoutineContinuationWhere(input: {
 type HeartbeatRunRow = typeof heartbeatRuns.$inferSelect;
 type IssueRow = Pick<
   typeof issues.$inferSelect,
-  "id" | "companyId" | "identifier" | "title" | "status" | "assigneeAgentId" | "assigneeUserId" | "executionState"
+  | "id"
+  | "companyId"
+  | "identifier"
+  | "title"
+  | "status"
+  | "assigneeAgentId"
+  | "assigneeUserId"
+  | "executionState"
+  | "livenessEpoch"
 >;
 type AgentRow = Pick<typeof agents.$inferSelect, "id" | "companyId" | "status">;
 type NoticeIssue = Pick<typeof issues.$inferSelect, "id" | "identifier" | "title" | "status">;
@@ -463,7 +471,7 @@ export function decideSuccessfulRunHandoff(input: {
   hasActiveRoutineContinuation: boolean;
   budgetBlocked: boolean;
   idempotentWakeExists: boolean;
-  livenessEpoch: string;
+  livenessEpochFingerprint: string;
 }): SuccessfulRunHandoffDecision {
   const { run, issue, agent } = input;
 
@@ -527,7 +535,10 @@ export function decideSuccessfulRunHandoff(input: {
     detectedProgressSummary: input.detectedProgressSummary,
     handoffAttempt: 1,
     maxHandoffAttempts: DEFAULT_MAX_SUCCESSFUL_RUN_HANDOFF_ATTEMPTS,
-    livenessEpoch: input.livenessEpoch,
+    // Raw monotonic epoch (matches the integer every other recovery writer stores
+    // under this key) — kept distinct from the composite dedup fingerprint below.
+    livenessEpoch: issue.livenessEpoch,
+    livenessEpochFingerprint: input.livenessEpochFingerprint,
     resumeIntent: true,
     followUpRequested: true,
     resumeFromRunId: run.id,
@@ -540,7 +551,7 @@ export function decideSuccessfulRunHandoff(input: {
     targetAgentId: run.agentId,
     idempotencyKey: buildFinishSuccessfulRunHandoffIdempotencyKey({
       issueId: issue.id,
-      livenessEpoch: input.livenessEpoch,
+      livenessEpoch: input.livenessEpochFingerprint,
     }),
     payload,
     instruction,

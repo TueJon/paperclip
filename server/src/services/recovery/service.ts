@@ -235,6 +235,25 @@ function readNonEmptyString(value: unknown): string | null {
   return typeof value === "string" && value.trim().length > 0 ? value : null;
 }
 
+function readInteger(value: unknown): number | null {
+  return typeof value === "number" && Number.isInteger(value) ? value : null;
+}
+
+// Pre-M1-split runs persisted contextSnapshot.livenessEpoch as the composite
+// `${issueId}:${epoch}:${causeCode}` fingerprint string (buildIssueLivenessEpochFingerprint)
+// instead of the raw integer. readInteger alone rejects that legacy string and falls
+// through to the sourceEpoch branch, producing a different fingerprint for in-flight
+// runs recorded before this deploy (TWB-5000 R7) — a one-time duplicate-recovery-action
+// window. Recover the epoch from the legacy composite form so the fingerprint stays
+// stable across the deploy boundary.
+export function readLegacyLivenessEpochFingerprintEpoch(value: unknown): number | null {
+  if (typeof value !== "string") return null;
+  const match = /^[^:]+:(\d+):[^:]+$/.exec(value);
+  if (!match) return null;
+  const epoch = Number(match[1]);
+  return Number.isInteger(epoch) ? epoch : null;
+}
+
 function summarizeRunFailureForIssueComment(run: LatestIssueRun) {
   if (!run) return null;
 
@@ -2778,14 +2797,16 @@ export function recoveryService(db: Db, deps: { enqueueWakeup: RecoveryWakeup })
     recoveryCause: StrandedRecoveryCause;
     latestRun: LatestIssueRun;
   }) {
-    const observedEpoch = readNonEmptyString(parseObject(input.latestRun?.contextSnapshot).livenessEpoch);
-    if (input.recoveryCause === SUCCESSFUL_RUN_MISSING_STATE_REASON && observedEpoch) {
+    const rawLivenessEpoch = parseObject(input.latestRun?.contextSnapshot).livenessEpoch;
+    const observedEpoch =
+      readInteger(rawLivenessEpoch) ?? readLegacyLivenessEpochFingerprintEpoch(rawLivenessEpoch);
+    if (input.recoveryCause === SUCCESSFUL_RUN_MISSING_STATE_REASON && observedEpoch !== null) {
       return [
         "source_scoped_recovery",
         input.issue.companyId,
         input.issue.id,
         input.recoveryCause,
-        observedEpoch,
+        String(observedEpoch),
       ].join(":");
     }
     if (input.recoveryCause === "workspace_validation_failed") {
@@ -4256,10 +4277,11 @@ export function recoveryService(db: Db, deps: { enqueueWakeup: RecoveryWakeup })
           }
 
           if (classification.baseBackoffMs > 0 && latestFinishedAt) {
+            // classifyContinuationFailure only ever returns baseBackoffMs 0 or
+            // CONTINUATION_RECOVERY_TRANSIENT_BASE_BACKOFF_MS, so this guard's true
+            // branch is always the transient-infra classification.
             const elapsed = Date.now() - latestFinishedAt.getTime();
-            const requiredDelay = classification.baseBackoffMs === CONTINUATION_RECOVERY_TRANSIENT_BASE_BACKOFF_MS
-              ? continuationRecoveryBackoffMs(consecutive)
-              : Math.min(15 * 60_000, classification.baseBackoffMs * Math.pow(2, Math.max(0, consecutive - 1)));
+            const requiredDelay = continuationRecoveryBackoffMs(consecutive);
             if (elapsed < requiredDelay) {
               result.skipped += 1;
               continue;
