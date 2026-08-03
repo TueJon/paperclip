@@ -1208,11 +1208,14 @@ describe.sequential("issue comment reopen routes", () => {
   });
 
   it("derives compact presentation for comments from source-scoped recovery runs", async () => {
+    // TWX: loadActorRunContext rejects a non-UUID run id before querying the
+    // uuid-typed heartbeat_runs column, so this fixture needs a real UUID.
+    const recoveryRunId = "55555555-5555-4555-8555-555555555555";
     mockIssueService.getById.mockResolvedValue(makeIssue("in_progress"));
     mockDbSelectWhere.mockImplementation(() => ({
       then: (onFulfilled: (rows: unknown[]) => unknown, onRejected?: (reason: unknown) => unknown) =>
         Promise.resolve([{
-          id: "run-1",
+          id: recoveryRunId,
           companyId: "company-1",
           agentId: "22222222-2222-4222-8222-222222222222",
           contextSnapshot: {
@@ -1222,7 +1225,9 @@ describe.sequential("issue comment reopen routes", () => {
         }]).then(onFulfilled, onRejected),
     }));
 
-    const res = await request(await installActor(createApp(), agentActor()))
+    const res = await request(
+      await installActor(createApp(), { ...agentActor(), runId: recoveryRunId }),
+    )
       .post("/api/issues/11111111-1111-4111-8111-111111111111/comments")
       .send({ body: "Recovered the execution path.\nHanded back to the original owner." });
 
@@ -1230,7 +1235,7 @@ describe.sequential("issue comment reopen routes", () => {
     expect(mockIssueService.addComment).toHaveBeenCalledWith(
       "11111111-1111-4111-8111-111111111111",
       "Recovered the execution path.\nHanded back to the original owner.",
-      { agentId: "22222222-2222-4222-8222-222222222222", userId: undefined, runId: "run-1" },
+      { agentId: "22222222-2222-4222-8222-222222222222", userId: undefined, runId: recoveryRunId },
       expect.objectContaining({
         authorType: "agent",
         presentation: {
@@ -2066,7 +2071,6 @@ describe.sequential("issue comment reopen routes", () => {
         }),
       }),
       mockTx,
-      expect.any(Array),
     );
     const updatePatch = mockIssueService.update.mock.calls[0]?.[1] as Record<string, any>;
     const decisionId = updatePatch.executionState.lastDecisionId;
