@@ -165,4 +165,25 @@ describe("hermes-local adapter onSpawn forwarding", () => {
       },
     });
   });
+
+  it("does not inherit PAPERCLIP_API_KEY without a harness token", async () => {
+    const previousApiKey = process.env.PAPERCLIP_API_KEY;
+    process.env.PAPERCLIP_API_KEY = "parent-process-key";
+
+    try {
+      const { ctx } = makeCtx();
+      await execute(ctx as any);
+
+      // This suite mocks the shared execution-target boundary (not
+      // server-utils), so assert on the env handed to that boundary — it is
+      // what runChildProcess receives downstream.
+      const mocked = vi.mocked(executionTargetUtils.runAdapterExecutionTargetProcess);
+      const lastCall = mocked.mock.calls[mocked.mock.calls.length - 1];
+      const opts = lastCall?.[4] as { env: Record<string, string> };
+      expect(opts.env.PAPERCLIP_API_KEY).toBeUndefined();
+    } finally {
+      if (previousApiKey === undefined) delete process.env.PAPERCLIP_API_KEY;
+      else process.env.PAPERCLIP_API_KEY = previousApiKey;
+    }
+  });
 });

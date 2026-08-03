@@ -15,6 +15,8 @@ import {
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
 import { heartbeatService } from "../services/heartbeat.ts";
+import { drainHeartbeatRunsToQuiescence } from "./helpers/drain-heartbeat-runs.js";
+import { runningProcesses } from "../adapters/index.ts";
 
 const mockAdapterExecute = vi.hoisted(() =>
   vi.fn(async () => ({
@@ -60,11 +62,41 @@ describeEmbeddedPostgres("heartbeat issue rewake throttle", () => {
   }, 20_000);
 
   afterEach(async () => {
-    const runIds = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns);
-    await Promise.all(
-      runIds.map(({ id }) => heartbeat.waitForRunExecutionDrain(id, { timeoutMs: 5_000 })),
-    );
-    await db.execute(sql.raw(`TRUNCATE TABLE "companies" CASCADE`));
+    runningProcesses.clear();
+    // Await every in-flight background heartbeat run to quiescence before the
+    // deletes below. A wakeup claims a run and dispatches its execution
+    // fire-and-forget, and that run can dispatch a follow-up wakeup, so a run or
+    // wakeup can still write heartbeat_runs and issues rows when teardown starts
+    // and would race the deletes (a heartbeat_runs delete deadlocks on the ON
+    // DELETE SET NULL cascade to issues). The shared drain also awaits an
+    // in-flight wakeup that is still before run registration, which a plain run
+    // table status poll cannot see.
+    await drainHeartbeatRunsToQuiescence(db, heartbeat);
+    // Post-run bookkeeping (run-event records, follow-up wake scheduling) can
+    // still write for a moment after a run reaches a terminal status, so a
+    // single delete sweep can hit a foreign-key violation when a late insert
+    // lands between two deletes. Retry the sweep until it goes through clean.
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        await db.delete(environmentLeases);
+        await db.delete(issueComments);
+        await db.delete(issues);
+        await db.delete(heartbeatRunEvents);
+        await db.delete(activityLog);
+        await db.delete(heartbeatRuns);
+        await db.delete(agentWakeupRequests);
+        await db.delete(agentRuntimeState);
+        await db.delete(agents);
+        await db.delete(environments);
+        await db.delete(executionWorkspaces);
+        await db.delete(companySkills);
+        await db.delete(companies);
+        break;
+      } catch (error) {
+        if (attempt >= 4) throw error;
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+    }
   });
 
   afterAll(async () => {
