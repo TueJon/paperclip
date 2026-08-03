@@ -745,7 +745,8 @@ export function createPluginWorkerHandle(
       // unrelated calls — e.g. a lingering notify scope blocking
       // `check-watches`), expose the set of active company scopes and let the
       // capability layer allow same-company calls and deny cross-company /
-      // all-company mismatches.
+      // all-company mismatches. With nothing active this falls through to the
+      // empty context, which the SDK gate rejects for a company-scoped call.
       const { companyIds, hasAllCompanyScope } = activeInvocationScopeSummary();
       if (hasAllCompanyScope) {
         return {

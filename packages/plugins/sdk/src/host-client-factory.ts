@@ -655,11 +655,7 @@ export function createHostClientHandlers(
       }
       return;
     }
-    const invocationScope = context?.invocationScope;
-    if (!invocationScope) return;
-    if (invocationScope.companyId === null) return;
-    const allowedCompanyId = readNonEmptyString(invocationScope.companyId);
-    if (!allowedCompanyId) return;
+    const allowedCompanyId = readNonEmptyString(context?.invocationScope?.companyId);
 
     if (requested.kind === "all") {
       if (method === "companies.list") return;
