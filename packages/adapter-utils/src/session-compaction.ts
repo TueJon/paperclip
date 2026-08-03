@@ -2,15 +2,23 @@ export interface SessionCompactionPolicy {
   enabled: boolean;
   maxSessionRuns: number;
   maxRawInputTokens: number;
+  maxCachedInputTokens: number;
   maxSessionAgeHours: number;
 }
+
+/**
+ * Shape adapters and external plugins may declare. `maxCachedInputTokens` was added after
+ * the plugin API shipped, so it stays optional here and is filled in during resolution.
+ */
+export type SessionCompactionPolicyInput = Omit<SessionCompactionPolicy, "maxCachedInputTokens"> &
+  Partial<Pick<SessionCompactionPolicy, "maxCachedInputTokens">>;
 
 export type NativeContextManagement = "confirmed" | "likely" | "unknown" | "none";
 
 export interface AdapterSessionManagement {
   supportsSessionResume: boolean;
   nativeContextManagement: NativeContextManagement;
-  defaultSessionCompaction: SessionCompactionPolicy;
+  defaultSessionCompaction: SessionCompactionPolicyInput;
 }
 
 export interface ResolvedSessionCompactionPolicy {
@@ -20,19 +28,37 @@ export interface ResolvedSessionCompactionPolicy {
   source: "adapter_default" | "agent_override" | "legacy_fallback";
 }
 
+/**
+ * Upper bound on the input a single session may pull before Paperclip forces a fresh one.
+ * Applied to both the raw and the cached input channel because adapters disagree on where
+ * resumed context lands: Codex reports it as `inputTokens`, Claude as cache reads. Bounding
+ * only one channel leaves the other unbounded.
+ *
+ * Sized from the TWX run sample behind TWX-2348: p50 0.6M, p90 3.8M, p99 10.4M cached input
+ * per session, worst observed 72.8M. A 20M ceiling sits above p99 in every measured lane, so
+ * it only truncates the pathological tail and leaves productive continuation chains alone.
+ */
+export const SESSION_INPUT_TOKEN_CEILING = 20_000_000;
+
 const DEFAULT_SESSION_COMPACTION_POLICY: SessionCompactionPolicy = {
   enabled: true,
   maxSessionRuns: 200,
   maxRawInputTokens: 2_000_000,
+  maxCachedInputTokens: SESSION_INPUT_TOKEN_CEILING,
   maxSessionAgeHours: 72,
 };
 
-// Adapters with native context management still participate in session resume,
-// but Paperclip should not rotate them using threshold-based compaction.
-const ADAPTER_MANAGED_SESSION_POLICY: SessionCompactionPolicy = {
+/**
+ * Adapters with native context management keep unlimited runs and age — they compact their
+ * own conversation, and rotating a productive chain on a run count would throw away context
+ * Paperclip cannot rebuild. They still get the token ceiling as a safety net, because native
+ * compaction bounds a single prompt, not how much input a long-lived session accumulates.
+ */
+export const ADAPTER_MANAGED_SESSION_POLICY: SessionCompactionPolicy = {
   enabled: true,
   maxSessionRuns: 0,
-  maxRawInputTokens: 0,
+  maxRawInputTokens: SESSION_INPUT_TOKEN_CEILING,
+  maxCachedInputTokens: SESSION_INPUT_TOKEN_CEILING,
   maxSessionAgeHours: 0,
 };
 
@@ -139,11 +165,13 @@ export function readSessionCompactionOverride(runtimeConfig: unknown): Partial<S
   const enabled = readBoolean(compaction.enabled);
   const maxSessionRuns = readNumber(compaction.maxSessionRuns);
   const maxRawInputTokens = readNumber(compaction.maxRawInputTokens);
+  const maxCachedInputTokens = readNumber(compaction.maxCachedInputTokens);
   const maxSessionAgeHours = readNumber(compaction.maxSessionAgeHours);
 
   if (enabled !== undefined) explicit.enabled = enabled;
   if (maxSessionRuns !== undefined) explicit.maxSessionRuns = maxSessionRuns;
   if (maxRawInputTokens !== undefined) explicit.maxRawInputTokens = maxRawInputTokens;
+  if (maxCachedInputTokens !== undefined) explicit.maxCachedInputTokens = maxCachedInputTokens;
   if (maxSessionAgeHours !== undefined) explicit.maxSessionAgeHours = maxSessionAgeHours;
 
   return explicit;
@@ -167,6 +195,8 @@ export function resolveSessionCompactionPolicy(
       enabled: explicitOverride.enabled ?? basePolicy.enabled,
       maxSessionRuns: explicitOverride.maxSessionRuns ?? basePolicy.maxSessionRuns,
       maxRawInputTokens: explicitOverride.maxRawInputTokens ?? basePolicy.maxRawInputTokens,
+      maxCachedInputTokens:
+        explicitOverride.maxCachedInputTokens ?? basePolicy.maxCachedInputTokens ?? 0,
       maxSessionAgeHours: explicitOverride.maxSessionAgeHours ?? basePolicy.maxSessionAgeHours,
     },
     adapterSessionManagement,
@@ -179,9 +209,69 @@ export function resolveSessionCompactionPolicy(
   };
 }
 
+export interface SessionRotationSignals {
+  /** Runs already recorded against the session, including the one that just finished. */
+  runCount: number;
+  /** Latest run's raw usage totals, or null when the adapter reported none. */
+  latestRawUsage: { inputTokens: number; cachedInputTokens: number } | null;
+  sessionAgeHours: number;
+}
+
+function formatTokenCount(value: number) {
+  return value.toLocaleString("en-US");
+}
+
+/**
+ * Decides whether a session has outgrown its policy, returning the human-readable reason
+ * recorded on the run (or null to keep resuming). Pure so the thresholds stay testable
+ * without a database.
+ */
+export function resolveSessionRotationReason(
+  policy: SessionCompactionPolicy,
+  signals: SessionRotationSignals,
+): string | null {
+  if (!policy.enabled || !hasSessionCompactionThresholds(policy)) return null;
+
+  const { runCount, latestRawUsage, sessionAgeHours } = signals;
+
+  if (policy.maxSessionRuns > 0 && runCount > policy.maxSessionRuns) {
+    return `session exceeded ${policy.maxSessionRuns} runs`;
+  }
+  if (
+    policy.maxRawInputTokens > 0 &&
+    latestRawUsage &&
+    latestRawUsage.inputTokens >= policy.maxRawInputTokens
+  ) {
+    return (
+      `session raw input reached ${formatTokenCount(latestRawUsage.inputTokens)} tokens ` +
+      `(threshold ${formatTokenCount(policy.maxRawInputTokens)})`
+    );
+  }
+  if (
+    policy.maxCachedInputTokens > 0 &&
+    latestRawUsage &&
+    latestRawUsage.cachedInputTokens >= policy.maxCachedInputTokens
+  ) {
+    return (
+      `session cached input reached ${formatTokenCount(latestRawUsage.cachedInputTokens)} tokens ` +
+      `(threshold ${formatTokenCount(policy.maxCachedInputTokens)})`
+    );
+  }
+  if (policy.maxSessionAgeHours > 0 && sessionAgeHours >= policy.maxSessionAgeHours) {
+    return `session age reached ${Math.floor(sessionAgeHours)} hours`;
+  }
+
+  return null;
+}
+
 export function hasSessionCompactionThresholds(policy: Pick<
   SessionCompactionPolicy,
-  "maxSessionRuns" | "maxRawInputTokens" | "maxSessionAgeHours"
+  "maxSessionRuns" | "maxRawInputTokens" | "maxCachedInputTokens" | "maxSessionAgeHours"
 >) {
-  return policy.maxSessionRuns > 0 || policy.maxRawInputTokens > 0 || policy.maxSessionAgeHours > 0;
+  return (
+    policy.maxSessionRuns > 0 ||
+    policy.maxRawInputTokens > 0 ||
+    policy.maxCachedInputTokens > 0 ||
+    policy.maxSessionAgeHours > 0
+  );
 }
