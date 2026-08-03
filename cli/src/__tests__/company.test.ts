@@ -752,6 +752,7 @@ describe("import selection catalog", () => {
           path: "COMPANY.md",
           name: "Source Co",
           description: null,
+          defaultAgentCwd: null,
           attachmentMaxBytes: null,
           brandColor: null,
           logoPath: null,
