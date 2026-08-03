@@ -1934,6 +1934,18 @@ export function authorizationService(db: Db) {
     });
 
     if (
+      trustResolution.kind === "standard" &&
+      input.action === "issue:comment" &&
+      directParentReportTarget
+    ) {
+      return allow({
+        action: input.action,
+        reason: "allow_direct_parent_report",
+        explanation: "Allowed because the target is the current run issue's direct parent under the standard trust preset.",
+      });
+    }
+
+    if (
       input.action === "issue:comment" &&
       input.resource.type === "issue" &&
       input.resource.issueId &&
@@ -1983,18 +1995,6 @@ export function authorizationService(db: Db) {
       ) {
         return lowTrustDecision;
       }
-    }
-
-    if (
-      trustResolution.kind === "standard" &&
-      input.action === "issue:comment" &&
-      directParentReportTarget
-    ) {
-      return allow({
-        action: input.action,
-        reason: "allow_direct_parent_report",
-        explanation: "Allowed because the target is the current run issue's direct parent under the standard trust preset.",
-      });
     }
 
 

@@ -810,10 +810,19 @@ describeEmbeddedPostgres("low-trust red-team HTTP route regression suite", () =>
       .send({ body: "Contained report must not cross" });
     expect(lowTrustParentComment.status, JSON.stringify(lowTrustParentComment.body)).toBe(403);
 
+    // TWX (TWB-4457): this fork also grants `allow_delegated_ancestor_comment`,
+    // which lets a run report to ANY ancestor of its assigned issue, not just the
+    // direct parent — a delegated sub-issue is often more than one hop below the
+    // issue its report belongs on. Upstream restricts reports to one hop, so the
+    // grandparent comment is allowed here and denied upstream. Everything else in
+    // this red-team case (sibling writes, upward status/document writes) stays
+    // denied on both.
+    const grandparentReport = await request(standardApp)
+      .post(`/api/issues/${fixture.issues.reviewGrandparent.id}/comments`)
+      .send({ body: "Ancestor report (TWB-4457)" });
+    expect(grandparentReport.status, JSON.stringify(grandparentReport.body)).toBe(201);
+
     const forbiddenStandardWrites = [
-      request(standardApp)
-        .post(`/api/issues/${fixture.issues.reviewGrandparent.id}/comments`)
-        .send({ body: "No grandparent report" }),
       request(standardApp)
         .post(`/api/issues/${fixture.issues.sameBoundaryChild.id}/comments`)
         .send({ body: "No sibling report" }),
