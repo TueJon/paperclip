@@ -61,6 +61,10 @@ function writeFileAtomic(filePath: string, contents: string, mode: number): void
   );
   try {
     fs.writeFileSync(temporaryPath, contents, { mode, flag: "wx" });
+    // `mode` on writeFileSync is masked by the process umask, so a hardened
+    // umask (the self-hosted runners set UMask=0077) silently downgrades an
+    // executable shim to 0700. chmod explicitly so the mode is deterministic.
+    fs.chmodSync(temporaryPath, mode);
     fs.renameSync(temporaryPath, filePath);
   } finally {
     fs.rmSync(temporaryPath, { force: true });
