@@ -3679,7 +3679,10 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
         `Authorization: Bearer ${bearerSecret} OPENAI_API_KEY=${apiKeySecret}`,
         { enabled: false },
       ),
-    ).toBe("Authorization: Bearer ***REDACTED*** OPENAI_API_KEY=***REDACTED***");
+      // TWX: server/src/redaction.ts treats `Authorization`/`Bearer` as secret
+      // LABELS too, so the scheme token is masked alongside the credential.
+      // Stricter than upstream's expectation, and still leaks nothing.
+    ).toBe("Authorization: ***REDACTED*** ***REDACTED*** OPENAI_API_KEY=***REDACTED***");
 
     mockAdapterExecute.mockResolvedValueOnce({
       exitCode: 0,
