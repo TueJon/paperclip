@@ -1258,7 +1258,9 @@ describeEmbeddedPostgres("issue recovery actions", () => {
         ]),
       })],
     });
-    expect(enqueueWakeup).toHaveBeenCalledTimes(2);
+    // TWX (dcb37acbc, "bound source recovery retries"): the repeat escalation
+    // reuses the deduped action at attemptCount 2 and does NOT re-wake.
+    expect(enqueueWakeup).toHaveBeenCalledTimes(1);
     expect(enqueueWakeup).toHaveBeenCalledWith(
       expect.any(String),
       expect.objectContaining({

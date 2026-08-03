@@ -3094,6 +3094,8 @@ export function recoveryService(db: Db, deps: { enqueueWakeup: RecoveryWakeup })
     latestRun: LatestIssueRun;
     recoveryCause: StrandedRecoveryCause;
   }) {
+    // TWX (dcb37acbc): bound source recovery retries — a repeat escalation of the
+    // same action must not re-wake the owner.
     if (input.action.attemptCount > 1) return;
     if (input.recoveryCause === "provider_quota" && !input.action.ownerAgentId) return;
     if (!input.action.ownerAgentId) return;
