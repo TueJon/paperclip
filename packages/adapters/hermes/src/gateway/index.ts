@@ -1,4 +1,5 @@
 import type { AdapterSessionManagement, ServerAdapterModule } from "@paperclipai/adapter-utils";
+import { ADAPTER_MANAGED_SESSION_POLICY } from "@paperclipai/adapter-utils";
 import { ADAPTER_LABEL, ADAPTER_TYPE } from "./shared/constants.js";
 import { execute, getConfigSchema, sessionCodec, testEnvironment } from "./server/index.js";
 
@@ -9,12 +10,7 @@ export const models: { id: string; label: string }[] = [];
 const sessionManagement: AdapterSessionManagement = {
   supportsSessionResume: true,
   nativeContextManagement: "confirmed",
-  defaultSessionCompaction: {
-    enabled: true,
-    maxSessionRuns: 0,
-    maxRawInputTokens: 0,
-    maxSessionAgeHours: 0,
-  },
+  defaultSessionCompaction: ADAPTER_MANAGED_SESSION_POLICY,
 };
 
 export const agentConfigurationDoc = `# hermes_gateway agent configuration

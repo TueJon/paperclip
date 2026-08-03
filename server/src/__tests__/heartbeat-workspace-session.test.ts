@@ -6,6 +6,10 @@ import { promisify } from "node:util";
 import { describe, expect, it, vi } from "vitest";
 import type { agents } from "@paperclipai/db";
 import { sessionCodec as codexSessionCodec } from "@paperclipai/adapter-codex-local/server";
+import {
+  SESSION_INPUT_TOKEN_CEILING,
+  resolveSessionRotationReason,
+} from "@paperclipai/adapter-utils";
 import { resolveDefaultAgentWorkspaceDir } from "../home-paths.js";
 import {
   applyPersistedExecutionWorkspaceConfig,
@@ -2862,19 +2866,36 @@ describe("prioritizeProjectWorkspaceCandidatesForRun", () => {
 });
 
 describe("parseSessionCompactionPolicy", () => {
-  it("disables Paperclip-managed rotation by default for codex and claude local", () => {
+  it("bounds natively-compacting adapters by tokens only, never by run count or age", () => {
     expect(parseSessionCompactionPolicy(buildAgent("codex_local"))).toEqual({
       enabled: true,
       maxSessionRuns: 0,
-      maxRawInputTokens: 0,
+      maxRawInputTokens: SESSION_INPUT_TOKEN_CEILING,
+      maxCachedInputTokens: SESSION_INPUT_TOKEN_CEILING,
       maxSessionAgeHours: 0,
     });
     expect(parseSessionCompactionPolicy(buildAgent("claude_local"))).toEqual({
       enabled: true,
       maxSessionRuns: 0,
-      maxRawInputTokens: 0,
+      maxRawInputTokens: SESSION_INPUT_TOKEN_CEILING,
+      maxCachedInputTokens: SESSION_INPUT_TOKEN_CEILING,
       maxSessionAgeHours: 0,
     });
+  });
+
+  // Rotation resolves the policy by adapter type, not from the registered adapter module, so
+  // a natively-compacting adapter that is missing from ADAPTER_SESSION_MANAGEMENT silently
+  // resolves to `enabled: false` and never rotates however large the session grows.
+  it("bounds every natively-compacting adapter, including the Hermes lanes", () => {
+    for (const adapterType of ["hermes_local", "hermes_gateway"]) {
+      expect(parseSessionCompactionPolicy(buildAgent(adapterType))).toEqual({
+        enabled: true,
+        maxSessionRuns: 0,
+        maxRawInputTokens: SESSION_INPUT_TOKEN_CEILING,
+        maxCachedInputTokens: SESSION_INPUT_TOKEN_CEILING,
+        maxSessionAgeHours: 0,
+      });
+    }
   });
 
   it("keeps conservative defaults for adapters without confirmed native compaction", () => {
@@ -2882,12 +2903,14 @@ describe("parseSessionCompactionPolicy", () => {
       enabled: true,
       maxSessionRuns: 200,
       maxRawInputTokens: 2_000_000,
+      maxCachedInputTokens: SESSION_INPUT_TOKEN_CEILING,
       maxSessionAgeHours: 72,
     });
     expect(parseSessionCompactionPolicy(buildAgent("opencode_local"))).toEqual({
       enabled: true,
       maxSessionRuns: 200,
       maxRawInputTokens: 2_000_000,
+      maxCachedInputTokens: SESSION_INPUT_TOKEN_CEILING,
       maxSessionAgeHours: 72,
     });
   });
@@ -2900,6 +2923,7 @@ describe("parseSessionCompactionPolicy", () => {
             sessionCompaction: {
               maxSessionRuns: 25,
               maxRawInputTokens: 500_000,
+              maxCachedInputTokens: 900_000,
             },
           },
         }),
@@ -2908,8 +2932,91 @@ describe("parseSessionCompactionPolicy", () => {
       enabled: true,
       maxSessionRuns: 25,
       maxRawInputTokens: 500_000,
+      maxCachedInputTokens: 900_000,
       maxSessionAgeHours: 0,
     });
+  });
+
+  it("lets an agent opt out of the token ceiling entirely", () => {
+    expect(
+      parseSessionCompactionPolicy(
+        buildAgent("claude_local", {
+          heartbeat: { sessionCompaction: { enabled: false } },
+        }),
+      ).enabled,
+    ).toBe(false);
+  });
+});
+
+describe("resolveSessionRotationReason", () => {
+  const nativePolicy = parseSessionCompactionPolicy(buildAgent("claude_local"));
+
+  const signals = (over: Partial<Parameters<typeof resolveSessionRotationReason>[1]> = {}) => ({
+    runCount: 1,
+    latestRawUsage: { inputTokens: 0, cachedInputTokens: 0 },
+    sessionAgeHours: 0,
+    ...over,
+  });
+
+  it("keeps a long, productive native continuation chain on its session", () => {
+    // The shape TWX-2348 must not disturb: hundreds of runs over weeks, well under the ceiling.
+    expect(
+      resolveSessionRotationReason(
+        nativePolicy,
+        signals({
+          runCount: 500,
+          latestRawUsage: { inputTokens: 200_000, cachedInputTokens: 10_400_000 },
+          sessionAgeHours: 24 * 30,
+        }),
+      ),
+    ).toBeNull();
+  });
+
+  it("rotates a native session once cached input crosses the ceiling", () => {
+    expect(
+      resolveSessionRotationReason(
+        nativePolicy,
+        signals({
+          latestRawUsage: { inputTokens: 200_000, cachedInputTokens: SESSION_INPUT_TOKEN_CEILING },
+        }),
+      ),
+    ).toBe("session cached input reached 20,000,000 tokens (threshold 20,000,000)");
+  });
+
+  it("rotates a native session on raw input when the adapter bills resumed context uncached", () => {
+    // Codex reports resumed context as inputTokens, so the cached channel alone would miss it.
+    expect(
+      resolveSessionRotationReason(
+        nativePolicy,
+        signals({ latestRawUsage: { inputTokens: 32_400_000, cachedInputTokens: 0 } }),
+      ),
+    ).toBe("session raw input reached 32,400,000 tokens (threshold 20,000,000)");
+  });
+
+  it("never rotates a native session on run count or age", () => {
+    expect(
+      resolveSessionRotationReason(
+        nativePolicy,
+        signals({ runCount: 100_000, sessionAgeHours: 10_000 }),
+      ),
+    ).toBeNull();
+  });
+
+  it("returns no reason when the adapter reported no usage", () => {
+    expect(resolveSessionRotationReason(nativePolicy, signals({ latestRawUsage: null }))).toBeNull();
+  });
+
+  it("returns no reason when compaction is disabled or has no thresholds", () => {
+    const overLimit = signals({
+      latestRawUsage: { inputTokens: 99_000_000, cachedInputTokens: 99_000_000 },
+    });
+    expect(resolveSessionRotationReason({ ...nativePolicy, enabled: false }, overLimit)).toBeNull();
+    expect(
+      resolveSessionRotationReason(
+        { ...nativePolicy, maxRawInputTokens: 0, maxCachedInputTokens: 0 },
+        overLimit,
+      ),
+    ).toBeNull();
   });
 });
 

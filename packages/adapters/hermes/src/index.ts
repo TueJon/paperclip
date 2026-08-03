@@ -14,6 +14,7 @@ import type {
   AdapterSessionManagement,
   ServerAdapterModule,
 } from "@paperclipai/adapter-utils";
+import { ADAPTER_MANAGED_SESSION_POLICY } from "@paperclipai/adapter-utils";
 
 import { ADAPTER_TYPE, ADAPTER_LABEL } from "./shared/constants.js";
 import {
@@ -49,12 +50,7 @@ export const models: { id: string; label: string }[] = [];
 const sessionManagement: AdapterSessionManagement = {
   supportsSessionResume: true,
   nativeContextManagement: "confirmed",
-  defaultSessionCompaction: {
-    enabled: true,
-    maxSessionRuns: 0,
-    maxRawInputTokens: 0,
-    maxSessionAgeHours: 0,
-  },
+  defaultSessionCompaction: ADAPTER_MANAGED_SESSION_POLICY,
 };
 
 function getRuntimeCommandSpec(config: Record<string, unknown>): AdapterRuntimeCommandSpec {

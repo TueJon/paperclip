@@ -42,16 +42,21 @@ export type {
 } from "./types.js";
 export type {
   SessionCompactionPolicy,
+  SessionCompactionPolicyInput,
+  SessionRotationSignals,
   NativeContextManagement,
   AdapterSessionManagement,
   ResolvedSessionCompactionPolicy,
 } from "./session-compaction.js";
 export {
+  ADAPTER_MANAGED_SESSION_POLICY,
   ADAPTER_SESSION_MANAGEMENT,
   LEGACY_SESSIONED_ADAPTER_TYPES,
+  SESSION_INPUT_TOKEN_CEILING,
   getAdapterSessionManagement,
   readSessionCompactionOverride,
   resolveSessionCompactionPolicy,
+  resolveSessionRotationReason,
   hasSessionCompactionThresholds,
 } from "./session-compaction.js";
 export {
