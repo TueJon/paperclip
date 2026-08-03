@@ -14,7 +14,12 @@ const durationsManifest = path.join(repoRoot, "scripts", "e2e-shard-durations.js
 const playwrightConfig = path.join(repoRoot, "tests", "e2e", "playwright.config.ts");
 const prWorkflow = path.join(repoRoot, ".github", "workflows", "pr.yml");
 
+// The partition helper is exercised at 3 shards (upstream's fan-out), but this
+// fork runs the lane as a single shard: every shard would land on the same
+// self-hosted host and collide on the fixed e2e app port and embedded-Postgres
+// port. WORKFLOW_SHARD_COUNT is what pr.yml's matrix must declare.
 const SHARD_COUNT = 3;
+const WORKFLOW_SHARD_COUNT = 1;
 
 function runShard(args) {
   const result = spawnSync(process.execPath, [script, ...args], { cwd: repoRoot, encoding: "utf8" });
@@ -131,15 +136,27 @@ test("pr.yml keeps a stable aggregate check named e2e over the shard matrix", ()
     shardLabel: match.groups.shardLabel,
   }));
 
-  assert.equal(matrixEntries.length, SHARD_COUNT, "the shard matrix must define exactly SHARD_COUNT entries");
+  assert.equal(
+    matrixEntries.length,
+    WORKFLOW_SHARD_COUNT,
+    "the shard matrix must define exactly WORKFLOW_SHARD_COUNT entries",
+  );
   assert.deepEqual(
     matrixEntries.map((entry) => entry.shardIndex).sort((a, b) => a - b),
-    Array.from({ length: SHARD_COUNT }, (_, index) => index),
+    Array.from({ length: WORKFLOW_SHARD_COUNT }, (_, index) => index),
     "the shard matrix must define each shard index exactly once",
   );
   for (const entry of matrixEntries) {
-    assert.equal(entry.shardCount, SHARD_COUNT, "each shard matrix entry must use the same SHARD_COUNT");
-    assert.equal(entry.shardLabel, `${entry.shardIndex + 1}/${SHARD_COUNT}`, "each shard label must match its index");
+    assert.equal(
+      entry.shardCount,
+      WORKFLOW_SHARD_COUNT,
+      "each shard matrix entry must use the same WORKFLOW_SHARD_COUNT",
+    );
+    assert.equal(
+      entry.shardLabel,
+      `${entry.shardIndex + 1}/${WORKFLOW_SHARD_COUNT}`,
+      "each shard label must match its index",
+    );
   }
 });
 

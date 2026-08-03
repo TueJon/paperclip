@@ -440,37 +440,28 @@ jobs:
     needs: [policy]
     runs-on: [self-hosted, Linux, X64, paperclip-ci]
     timeout-minutes: 30
-    # TWX (TWX-1934) bounds concurrent browser jobs on the shared self-hosted
-    # host. A single shared group cannot hold a matrix: GitHub keeps only ONE
-    # queued job per concurrency group, so with three shards the newest queued
-    # shard cancels the older one ("Canceling since a higher priority waiting
-    # request for paperclip-browser-vd-fw exists") and the lane can never
-    # complete. Scope the group per shard instead — each shard still serializes
-    # against re-runs of itself, and the host sees at most shard_count
-    # concurrent Chrome sets rather than an unbounded fan-out.
+    # TWX (TWX-1934): every browser-driving job on this fork's self-hosted host
+    # shares one concurrency group so Chrome instances never overlap.
     concurrency:
-      group: paperclip-browser-vd-fw-pr-e2e-${{ matrix.shard_index }}
+      group: paperclip-browser-vd-fw
       cancel-in-progress: false
     strategy:
       fail-fast: false
       matrix:
         include:
-          # The Playwright lane is pinned to workers=1 (tests/e2e/playwright.config.ts)
-          # because every spec shares one throwaway server and some toggle
-          # instance-level flags, so it can only be parallelized across runners.
-          # Each shard boots its own server, which keeps that isolation intact.
-          # Three shards let the ~3min smoke-lab spec ride alone while the rest
-          # of the catalog splits evenly, pulling this lane off the PR critical
-          # path (it was the slowest check at ~8min20s with two shards).
+          # Upstream shards this lane three ways because each shard boots its
+          # own throwaway server ON ITS OWN RUNNER. This fork runs every shard
+          # on the same self-hosted host, where they collide on the fixed e2e
+          # app port (3199) and the fixed embedded-Postgres port (54329) — the
+          # first shard wins and the others die with ECONNREFUSED. A shared
+          # browser concurrency group cannot fix that either: GitHub keeps only
+          # one queued job per group, so the queued shards cancel each other.
+          # Keep upstream's job/aggregate shape (and the `e2e` required-check
+          # name) but run a single shard here until the e2e stack takes both
+          # ports from the environment.
           - shard_index: 0
-            shard_count: 3
-            shard_label: 1/3
-          - shard_index: 1
-            shard_count: 3
-            shard_label: 2/3
-          - shard_index: 2
-            shard_count: 3
-            shard_label: 3/3
+            shard_count: 1
+            shard_label: 1/1
 
     steps:
       - name: Checkout repository
