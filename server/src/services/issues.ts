@@ -383,6 +383,27 @@ type DerivedIssueCommentAttribution = {
 };
 
 /**
+ * FK-safety fallback for NON-agent actors (system/user) that still supply a run
+ * id: resolve it only when the run exists in this company, so an unknown id
+ * becomes null instead of 500-ing the insert. Agent actors go through the
+ * stricter TWX ownership check (resolveOwnedRunId) instead.
+ */
+async function resolveCompanyRunId(
+  dbOrTx: any,
+  companyId: string,
+  runId: string | null | undefined,
+): Promise<string | null> {
+  const normalized = typeof runId === "string" ? runId.trim() : "";
+  if (!normalized || !isUuidLike(normalized)) return null;
+  const existing = await dbOrTx
+    .select({ id: heartbeatRuns.id })
+    .from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.id, normalized), eq(heartbeatRuns.companyId, companyId)))
+    .then((rows: Array<{ id: string }>) => rows[0] ?? null);
+  return existing?.id ?? null;
+}
+
+/**
  * Best-effort agent attribution for comments whose stored author is a non-human
  * sentinel (e.g. `local-board`). Callers MUST pre-filter `comments` to drop any
  * comment whose `authorUserId` maps to a genuine user profile so a real board /
@@ -8537,12 +8558,17 @@ export function issueService(db: Db) {
       const presentation = issueCommentPresentationSchema.nullable().parse(options?.presentation ?? null);
       const metadata = issueCommentMetadataSchema.nullable().parse(options?.metadata ?? null);
       const createdAt = options?.createdAt ? new Date(options.createdAt) : null;
-      const createdByRunId = await resolveOwnedRunId(dbOrTx, {
-        runId: actor.runId,
-        companyId: issue.companyId,
-        actorType: actor.agentId || actor.runAgentId ? "agent" : actor.userId ? "user" : "system",
-        agentId: actor.agentId ?? actor.runAgentId ?? null,
-      });
+      const commentActorType = actor.agentId || actor.runAgentId
+        ? "agent" as const
+        : actor.userId ? "user" as const : "system" as const;
+      const createdByRunId = commentActorType === "agent"
+        ? await resolveOwnedRunId(dbOrTx, {
+          runId: actor.runId,
+          companyId: issue.companyId,
+          actorType: commentActorType,
+          agentId: actor.agentId ?? actor.runAgentId ?? null,
+        })
+        : await resolveCompanyRunId(dbOrTx, issue.companyId, actor.runId);
       if (actor.runId && !createdByRunId) {
         logger.warn(
           { issueId, companyId: issue.companyId, runId: actor.runId },
