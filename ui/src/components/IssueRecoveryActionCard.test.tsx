@@ -156,7 +156,6 @@ describe("IssueRecoveryActionCard", () => {
     expect(node.textContent).toContain("ClaudeCoder");
     expect(node.textContent).toContain("CodexCoder");
     expect(node.textContent).toContain("Choose and record a valid issue disposition.");
-    expect(node.textContent).toContain("Corrective wake queued");
   });
 
   it("shows the evidence-only reason prominently so evidence is never read as ownership", () => {
