@@ -128,7 +128,10 @@ export async function evaluateQualityGates({
     ...lockfileResult.failures,
     ...aiAttributionResult.failures,
   ];
-  const informational = depsResult.informational ?? [];
+  const informational = [
+    ...(aiAttributionResult.informational ?? []),
+    ...(depsResult.informational ?? []),
+  ];
 
   return { passed: failures.length === 0, failures, informational };
 }

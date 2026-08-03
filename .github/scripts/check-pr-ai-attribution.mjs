@@ -118,7 +118,8 @@ export function findAiAttributionTrailers(message) {
 export async function checkAiAttribution(commits, expectedCommitCount = commits.length, options = {}) {
   const { branch, isUpstreamAncestor } = options;
 
-  if (Number.isInteger(expectedCommitCount) && expectedCommitCount > commits.length) {
+  const truncated = Number.isInteger(expectedCommitCount) && expectedCommitCount > commits.length;
+  if (truncated && !isManualSyncBranch(branch)) {
     return {
       passed: false,
       failures: [
@@ -127,6 +128,19 @@ export async function checkAiAttribution(commits, expectedCommitCount = commits.
       ],
     };
   }
+  // A manual-sync branch merges upstream wholesale, so exceeding the 250-commit
+  // API cap is expected and cannot be fixed by splitting or rebasing without
+  // discarding upstream's authored history. The commits beyond the cap are
+  // upstream ancestors by construction — exactly what the exemption below
+  // already forgives — so report the truncation instead of failing on it. The
+  // 250 commits the API does return are still checked in full.
+  const truncationNotes = truncated
+    ? [
+      `Inspected ${commits.length} of ${expectedCommitCount} PR commits for AI attribution ` +
+      '(GitHub caps the pull-request commit endpoint at 250). Allowed because this is a ' +
+      'manual-sync branch, where the commits beyond the cap are inherited upstream history.',
+    ]
+    : [];
 
   let violations = commits.flatMap(commit => {
     const trailers = findAiAttributionTrailers(commit.commit?.message ?? '');
@@ -150,7 +164,9 @@ export async function checkAiAttribution(commits, expectedCommitCount = commits.
   }
 
   if (violations.length === 0) {
-    return { passed: true, failures: [] };
+    return truncationNotes.length > 0
+      ? { passed: true, failures: [], informational: truncationNotes }
+      : { passed: true, failures: [] };
   }
 
   const sample = violations
@@ -161,6 +177,7 @@ export async function checkAiAttribution(commits, expectedCommitCount = commits.
 
   return {
     passed: false,
+    ...(truncationNotes.length > 0 ? { informational: truncationNotes } : {}),
     failures: [
       `AI-attribution trailer detected in ${violations.length} commit${violations.length === 1 ? '' : 's'}: ` +
       `${sample}${remainder}. Remove the AI Co-Authored-By/Generated-By/Assisted-By footer and rewrite the affected commit message. ` +
