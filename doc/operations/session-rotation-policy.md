@@ -31,9 +31,16 @@ The policy lives in `packages/adapter-utils/src/session-compaction.ts`.
 | `maxCachedInputTokens` | Rotate when the latest run reports this many cached input tokens | no cached-token limit |
 | `maxSessionAgeHours` | Rotate when the session reaches this age | no age limit |
 
-Every threshold is evaluated against the **latest run** of the session, in the order listed
-above. The first threshold that trips supplies the rotation reason recorded on the run. If
-`enabled` is false, or every threshold is `0`, the session never rotates.
+Thresholds are evaluated in the order listed above, and the first one that trips supplies the
+rotation reason recorded on the run. They read different signals:
+
+- `maxSessionRuns` compares against the number of runs recorded on the session, including the
+  run that just finished.
+- `maxRawInputTokens` and `maxCachedInputTokens` compare against the **latest run's** usage
+  totals. A session whose usage the adapter never reported is never rotated on tokens.
+- `maxSessionAgeHours` compares against the span between the session's oldest and latest runs.
+
+If `enabled` is false, or every threshold is `0`, the session never rotates.
 
 ### Why both token channels are checked
 
@@ -62,6 +69,13 @@ accumulates. `20M` sits above the 99th percentile of every measured lane.
 
 An adapter type that is in neither group gets the general thresholds with `enabled` derived
 from `LEGACY_SESSIONED_ADAPTER_TYPES`.
+
+> **Adding a natively-compacting adapter:** rotation resolves the policy from the
+> `ADAPTER_SESSION_MANAGEMENT` map **by adapter type**, not from the registered adapter
+> module. Declaring `sessionManagement` on the module alone is not enough — an adapter that
+> is missing from the map falls through to `LEGACY_SESSIONED_ADAPTER_TYPES`, resolves to
+> `enabled: false`, and is never rotated however large its sessions grow. Add the adapter to
+> both places and keep them in sync.
 
 ## Overriding the policy for one agent
 

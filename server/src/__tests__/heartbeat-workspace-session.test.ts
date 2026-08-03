@@ -2561,6 +2561,21 @@ describe("parseSessionCompactionPolicy", () => {
     });
   });
 
+  // Rotation resolves the policy by adapter type, not from the registered adapter module, so
+  // a natively-compacting adapter that is missing from ADAPTER_SESSION_MANAGEMENT silently
+  // resolves to `enabled: false` and never rotates however large the session grows.
+  it("bounds every natively-compacting adapter, including the Hermes lanes", () => {
+    for (const adapterType of ["hermes_local", "hermes_gateway"]) {
+      expect(parseSessionCompactionPolicy(buildAgent(adapterType))).toEqual({
+        enabled: true,
+        maxSessionRuns: 0,
+        maxRawInputTokens: SESSION_INPUT_TOKEN_CEILING,
+        maxCachedInputTokens: SESSION_INPUT_TOKEN_CEILING,
+        maxSessionAgeHours: 0,
+      });
+    }
+  });
+
   it("keeps conservative defaults for adapters without confirmed native compaction", () => {
     expect(parseSessionCompactionPolicy(buildAgent("cursor"))).toEqual({
       enabled: true,

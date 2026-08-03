@@ -114,6 +114,15 @@ export const ADAPTER_SESSION_MANAGEMENT: Record<string, AdapterSessionManagement
     nativeContextManagement: "confirmed",
     defaultSessionCompaction: ADAPTER_MANAGED_SESSION_POLICY,
   },
+  // Must stay in sync with the adapter module's own `sessionManagement` declaration
+  // (packages/adapters/hermes/src/gateway/index.ts). Rotation resolves the policy from this
+  // map by adapter type, not from the registered module, so an adapter that is missing here
+  // falls through to LEGACY_SESSIONED_ADAPTER_TYPES and resolves to `enabled: false`.
+  hermes_gateway: {
+    supportsSessionResume: true,
+    nativeContextManagement: "confirmed",
+    defaultSessionCompaction: ADAPTER_MANAGED_SESSION_POLICY,
+  },
 };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
