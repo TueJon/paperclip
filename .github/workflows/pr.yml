@@ -548,7 +548,7 @@ jobs:
     name: e2e
     if: ${{ always() }}
     needs: [e2e_shards]
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, paperclip-ci]
     timeout-minutes: 5
 
     steps:

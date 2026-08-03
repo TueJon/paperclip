@@ -51,10 +51,17 @@ jobs:
         id: tools-epoch
         run: echo "epoch=$(date -u +%G-W%V)" >> "$GITHUB_OUTPUT"
 
+      # TWX: self-hosted runners share a host, so pin pnpm's executable
+      # destination and content-addressed store under runner.temp
+      # (scripts/__tests__/release-verify-workflow.test.mjs enforces this).
+      - name: Configure isolated pnpm store
+        run: echo "NPM_CONFIG_STORE_DIR=$RUNNER_TEMP/pnpm-store/$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-docker" >> "$GITHUB_ENV"
+
       - name: Setup pnpm
         uses: pnpm/action-setup@v6
         with:
           version: 9.15.4
+          dest: ${{ runner.temp }}/setup-pnpm/${{ github.run_id }}-${{ github.run_attempt }}-docker
           run_install: false
 
       # No dependency cache here: this workflow publishes release images, and
@@ -180,7 +187,9 @@ jobs:
   # separate runner, so this one carries its own copy of the prep steps
   # (checkout through schema labels) — the accepted cost of that isolation.
   build-and-push-cloud:
-    runs-on: ubuntu-latest
+    # TWX: all Paperclip workflow jobs run on the dedicated self-hosted pools
+    # (scripts/__tests__/release-verify-workflow.test.mjs enforces this).
+    runs-on: [self-hosted, Linux, X64, paperclip-docker]
     timeout-minutes: 60
     steps:
       - name: Checkout
@@ -211,10 +220,17 @@ jobs:
         id: tools-epoch
         run: echo "epoch=$(date -u +%G-W%V)" >> "$GITHUB_OUTPUT"
 
+      # TWX: self-hosted runners share a host, so pin pnpm's executable
+      # destination and content-addressed store under runner.temp
+      # (scripts/__tests__/release-verify-workflow.test.mjs enforces this).
+      - name: Configure isolated pnpm store
+        run: echo "NPM_CONFIG_STORE_DIR=$RUNNER_TEMP/pnpm-store/$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-docker-cloud" >> "$GITHUB_ENV"
+
       - name: Setup pnpm
         uses: pnpm/action-setup@v6
         with:
           version: 9.15.4
+          dest: ${{ runner.temp }}/setup-pnpm/${{ github.run_id }}-${{ github.run_attempt }}-docker-cloud
           run_install: false
 
       # No dependency cache here: this workflow publishes release images, and
