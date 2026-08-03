@@ -42,10 +42,12 @@ export function isIssueWorkMode(value: unknown): value is IssueWorkMode {
   return value === "standard" || value === "ask" || value === "planning";
 }
 
-// TWX (PAP-139): `conferenceRoomChat` selects the conference-room NUX labels.
-// It defaults to false — the frozen master labels — so the upstream Task Chat
-// Redesign components can call these helpers without threading the flag.
-export function workModeMetaList(conferenceRoomChat = false): WorkModeMeta[] {
+// TWX (PAP-139): `conferenceRoomChat` selects the conference-room NUX labels
+// ("Agent"/"Plan"/"Ask mode") over the frozen master labels. It defaults to true
+// so upstream's Task Chat Redesign components — which expect the NUX labels —
+// can call these helpers without threading the flag; IssueChatThreadClassic
+// passes false explicitly.
+export function workModeMetaList(conferenceRoomChat = true): WorkModeMeta[] {
   return [
     {
       value: "standard",
@@ -74,18 +76,18 @@ export function workModeMetaList(conferenceRoomChat = false): WorkModeMeta[] {
   ];
 }
 
-export function workModeMetaFor(mode: IssueWorkMode, conferenceRoomChat = false): WorkModeMeta {
+export function workModeMetaFor(mode: IssueWorkMode, conferenceRoomChat = true): WorkModeMeta {
   const modes = workModeMetaList(conferenceRoomChat);
   return modes.find((meta) => meta.value === mode) ?? modes[0]!;
 }
 
-export function nextWorkMode(mode: IssueWorkMode, conferenceRoomChat = false): IssueWorkMode {
+export function nextWorkMode(mode: IssueWorkMode, conferenceRoomChat = true): IssueWorkMode {
   const modes = workModeMetaList(conferenceRoomChat);
   const index = modes.findIndex((meta) => meta.value === mode);
   return modes[(index + 1) % modes.length]?.value ?? "standard";
 }
 
-export function titleForPendingWorkMode(mode: IssueWorkMode, conferenceRoomChat = false): string {
+export function titleForPendingWorkMode(mode: IssueWorkMode, conferenceRoomChat = true): string {
   if (mode === "ask") {
     return "Ask mode for this submission. Click to change. The responsible will answer in this thread; no implementation work.";
   }
