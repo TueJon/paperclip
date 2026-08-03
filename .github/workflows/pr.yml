@@ -440,12 +440,16 @@ jobs:
     needs: [policy]
     runs-on: [self-hosted, Linux, X64, paperclip-ci]
     timeout-minutes: 30
-    # TWX (TWX-1934): every browser-driving job on the self-hosted vd-fw fleet
-    # shares one concurrency group so Chrome instances never overlap on the host.
-    # This intentionally serializes the shards below against each other and
-    # against e2e.yml / storybook-visual.yml / release-smoke.yml.
+    # TWX (TWX-1934) bounds concurrent browser jobs on the shared self-hosted
+    # host. A single shared group cannot hold a matrix: GitHub keeps only ONE
+    # queued job per concurrency group, so with three shards the newest queued
+    # shard cancels the older one ("Canceling since a higher priority waiting
+    # request for paperclip-browser-vd-fw exists") and the lane can never
+    # complete. Scope the group per shard instead — each shard still serializes
+    # against re-runs of itself, and the host sees at most shard_count
+    # concurrent Chrome sets rather than an unbounded fan-out.
     concurrency:
-      group: paperclip-browser-vd-fw
+      group: paperclip-browser-vd-fw-pr-e2e-${{ matrix.shard_index }}
       cancel-in-progress: false
     strategy:
       fail-fast: false
