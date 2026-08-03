@@ -44,6 +44,11 @@ describe("ACPX Paperclip API preflight cleanup", () => {
     );
     tempRoots.push(root);
     const stopPaperclipBridge = vi.fn(async () => {});
+    const stopProcessSessionBridge = vi.fn(async () => {});
+    executionTargetMocks.startProcessSessionBridge.mockResolvedValue({
+      agentCommand: "/tmp/agent-proxy",
+      stop: stopProcessSessionBridge,
+    });
     executionTargetMocks.startPaperclipBridge.mockResolvedValue({
       env: {
         PAPERCLIP_API_URL: "http://127.0.0.1:43100",
@@ -84,7 +89,19 @@ describe("ACPX Paperclip API preflight cleanup", () => {
           transport: "sandbox",
           providerKey: "test-sandbox",
           remoteCwd: "/workspace",
-          runner: { execute: vi.fn() },
+          // Upstream's bring-up stages the workspace through the runner before
+          // the bridges start, so the runner must return a real exec result.
+          runner: {
+            execute: vi.fn(async () => ({
+              exitCode: 0,
+              signal: null,
+              timedOut: false,
+              stdout: "",
+              stderr: "",
+              pid: null,
+              startedAt: new Date().toISOString(),
+            })),
+          },
         },
         onLog: async () => {},
         onMeta: async () => {},
@@ -93,7 +110,11 @@ describe("ACPX Paperclip API preflight cleanup", () => {
 
     expect(executionTargetMocks.startPaperclipBridge).toHaveBeenCalledTimes(1);
     expect(executionTargetMocks.preflight).toHaveBeenCalledTimes(1);
-    expect(executionTargetMocks.startProcessSessionBridge).not.toHaveBeenCalled();
+    // Upstream brings both sandbox bridges up concurrently, so the preflight now
+    // runs after they settle rather than between them. What matters is unchanged:
+    // the run fails before the executor launches and every started bridge stops.
+    expect(executionTargetMocks.startProcessSessionBridge).toHaveBeenCalledTimes(1);
     expect(stopPaperclipBridge).toHaveBeenCalledTimes(1);
+    expect(stopProcessSessionBridge).toHaveBeenCalledTimes(1);
   });
 });
