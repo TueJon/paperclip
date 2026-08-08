@@ -34,6 +34,7 @@ import {
   WORKSPACE_BUSY_HOLDER_STALE_AFTER_MS,
   WORKSPACE_BUSY_RETRY_BASE_DELAY_MS,
   WORKSPACE_BUSY_RETRY_JITTER_MS,
+  WORKSPACE_BUSY_RETRY_MAX_DELAY_MS,
   WORKSPACE_BUSY_RETRY_REASON,
   WORKSPACE_BUSY_RETRY_WAKE_REASON,
   computeWorkspaceBusyRetryDelayMs,
@@ -52,21 +53,38 @@ if (!embeddedPostgresSupport.supported) {
 }
 
 describe("computeWorkspaceBusyRetryDelayMs", () => {
-  it("stays within the base-delay-to-base-plus-jitter window", () => {
-    expect(computeWorkspaceBusyRetryDelayMs(() => 0)).toBe(WORKSPACE_BUSY_RETRY_BASE_DELAY_MS);
-    expect(computeWorkspaceBusyRetryDelayMs(() => 0.5)).toBe(
+  it("stays within the base-delay-to-base-plus-jitter window on the first attempt", () => {
+    expect(computeWorkspaceBusyRetryDelayMs(0, () => 0)).toBe(WORKSPACE_BUSY_RETRY_BASE_DELAY_MS);
+    expect(computeWorkspaceBusyRetryDelayMs(0, () => 0.5)).toBe(
       WORKSPACE_BUSY_RETRY_BASE_DELAY_MS + WORKSPACE_BUSY_RETRY_JITTER_MS / 2,
     );
-    expect(computeWorkspaceBusyRetryDelayMs(() => 1)).toBe(
+    expect(computeWorkspaceBusyRetryDelayMs(0, () => 1)).toBe(
       WORKSPACE_BUSY_RETRY_BASE_DELAY_MS + WORKSPACE_BUSY_RETRY_JITTER_MS,
     );
   });
 
   it("clamps out-of-range random sources instead of leaving the window", () => {
-    expect(computeWorkspaceBusyRetryDelayMs(() => -5)).toBe(WORKSPACE_BUSY_RETRY_BASE_DELAY_MS);
-    expect(computeWorkspaceBusyRetryDelayMs(() => 7)).toBe(
+    expect(computeWorkspaceBusyRetryDelayMs(0, () => -5)).toBe(WORKSPACE_BUSY_RETRY_BASE_DELAY_MS);
+    expect(computeWorkspaceBusyRetryDelayMs(0, () => 7)).toBe(
       WORKSPACE_BUSY_RETRY_BASE_DELAY_MS + WORKSPACE_BUSY_RETRY_JITTER_MS,
     );
+  });
+
+  it("doubles the base delay per attempt until it hits the cap", () => {
+    expect(computeWorkspaceBusyRetryDelayMs(1, () => 0)).toBe(WORKSPACE_BUSY_RETRY_BASE_DELAY_MS * 2);
+    expect(computeWorkspaceBusyRetryDelayMs(2, () => 0)).toBe(WORKSPACE_BUSY_RETRY_BASE_DELAY_MS * 4);
+    expect(computeWorkspaceBusyRetryDelayMs(3, () => 0)).toBe(WORKSPACE_BUSY_RETRY_MAX_DELAY_MS);
+  });
+
+  it("caps the exponential growth at WORKSPACE_BUSY_RETRY_MAX_DELAY_MS", () => {
+    expect(computeWorkspaceBusyRetryDelayMs(10, () => 0)).toBe(WORKSPACE_BUSY_RETRY_MAX_DELAY_MS);
+    expect(computeWorkspaceBusyRetryDelayMs(10, () => 1)).toBe(
+      WORKSPACE_BUSY_RETRY_MAX_DELAY_MS + WORKSPACE_BUSY_RETRY_JITTER_MS,
+    );
+  });
+
+  it("treats a negative attempt as attempt 0", () => {
+    expect(computeWorkspaceBusyRetryDelayMs(-1, () => 0)).toBe(WORKSPACE_BUSY_RETRY_BASE_DELAY_MS);
   });
 });
 
@@ -713,6 +731,16 @@ describeEmbeddedPostgres("shared-workspace run serialization", () => {
       scheduledRetryAttempt: priorAttempts + 1,
       scheduledRetryReason: WORKSPACE_BUSY_RETRY_REASON,
     });
+
+    // Assert the actual delay, not just the attempt counter: a regression that
+    // resets deferralAttempt to 0 at the reason guard would still pass the
+    // toMatchObject check above but bring back the workspace_busy storm.
+    const nextDueMs = new Date(nextRetry!.scheduledRetryAt!).getTime();
+    const cancelledAtMs = new Date(finishedRun!.finishedAt!).getTime();
+    expect(nextDueMs).toBeGreaterThanOrEqual(cancelledAtMs + WORKSPACE_BUSY_RETRY_MAX_DELAY_MS);
+    expect(nextDueMs).toBeLessThanOrEqual(
+      cancelledAtMs + WORKSPACE_BUSY_RETRY_MAX_DELAY_MS + WORKSPACE_BUSY_RETRY_JITTER_MS,
+    );
 
     const holderRun = await heartbeat.getRun(fixture.holderRunId);
     expect(holderRun?.status).toBe("running");

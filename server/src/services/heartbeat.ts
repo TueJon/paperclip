@@ -438,6 +438,16 @@ export const WORKSPACE_BUSY_RETRY_WAKE_REASON = "workspace_busy_retry";
 export const WORKSPACE_BUSY_ERROR_CODE = "workspace_busy";
 export const WORKSPACE_BUSY_RETRY_BASE_DELAY_MS = 60 * 1000;
 export const WORKSPACE_BUSY_RETRY_JITTER_MS = 60 * 1000;
+// Ceiling for the exponential backoff below. A holder that stays busy for
+// hours (TWX-2817: 954 dispatch-then-cancel cycles against one held
+// workspace in a day) must not keep every deferred retry polling every
+// 60-120s for the whole hold — that is a thundering herd against a single
+// lock with near-zero chance of succeeding early. Capping growth at 5
+// minutes bounds "how stale can workspace-free detection be" while cutting
+// retry volume by roughly 5x on long holds; it intentionally is not
+// uncapped/backoff-forever, since responsiveness still matters for the
+// common case of short holds.
+export const WORKSPACE_BUSY_RETRY_MAX_DELAY_MS = 5 * 60 * 1000;
 // A running run stops counting as a shared-workspace holder once it has been
 // silent this long. This is recovery's own "suspicious silence" bar for active
 // runs (scanSilentActiveRuns escalates such runs), so a zombie holder cannot
@@ -532,9 +542,19 @@ function isWorkspaceBusyDeferral(error: unknown): error is WorkspaceBusyDeferral
   return error instanceof WorkspaceBusyDeferral;
 }
 
-export function computeWorkspaceBusyRetryDelayMs(random: () => number = Math.random) {
+// Exponential backoff on deferralAttempt, capped at WORKSPACE_BUSY_RETRY_MAX_DELAY_MS,
+// plus the same jitter window as before. attempt 0 (a run's first
+// workspace_busy deferral) is unchanged from the prior constant delay, so a
+// short hold still resolves within ~60-120s; only a holder that keeps
+// blocking across many attempts backs off further.
+export function computeWorkspaceBusyRetryDelayMs(
+  attempt = 0,
+  random: () => number = Math.random,
+) {
   const jitter = Math.min(Math.max(random(), 0), 1);
-  return WORKSPACE_BUSY_RETRY_BASE_DELAY_MS + Math.floor(jitter * WORKSPACE_BUSY_RETRY_JITTER_MS);
+  const exponentialBaseMs = WORKSPACE_BUSY_RETRY_BASE_DELAY_MS * Math.pow(2, Math.max(attempt, 0));
+  const cappedBaseMs = Math.min(exponentialBaseMs, WORKSPACE_BUSY_RETRY_MAX_DELAY_MS);
+  return cappedBaseMs + Math.floor(jitter * WORKSPACE_BUSY_RETRY_JITTER_MS);
 }
 
 // True for the retry of a workspace-busy deferral whose original run did NOT
@@ -12010,7 +12030,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
         // Always admit the next attempt: workspace-busy deferral is bounded by
         // holder liveness, not by an attempt counter.
         maxAttempts: (cancelledRun.scheduledRetryAttempt ?? 0) + 1,
-        delayMs: computeWorkspaceBusyRetryDelayMs(),
+        delayMs: computeWorkspaceBusyRetryDelayMs(deferral.deferralAttempt),
       }).catch((scheduleErr) => {
         logger.error(
           { err: scheduleErr, runId: run.id },
