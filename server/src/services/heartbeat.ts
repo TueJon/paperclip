@@ -448,6 +448,8 @@ export const WORKSPACE_BUSY_RETRY_JITTER_MS = 60 * 1000;
 // uncapped/backoff-forever, since responsiveness still matters for the
 // common case of short holds.
 export const WORKSPACE_BUSY_RETRY_MAX_DELAY_MS = 5 * 60 * 1000;
+export const WORKSPACE_BUSY_SESSION_ROTATION_REASON =
+  "workspace-busy continuation starts a fresh session to bound replayed context";
 // A running run stops counting as a shared-workspace holder once it has been
 // silent this long. This is recovery's own "suspicious silence" bar for active
 // runs (scanSilentActiveRuns escalates such runs), so a zombie holder cannot
@@ -8501,6 +8503,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
     sessionId: string | null;
     issueId: string | null;
     continuationSummaryBody?: string | null;
+    forcedRotationReason?: string | null;
   }): Promise<SessionCompactionDecision> {
     const { agent, sessionId, issueId } = input;
     if (!sessionId) {
@@ -8512,8 +8515,12 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
       };
     }
 
+    const forcedRotationReason = readNonEmptyString(input.forcedRotationReason);
     const policy = parseSessionCompactionPolicy(agent);
-    if (!policy.enabled || !hasSessionCompactionThresholds(policy)) {
+    if (
+      !forcedRotationReason &&
+      (!policy.enabled || !hasSessionCompactionThresholds(policy))
+    ) {
       return {
         rotate: false,
         reason: null,
@@ -8536,7 +8543,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
       .orderBy(desc(heartbeatRuns.createdAt))
       .limit(fetchLimit);
 
-    if (runs.length === 0) {
+    if (runs.length === 0 && !forcedRotationReason) {
       return {
         rotate: false,
         reason: null,
@@ -8559,13 +8566,15 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
           )
         : 0;
 
-    const reason = resolveSessionRotationReason(policy, {
-      runCount: runs.length,
-      latestRawUsage,
-      sessionAgeHours,
-    });
+    const reason =
+      forcedRotationReason ??
+      resolveSessionRotationReason(policy, {
+        runCount: runs.length,
+        latestRawUsage,
+        sessionAgeHours,
+      });
 
-    if (!reason || !latestRun) {
+    if (!reason) {
       return {
         rotate: false,
         reason: null,
@@ -8587,7 +8596,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
       readNonEmptyString(latestSummary?.summary) ??
       readNonEmptyString(latestSummary?.result) ??
       readNonEmptyString(latestSummary?.message) ??
-      readNonEmptyString(latestRun.error);
+      readNonEmptyString(latestRun?.error);
 
     const handoffMarkdown = [
       "Paperclip session handoff:",
@@ -8607,7 +8616,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
       rotate: true,
       reason,
       handoffMarkdown,
-      previousRunId: latestRun.id,
+      previousRunId: latestRun?.id ?? null,
     };
   }
 
@@ -15710,16 +15719,28 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
       stripPaperclipSessionMetadataFromSessionParams(runtimeSessionParams),
     );
 
+    const workspaceBusySessionRotation =
+      run.scheduledRetryReason === WORKSPACE_BUSY_RETRY_REASON &&
+      (run.scheduledRetryAttempt ?? 0) > 0;
+    const sessionIdForCompaction = workspaceBusySessionRotation
+      ? truncateDisplayId(
+          taskSession?.sessionDisplayId ??
+            readNonEmptyString(taskSessionRawParams?.sessionId),
+        ) ?? previousSessionDisplayId ?? runtimeSessionIdForAdapter
+      : previousSessionDisplayId ?? runtimeSessionIdForAdapter;
     const sessionCompaction = await evaluateSessionCompaction({
       agent,
-      sessionId: previousSessionDisplayId ?? runtimeSessionIdForAdapter,
+      sessionId: sessionIdForCompaction,
       issueId,
       continuationSummaryBody: continuationSummary?.body ?? null,
+      forcedRotationReason: workspaceBusySessionRotation
+        ? WORKSPACE_BUSY_SESSION_ROTATION_REASON
+        : null,
     });
     if (sessionCompaction.rotate) {
       context.paperclipSessionHandoffMarkdown = sessionCompaction.handoffMarkdown;
       context.paperclipSessionRotationReason = sessionCompaction.reason;
-      context.paperclipPreviousSessionId = previousSessionDisplayId ?? runtimeSessionIdForAdapter;
+      context.paperclipPreviousSessionId = sessionIdForCompaction;
       runtimeSessionIdForAdapter = null;
       runtimeSessionParamsForAdapter = null;
       previousSessionDisplayId = null;

@@ -19,6 +19,30 @@ session on the next heartbeat. It injects a handoff block into the new session t
 Rotation does not touch issue state, and it does not touch the execution workspace or the
 worktree. Those are resolved separately on every run.
 
+## Workspace-busy continuation bound
+
+A run targeting a shared project workspace is stopped before adapter dispatch when another
+live run holds that workspace. `finalizeWorkspaceBusyDeferral` in
+`server/src/services/heartbeat.ts` cancels that no-op run and
+`scheduleBoundedRetryForRun` creates a `workspace_busy_retry` continuation. The scheduled
+run deliberately inherits the task key and saved adapter session so the issue and execution
+lock are not dropped while the holder remains live.
+
+That inheritance used to have an unbounded context side effect. Backoff capped how often the
+lock was polled, but every continuation that eventually reached adapter dispatch still
+resumed the same long-lived session. Repeated contention episodes therefore replayed and
+grew the old session until the general token ceiling happened to observe a sufficiently
+large usage report. A session-compaction override could disable even that ceiling.
+
+Paperclip now treats the first productive run after any workspace-busy deferral as a
+mandatory rotation boundary. The retry chain may continue waiting as long as the holder is
+live, but when the workspace frees, `evaluateSessionCompaction` starts a fresh adapter
+session and injects the normal bounded handoff (last run summary plus up to 1,500 characters
+of the issue continuation summary). Issue status, assignee, execution lock, workspace, and
+routine cadence are unchanged. This safeguard is independent of per-agent compaction
+overrides: disabling ordinary threshold-based rotation does not permit a workspace-busy
+retry to replay an unbounded session.
+
 ## Policy fields
 
 The policy lives in `packages/adapter-utils/src/session-compaction.ts`.
@@ -96,8 +120,8 @@ clamped at `0`, and booleans accept `true`/`false`, `1`/`0`, `yes`/`no`, `on`/`o
 `heartbeat.sessionRotation` and a top-level `sessionCompaction` are accepted as aliases for
 the same object.
 
-To restore fully unbounded sessions for one agent, set every threshold to `0`, or set
-`"enabled": false`.
+To disable ordinary threshold-based rotation for one agent, set every threshold to `0`, or
+set `"enabled": false`. The workspace-busy continuation bound above still applies.
 
 ## External adapter plugins
 
