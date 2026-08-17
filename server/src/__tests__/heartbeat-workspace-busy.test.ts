@@ -102,6 +102,7 @@ describeEmbeddedPostgres("shared-workspace run serialization", () => {
     sessionParams: Record<string, unknown> | null;
     context: Record<string, unknown>;
   }> = [];
+  let nextExecutionError: Error | null = null;
 
   beforeAll(async () => {
     tempDb = await startEmbeddedPostgresTestDatabase("paperclip-heartbeat-workspace-busy-");
@@ -125,6 +126,11 @@ describeEmbeddedPostgres("shared-workspace run serialization", () => {
           sessionParams: input.runtime.sessionParams,
           context: input.context,
         });
+        if (nextExecutionError) {
+          const error = nextExecutionError;
+          nextExecutionError = null;
+          throw error;
+        }
         return {
           exitCode: 0,
           signal: null,
@@ -153,6 +159,7 @@ describeEmbeddedPostgres("shared-workspace run serialization", () => {
     await cleanupFixture();
     executedRunIds.length = 0;
     executedInputs.length = 0;
+    nextExecutionError = null;
   });
 
   afterAll(async () => {
@@ -358,6 +365,54 @@ describeEmbeddedPostgres("shared-workspace run serialization", () => {
       issueId,
       nonAssigneeAgentId,
     };
+  }
+
+  async function seedLongTaskSession(
+    fixture: WorkspaceFixture,
+    longSessionId: string,
+  ) {
+    const longSessionRunId = randomUUID();
+    const now = new Date();
+    await db
+      .update(agents)
+      .set({
+        runtimeConfig: {
+          heartbeat: {
+            wakeOnDemand: true,
+            maxConcurrentRuns: 1,
+            sessionCompaction: { enabled: false },
+          },
+        },
+      })
+      .where(eq(agents.id, fixture.agentId));
+    await db.insert(heartbeatRuns).values({
+      id: longSessionRunId,
+      companyId: fixture.companyId,
+      agentId: fixture.agentId,
+      invocationSource: "assignment",
+      triggerDetail: "system",
+      status: "succeeded",
+      sessionIdAfter: longSessionId,
+      usageJson: {
+        rawInputTokens: 500_000,
+        rawCachedInputTokens: 19_000_000,
+      },
+      resultJson: { summary: "Implemented the latest bounded unit of work." },
+      contextSnapshot: { issueId: fixture.issueId, wakeReason: "issue_assigned" },
+      finishedAt: now,
+      createdAt: now,
+      updatedAt: now,
+    });
+    await db.insert(agentTaskSessions).values({
+      companyId: fixture.companyId,
+      agentId: fixture.agentId,
+      adapterType: WORKSPACE_BUSY_TEST_ADAPTER,
+      taskKey: fixture.issueId,
+      sessionParamsJson: { sessionId: longSessionId },
+      sessionDisplayId: longSessionId,
+      lastRunId: longSessionRunId,
+    });
+    return longSessionRunId;
   }
 
   it("defers a run whose issue targets a busy shared workspace and schedules a bounded retry", async () => {
@@ -667,7 +722,6 @@ describeEmbeddedPostgres("shared-workspace run serialization", () => {
     // dispatch alongside the live holder.
     const priorAttempts = 10;
     const priorRunId = randomUUID();
-    const longSessionRunId = randomUUID();
     const longSessionId = "long-lived-workspace-session";
     const wakeupId = randomUUID();
     const retryRunId = randomUUID();
@@ -677,45 +731,7 @@ describeEmbeddedPostgres("shared-workspace run serialization", () => {
     // Model the pathological lane: a long-lived task session is still saved
     // after substantial cached input. Disable the ordinary token policy so
     // this test proves the workspace-busy rule is an independent hard bound.
-    await db
-      .update(agents)
-      .set({
-        runtimeConfig: {
-          heartbeat: {
-            wakeOnDemand: true,
-            maxConcurrentRuns: 1,
-            sessionCompaction: { enabled: false },
-          },
-        },
-      })
-      .where(eq(agents.id, fixture.agentId));
-    await db.insert(heartbeatRuns).values({
-      id: longSessionRunId,
-      companyId: fixture.companyId,
-      agentId: fixture.agentId,
-      invocationSource: "assignment",
-      triggerDetail: "system",
-      status: "succeeded",
-      sessionIdAfter: longSessionId,
-      usageJson: {
-        rawInputTokens: 500_000,
-        rawCachedInputTokens: 19_000_000,
-      },
-      resultJson: { summary: "Implemented the latest bounded unit of work." },
-      contextSnapshot: { issueId: fixture.issueId, wakeReason: "issue_assigned" },
-      finishedAt: now,
-      createdAt: now,
-      updatedAt: now,
-    });
-    await db.insert(agentTaskSessions).values({
-      companyId: fixture.companyId,
-      agentId: fixture.agentId,
-      adapterType: WORKSPACE_BUSY_TEST_ADAPTER,
-      taskKey: fixture.issueId,
-      sessionParamsJson: { sessionId: longSessionId },
-      sessionDisplayId: longSessionId,
-      lastRunId: longSessionRunId,
-    });
+    await seedLongTaskSession(fixture, longSessionId);
 
     await db.insert(heartbeatRuns).values({
       id: priorRunId,
@@ -840,6 +856,23 @@ describeEmbeddedPostgres("shared-workspace run serialization", () => {
     expect(String(executed?.context.paperclipSessionHandoffMarkdown)).toContain(
       "Continue from the current task state. Rebuild only the minimum context you need.",
     );
+    expect(productiveRetry?.sessionIdAfter).toBeNull();
+    await expect
+      .poll(
+        () =>
+          db
+            .select()
+            .from(agentTaskSessions)
+            .where(
+              and(
+                eq(agentTaskSessions.agentId, fixture.agentId),
+                eq(agentTaskSessions.taskKey, fixture.issueId),
+              ),
+            )
+            .then((rows) => rows[0] ?? null),
+        { timeout: 5_000, interval: 50 },
+      )
+      .toBeNull();
 
     const issueRow = await db
       .select({ status: issues.status, assigneeAgentId: issues.assigneeAgentId })
@@ -847,5 +880,80 @@ describeEmbeddedPostgres("shared-workspace run serialization", () => {
       .where(eq(issues.id, fixture.issueId))
       .then((rows) => rows[0] ?? null);
     expect(issueRow).toEqual({ status: "in_progress", assigneeAgentId: fixture.agentId });
+  });
+
+  it("does not resurrect the old session when a rotated workspace-busy continuation fails", async () => {
+    const fixture = await seedWorkspaceFixture();
+    const longSessionId = "long-lived-failing-session";
+    await seedLongTaskSession(fixture, longSessionId);
+
+    const run = await heartbeat.invoke(
+      fixture.agentId,
+      "assignment",
+      { issueId: fixture.issueId, wakeReason: "issue_assigned" },
+      "system",
+    );
+    expect(run).not.toBeNull();
+    await waitForRunToLeaveActiveStates(run!.id);
+    const retryRun = await db
+      .select()
+      .from(heartbeatRuns)
+      .where(eq(heartbeatRuns.retryOfRunId, run!.id))
+      .then((rows) => rows[0] ?? null);
+    expect(retryRun?.status).toBe("scheduled_retry");
+
+    await db
+      .update(heartbeatRuns)
+      .set({ status: "succeeded", finishedAt: new Date() })
+      .where(eq(heartbeatRuns.id, fixture.holderRunId));
+    nextExecutionError = new Error("fresh workspace-busy session failed");
+    const promotion = await heartbeat.promoteDueScheduledRetries(
+      new Date(new Date(retryRun!.scheduledRetryAt!).getTime() + 1_000),
+    );
+    expect(promotion.runIds).toContain(retryRun!.id);
+    await heartbeat.resumeQueuedRuns();
+    const failedRetry = await waitForRunToLeaveActiveStates(retryRun!.id);
+
+    expect(failedRetry?.status).toBe("failed");
+    expect(failedRetry?.sessionIdAfter).toBeNull();
+    expect(executedInputs.find((input) => input.runId === retryRun!.id)).toMatchObject({
+      sessionId: null,
+      sessionParams: null,
+      context: {
+        paperclipPreviousSessionId: longSessionId,
+        paperclipSessionRotationReason: WORKSPACE_BUSY_SESSION_ROTATION_REASON,
+      },
+    });
+    await expect
+      .poll(
+        () =>
+          db
+            .select()
+            .from(agentTaskSessions)
+            .where(
+              and(
+                eq(agentTaskSessions.agentId, fixture.agentId),
+                eq(agentTaskSessions.taskKey, fixture.issueId),
+              ),
+            )
+            .then((rows) => rows[0] ?? null),
+        { timeout: 5_000, interval: 50 },
+      )
+      .toBeNull();
+
+    await db
+      .update(agents)
+      .set({ status: "idle", errorReason: null })
+      .where(eq(agents.id, fixture.agentId));
+    const followUp = await heartbeat.invoke(
+      fixture.agentId,
+      "assignment",
+      { issueId: fixture.issueId, wakeReason: "issue_assigned" },
+      "system",
+    );
+    expect(followUp).not.toBeNull();
+    const finishedFollowUp = await waitForRunToLeaveActiveStates(followUp!.id);
+    expect(finishedFollowUp?.status).toBe("succeeded");
+    expect(executedInputs.find((input) => input.runId === followUp!.id)?.sessionId).toBeNull();
   });
 });

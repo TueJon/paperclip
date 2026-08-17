@@ -41,7 +41,10 @@ session and injects the normal bounded handoff (last run summary plus up to 1,50
 of the issue continuation summary). Issue status, assignee, execution lock, workspace, and
 routine cadence are unchanged. This safeguard is independent of per-agent compaction
 overrides: disabling ordinary threshold-based rotation does not permit a workspace-busy
-retry to replay an unbounded session.
+retry to replay an unbounded session. Post-run session resolution also treats the previous
+session as unavailable. If the fresh attempt returns no new session metadata or fails before
+it can create a session, Paperclip clears the saved task session instead of restoring the
+retired ID for a later retry.
 
 ## Policy fields
 
