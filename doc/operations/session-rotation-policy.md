@@ -46,6 +46,8 @@ session as unavailable. If the fresh attempt returns no new session metadata or 
 it can create a session, Paperclip clears the saved task session instead of restoring the
 retired ID for a later retry. Session resolution and persistence use the effective execution
 adapter, so a master-runtime failover clears the exact target-runtime session that was loaded.
+That persistence completes before Paperclip releases the issue execution lock and promotes a
+queued wake, preventing the next run from observing the retired session during finalization.
 
 ## Policy fields
 

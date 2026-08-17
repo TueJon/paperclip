@@ -106,6 +106,8 @@ describeEmbeddedPostgres("shared-workspace run serialization", () => {
     context: Record<string, unknown>;
   }> = [];
   let nextExecutionError: Error | null = null;
+  let nextExecutionGate: Promise<void> | null = null;
+  let releaseNextExecution: (() => void) | null = null;
 
   beforeAll(async () => {
     tempDb = await startEmbeddedPostgresTestDatabase("paperclip-heartbeat-workspace-busy-");
@@ -128,6 +130,11 @@ describeEmbeddedPostgres("shared-workspace run serialization", () => {
         sessionParams: input.runtime.sessionParams,
         context: input.context,
       });
+      if (nextExecutionGate) {
+        await nextExecutionGate;
+        nextExecutionGate = null;
+        releaseNextExecution = null;
+      }
       if (nextExecutionError) {
         const error = nextExecutionError;
         nextExecutionError = null;
@@ -163,6 +170,9 @@ describeEmbeddedPostgres("shared-workspace run serialization", () => {
   }, 20_000);
 
   afterEach(async () => {
+    releaseNextExecution?.();
+    nextExecutionGate = null;
+    releaseNextExecution = null;
     // Seeded holder runs are synthetic "running" rows with no real execution
     // behind them; cancel them first so the drain helper does not spin
     // waiting for them to finish.
@@ -229,6 +239,12 @@ describeEmbeddedPostgres("shared-workspace run serialization", () => {
       await new Promise((resolve) => setTimeout(resolve, 50));
     }
     return await heartbeat.getRun(runId);
+  }
+
+  function pauseNextExecution() {
+    nextExecutionGate = new Promise<void>((resolve) => {
+      releaseNextExecution = resolve;
+    });
   }
 
   interface WorkspaceFixture {
@@ -1019,7 +1035,42 @@ describeEmbeddedPostgres("shared-workspace run serialization", () => {
         new Date(new Date(retryRun!.scheduledRetryAt!).getTime() + 1_000),
       );
       expect(promotion.runIds).toContain(retryRun!.id);
-      await heartbeat.resumeQueuedRuns();
+      pauseNextExecution();
+      const resumePromise = heartbeat.resumeQueuedRuns();
+      await expect
+        .poll(
+          () => executedInputs.some((input) => input.runId === retryRun!.id),
+          { timeout: 5_000, interval: 50 },
+        )
+        .toBe(true);
+      const followUpWakeId = randomUUID();
+      const followUpRunId = randomUUID();
+      await db.insert(agentWakeupRequests).values({
+        id: followUpWakeId,
+        companyId: fixture.companyId,
+        agentId: fixture.agentId,
+        source: "on_demand",
+        triggerDetail: "manual",
+        reason: "manual",
+        payload: { issueId: fixture.issueId },
+        status: "queued",
+        requestedByActorType: "system",
+      });
+      await db.insert(heartbeatRuns).values({
+        id: followUpRunId,
+        companyId: fixture.companyId,
+        agentId: fixture.agentId,
+        invocationSource: "on_demand",
+        triggerDetail: "manual",
+        status: "queued",
+        wakeupRequestId: followUpWakeId,
+        contextSnapshot: { issueId: fixture.issueId, wakeReason: "manual" },
+      });
+      await db
+        .update(agentWakeupRequests)
+        .set({ runId: followUpRunId })
+        .where(eq(agentWakeupRequests.id, followUpWakeId));
+      releaseNextExecution?.();
       const rotatedRetry = await waitForRunToLeaveActiveStates(retryRun!.id);
 
       expect(rotatedRetry?.status).toBe(expectedStatus);
@@ -1054,23 +1105,13 @@ describeEmbeddedPostgres("shared-workspace run serialization", () => {
         )
         .toBeNull();
 
-      await db
-        .update(agents)
-        .set({ status: "idle", errorReason: null })
-        .where(eq(agents.id, fixture.agentId));
-      const followUp = await heartbeat.invoke(
-        fixture.agentId,
-        "assignment",
-        { issueId: fixture.issueId, wakeReason: "issue_assigned" },
-        "system",
-      );
-      expect(followUp).not.toBeNull();
-      const finishedFollowUp = await waitForRunToLeaveActiveStates(followUp!.id);
+      const finishedFollowUp = await waitForRunToLeaveActiveStates(followUpRunId);
       expect(finishedFollowUp?.status).toBe("succeeded");
-      expect(executedInputs.find((input) => input.runId === followUp!.id)).toMatchObject({
+      expect(executedInputs.find((input) => input.runId === followUpRunId)).toMatchObject({
         sessionId: null,
         sessionParams: null,
       });
+      await resumePromise;
     },
   );
 });
