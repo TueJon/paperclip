@@ -44,7 +44,8 @@ overrides: disabling ordinary threshold-based rotation does not permit a workspa
 retry to replay an unbounded session. Post-run session resolution also treats the previous
 session as unavailable. If the fresh attempt returns no new session metadata or fails before
 it can create a session, Paperclip clears the saved task session instead of restoring the
-retired ID for a later retry.
+retired ID for a later retry. Session resolution and persistence use the effective execution
+adapter, so a master-runtime failover clears the exact target-runtime session that was loaded.
 
 ## Policy fields
 

@@ -16502,7 +16502,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
       }
 
       const nextSessionState = resolveNextSessionState({
-        adapterType: agent.adapterType,
+        adapterType: executionAdapterType,
         codec: sessionCodec,
         adapterResult,
         outcome,
@@ -16822,13 +16822,13 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
           if (adapterResult.clearSession || (!nextSessionState.params && !nextSessionState.displayId)) {
             await clearTaskSessions(agent.companyId, agent.id, {
               taskKey,
-              adapterType: agent.adapterType,
+              adapterType: executionAdapterType,
             });
           } else {
             await upsertTaskSession({
               companyId: agent.companyId,
               agentId: agent.id,
-              adapterType: agent.adapterType,
+              adapterType: executionAdapterType,
               taskKey,
               sessionParamsJson: attachPaperclipSessionMetadataToSessionParams(
                 nextSessionState.params,
@@ -16967,13 +16967,13 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
           if (sessionCompaction.rotate) {
             await clearTaskSessions(agent.companyId, agent.id, {
               taskKey,
-              adapterType: agent.adapterType,
+              adapterType: executionAdapterType,
             });
           } else if (previousSessionParams || previousSessionDisplayId || taskSession) {
             await upsertTaskSession({
               companyId: agent.companyId,
               agentId: agent.id,
-              adapterType: agent.adapterType,
+              adapterType: executionAdapterType,
               taskKey,
               sessionParamsJson: attachPaperclipSessionMetadataToSessionParams(
                 previousSessionParams,

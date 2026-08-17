@@ -18,12 +18,14 @@ import {
   executionWorkspaces,
   heartbeatRunEvents,
   heartbeatRuns,
+  instanceSettings,
   issueComments,
   issueRelations,
   issues,
   projects,
   projectWorkspaces,
 } from "@paperclipai/db";
+import { DEFAULT_MASTER_RUNTIME_FAILOVER } from "@paperclipai/shared";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
@@ -47,6 +49,7 @@ import { instanceSettingsService } from "../services/instance-settings.ts";
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
 const WORKSPACE_BUSY_TEST_ADAPTER = "workspace_busy_test";
+const WORKSPACE_BUSY_FAILOVER_ADAPTER = "codex_local";
 
 if (!embeddedPostgresSupport.supported) {
   console.warn(
@@ -109,37 +112,49 @@ describeEmbeddedPostgres("shared-workspace run serialization", () => {
     db = createDb(tempDb.connectionString);
     heartbeat = heartbeatService(db);
     workspaceCwd = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-workspace-busy-"));
+    await fs.mkdir(path.join(workspaceCwd, ".git"));
+    const executeTestAdapter = async (input: {
+      runId?: string;
+      runtime: {
+        sessionId: string | null;
+        sessionParams: Record<string, unknown> | null;
+      };
+      context: Record<string, unknown>;
+    }) => {
+      executedRunIds.push(input.runId ?? "unknown");
+      executedInputs.push({
+        runId: input.runId ?? "unknown",
+        sessionId: input.runtime.sessionId,
+        sessionParams: input.runtime.sessionParams,
+        context: input.context,
+      });
+      if (nextExecutionError) {
+        const error = nextExecutionError;
+        nextExecutionError = null;
+        throw error;
+      }
+      return {
+        exitCode: 0,
+        signal: null,
+        timedOut: false,
+        resultJson: {},
+      };
+    };
     registerServerAdapter({
       type: WORKSPACE_BUSY_TEST_ADAPTER,
-      execute: async (input: {
-        runId?: string;
-        runtime: {
-          sessionId: string | null;
-          sessionParams: Record<string, unknown> | null;
-        };
-        context: Record<string, unknown>;
-      }) => {
-        executedRunIds.push(input.runId ?? "unknown");
-        executedInputs.push({
-          runId: input.runId ?? "unknown",
-          sessionId: input.runtime.sessionId,
-          sessionParams: input.runtime.sessionParams,
-          context: input.context,
-        });
-        if (nextExecutionError) {
-          const error = nextExecutionError;
-          nextExecutionError = null;
-          throw error;
-        }
-        return {
-          exitCode: 0,
-          signal: null,
-          timedOut: false,
-          resultJson: {},
-        };
-      },
+      execute: executeTestAdapter,
       testEnvironment: async () => ({
         adapterType: WORKSPACE_BUSY_TEST_ADAPTER,
+        status: "pass",
+        checks: [],
+        testedAt: new Date().toISOString(),
+      }),
+    });
+    registerServerAdapter({
+      type: WORKSPACE_BUSY_FAILOVER_ADAPTER,
+      execute: executeTestAdapter,
+      testEnvironment: async () => ({
+        adapterType: WORKSPACE_BUSY_FAILOVER_ADAPTER,
         status: "pass",
         checks: [],
         testedAt: new Date().toISOString(),
@@ -164,6 +179,7 @@ describeEmbeddedPostgres("shared-workspace run serialization", () => {
 
   afterAll(async () => {
     unregisterServerAdapter(WORKSPACE_BUSY_TEST_ADAPTER);
+    unregisterServerAdapter(WORKSPACE_BUSY_FAILOVER_ADAPTER);
     if (workspaceCwd) await fs.rm(workspaceCwd, { recursive: true, force: true });
     await tempDb?.cleanup();
   });
@@ -198,6 +214,7 @@ describeEmbeddedPostgres("shared-workspace run serialization", () => {
     await db.delete(heartbeatRuns);
     await db.delete(agentWakeupRequests);
     await db.delete(agentRuntimeState);
+    await db.delete(instanceSettings);
     await db.delete(budgetPolicies);
     await db.delete(agents);
     await db.delete(companySkills);
@@ -230,6 +247,7 @@ describeEmbeddedPostgres("shared-workspace run serialization", () => {
     holderIssueWorkspaceSettings?: Record<string, unknown> | null;
     holderProjectWorkspaceId?: string;
     holderActivityAt?: Date;
+    agentAdapterType?: string;
   }): Promise<WorkspaceFixture> {
     const companyId = randomUUID();
     const projectId = randomUUID();
@@ -290,7 +308,10 @@ describeEmbeddedPostgres("shared-workspace run serialization", () => {
         name,
         role: "engineer",
         status: id === holderAgentId ? "running" : "idle",
-        adapterType: WORKSPACE_BUSY_TEST_ADAPTER,
+        adapterType:
+          id === agentId
+            ? (input?.agentAdapterType ?? WORKSPACE_BUSY_TEST_ADAPTER)
+            : WORKSPACE_BUSY_TEST_ADAPTER,
         adapterConfig: {},
         runtimeConfig: {
           heartbeat: {
@@ -370,6 +391,7 @@ describeEmbeddedPostgres("shared-workspace run serialization", () => {
   async function seedLongTaskSession(
     fixture: WorkspaceFixture,
     longSessionId: string,
+    adapterType = WORKSPACE_BUSY_TEST_ADAPTER,
   ) {
     const longSessionRunId = randomUUID();
     const now = new Date();
@@ -406,7 +428,7 @@ describeEmbeddedPostgres("shared-workspace run serialization", () => {
     await db.insert(agentTaskSessions).values({
       companyId: fixture.companyId,
       agentId: fixture.agentId,
-      adapterType: WORKSPACE_BUSY_TEST_ADAPTER,
+      adapterType,
       taskKey: fixture.issueId,
       sessionParamsJson: { sessionId: longSessionId },
       sessionDisplayId: longSessionId,
@@ -956,4 +978,99 @@ describeEmbeddedPostgres("shared-workspace run serialization", () => {
     expect(finishedFollowUp?.status).toBe("succeeded");
     expect(executedInputs.find((input) => input.runId === followUp!.id)?.sessionId).toBeNull();
   });
+
+  it.each([
+    { label: "metadata-free success", throwOnRotation: false, expectedStatus: "succeeded" },
+    { label: "adapter failure", throwOnRotation: true, expectedStatus: "failed" },
+  ])(
+    "clears the target-runtime session after failover rotation on $label",
+    async ({ throwOnRotation, expectedStatus }) => {
+      await instanceSettingsService(db).updateExperimental({
+        masterRuntimeFailover: {
+          ...DEFAULT_MASTER_RUNTIME_FAILOVER,
+          claudeLimitedUntil: "2099-01-01T00:00:00.000Z",
+        },
+      });
+      const fixture = await seedWorkspaceFixture({ agentAdapterType: "claude_local" });
+      const longSessionId = randomUUID();
+      await seedLongTaskSession(fixture, longSessionId, WORKSPACE_BUSY_FAILOVER_ADAPTER);
+
+      const run = await heartbeat.invoke(
+        fixture.agentId,
+        "assignment",
+        { issueId: fixture.issueId, wakeReason: "issue_assigned" },
+        "system",
+      );
+      expect(run).not.toBeNull();
+      await waitForRunToLeaveActiveStates(run!.id);
+      const retryRun = await db
+        .select()
+        .from(heartbeatRuns)
+        .where(eq(heartbeatRuns.retryOfRunId, run!.id))
+        .then((rows) => rows[0] ?? null);
+      expect(retryRun?.status).toBe("scheduled_retry");
+
+      await db
+        .update(heartbeatRuns)
+        .set({ status: "succeeded", finishedAt: new Date() })
+        .where(eq(heartbeatRuns.id, fixture.holderRunId));
+      if (throwOnRotation) nextExecutionError = new Error("fresh failover session failed");
+      const promotion = await heartbeat.promoteDueScheduledRetries(
+        new Date(new Date(retryRun!.scheduledRetryAt!).getTime() + 1_000),
+      );
+      expect(promotion.runIds).toContain(retryRun!.id);
+      await heartbeat.resumeQueuedRuns();
+      const rotatedRetry = await waitForRunToLeaveActiveStates(retryRun!.id);
+
+      expect(rotatedRetry?.status).toBe(expectedStatus);
+      expect(rotatedRetry?.sessionIdAfter).toBeNull();
+      expect(executedInputs.find((input) => input.runId === retryRun!.id)).toMatchObject({
+        sessionId: null,
+        sessionParams: null,
+        context: {
+          paperclipPreviousSessionId: longSessionId,
+          paperclipSessionRotationReason: WORKSPACE_BUSY_SESSION_ROTATION_REASON,
+          paperclipMasterRuntime: {
+            sourceAdapterType: "claude_local",
+            executionAdapterType: WORKSPACE_BUSY_FAILOVER_ADAPTER,
+          },
+        },
+      });
+      await expect
+        .poll(
+          () =>
+            db
+              .select()
+              .from(agentTaskSessions)
+              .where(
+                and(
+                  eq(agentTaskSessions.agentId, fixture.agentId),
+                  eq(agentTaskSessions.adapterType, WORKSPACE_BUSY_FAILOVER_ADAPTER),
+                  eq(agentTaskSessions.taskKey, fixture.issueId),
+                ),
+              )
+              .then((rows) => rows[0] ?? null),
+          { timeout: 5_000, interval: 50 },
+        )
+        .toBeNull();
+
+      await db
+        .update(agents)
+        .set({ status: "idle", errorReason: null })
+        .where(eq(agents.id, fixture.agentId));
+      const followUp = await heartbeat.invoke(
+        fixture.agentId,
+        "assignment",
+        { issueId: fixture.issueId, wakeReason: "issue_assigned" },
+        "system",
+      );
+      expect(followUp).not.toBeNull();
+      const finishedFollowUp = await waitForRunToLeaveActiveStates(followUp!.id);
+      expect(finishedFollowUp?.status).toBe("succeeded");
+      expect(executedInputs.find((input) => input.runId === followUp!.id)).toMatchObject({
+        sessionId: null,
+        sessionParams: null,
+      });
+    },
+  );
 });
